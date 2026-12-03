@@ -358,7 +358,7 @@ See [Codex provider visibility repair](./docs/codex-provider-repair.zh-CN.md) (C
 
 ### Requirements
 
-- Node.js 24
+- Node.js 26
 - pnpm 12
 - Rust stable
 - [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform

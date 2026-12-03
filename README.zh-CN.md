@@ -349,7 +349,7 @@ AllSessions 提供一个**默认关闭**的 Codex Provider 维护工具，用于
 
 ### 环境要求
 
-- Node.js 24
+- Node.js 26
 - pnpm 12
 - Rust stable
 - 当前平台对应的 [Tauri 2 前置依赖](https://v2.tauri.app/start/prerequisites/)

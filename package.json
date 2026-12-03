@@ -53,13 +53,13 @@
     "vite": "^8.3.8"
   },
   "engines": {
-    "node": "^24",
+    "node": "^26",
     "pnpm": ">=12.0.0"
   },
   "devEngines": {
     "runtime": {
       "name": "node",
-      "version": "^24",
+      "version": "^26",
       "onFail": "error"
     }
   },

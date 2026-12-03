@@ -1729,6 +1729,62 @@ fn locator_log_path(locator: &DetailLocator, value: &Value) -> Result<PathBuf, S
         .ok_or_else(|| "消息不属于当前 Gemini 会话".to_string())
 }
 
+/// 枚举 Gemini 实际读取的旧版顶层 artifact 文件（本体、`.metadata.json` 与 `.resolved*`），
+/// 严格不进入 `.system_generated` 等子目录，避免跨来源触碰 Antigravity 转录。
+fn brain_artifact_files(brain_dir: &Path) -> Vec<PathBuf> {
+    let Ok(metadata) = fs::symlink_metadata(brain_dir) else {
+        return Vec::new();
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(brain_dir) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.to_ascii_lowercase().starts_with("uploaded_") {
+            continue;
+        }
+        files.push(entry.path());
+    }
+    files.sort();
+    files
+}
+
+/// 监听事件过滤：仅匹配 Gemini 真实消费的 `tmp/` 与 `antigravity/brain/<id>` 顶层 artifact，
+/// 排除 `antigravity/conversation_summaries.db*`（含 `-shm`）与 `.system_generated/` 转录。
+pub(super) fn matches_path(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let parts = relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    match parts.as_slice() {
+        ["tmp", ..] => true,
+        ["antigravity", "brain"] => true,
+        ["antigravity", "brain", id] => !id.is_empty(),
+        ["antigravity", "brain", id, name] => {
+            !id.is_empty()
+                && *name != ".system_generated"
+                && !name.to_ascii_lowercase().starts_with("uploaded_")
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn session_backup_paths(
     source: &Source,
     locator: &DetailLocator,
@@ -1737,9 +1793,7 @@ pub(super) fn session_backup_paths(
     paths.extend(locator.chat_paths.iter().cloned());
     paths.extend(locator.shadowed_chat_paths.iter().cloned());
     let brain_dir = brain_session_dir(source, &locator.session_id)?;
-    if brain_dir.exists() {
-        paths.push(brain_dir);
-    }
+    paths.extend(brain_artifact_files(&brain_dir));
     Ok(paths)
 }
 
@@ -1788,14 +1842,22 @@ pub(super) fn delete_session(source: &Source, locator: &DetailLocator) -> Result
             deleted_files += 1;
         }
     }
-    if brain_dir.exists() {
-        let metadata = fs::symlink_metadata(&brain_dir).map_err(error_text)?;
-        if metadata.file_type().is_symlink() {
-            fs::remove_file(&brain_dir).map_err(error_text)?;
-        } else {
-            fs::remove_dir_all(&brain_dir).map_err(error_text)?;
+    // 仅删除 Gemini 消费的顶层 artifact 文件，不递归移除 `.system_generated` 等
+    // Antigravity 目录；目录完全清空后才删除空目录本身。
+    let artifact_files = brain_artifact_files(&brain_dir);
+    for file in &artifact_files {
+        if file.is_file() {
+            fs::remove_file(file).map_err(error_text)?;
+            deleted_files += 1;
         }
-        deleted_files += 1;
+    }
+    if !artifact_files.is_empty()
+        && fs::read_dir(&brain_dir)
+            .ok()
+            .and_then(|mut entries| entries.next())
+            .is_none()
+    {
+        let _ = fs::remove_dir(&brain_dir);
     }
     if deleted_files == 0 {
         return Err("原始文件已经变化，未找到要删除的 Gemini 会话".into());

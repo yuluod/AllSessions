@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use walkdir::WalkDir;
 
 use super::{
-    Source, SourceFormat, claude_cowork, copilot, cursor, deepseek, devin, grok, hermes,
-    jetbrains_air, kimi, vscode_copilot, workbuddy,
+    Source, SourceFormat, antigravity, claude_cowork, copilot, cursor, deepseek, devin, gemini,
+    grok, hermes, jetbrains_air, kimi, vscode_copilot, workbuddy,
 };
 
 pub(crate) struct RootLists {
@@ -19,6 +19,7 @@ pub(crate) struct RootLists {
     pub claude: Vec<PathBuf>,
     pub claude_cowork: Vec<PathBuf>,
     pub gemini: Vec<PathBuf>,
+    pub antigravity: Vec<PathBuf>,
     pub grok: Vec<PathBuf>,
     pub pi: Vec<PathBuf>,
     pub omp: Vec<PathBuf>,
@@ -321,12 +322,18 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
     if workbuddy_origin == "default" && workbuddy_home.is_some() {
         workbuddy_origin = "env";
     }
+    let (antigravity, antigravity_origin) = resolve_kind(
+        config.get("antigravity"),
+        &["ANTIGRAVITY_SESSIONS_DIR"],
+        antigravity::default_roots(&home),
+    );
     let description = json!({
         "codex": { "roots": codex.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": codex_origin },
         "codex_archived": { "roots": codex_archived.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": codex_archived_origin },
         "claude_cowork": { "roots": claude_cowork.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": cowork_origin },
         "claude": { "roots": claude.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": claude_origin },
         "gemini": { "roots": gemini.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": gemini_origin },
+        "antigravity": { "roots": antigravity.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": antigravity_origin },
         "grok": { "roots": grok.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": grok_origin },
         "pi": { "roots": pi.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": pi_origin },
         "omp": { "roots": omp.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": omp_origin },
@@ -350,6 +357,7 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
             claude,
             claude_cowork,
             gemini,
+            antigravity,
             grok,
             pi,
             omp,
@@ -502,6 +510,7 @@ pub(crate) fn describe_protected_sources(config: &crate::config::SourceRoots) ->
         "deepseek": describe_protected_source_roots(config.deepseek.as_deref().unwrap_or_default(), &inherited.deepseek),
         "jetbrains_air": describe_protected_source_roots(config.jetbrains_air.as_deref().unwrap_or_default(), &inherited.jetbrains_air),
         "workbuddy": describe_protected_source_roots(config.workbuddy.as_deref().unwrap_or_default(), &inherited.workbuddy),
+        "antigravity": describe_protected_source_roots(config.antigravity.as_deref().unwrap_or_default(), &inherited.antigravity),
     })
 }
 
@@ -623,6 +632,13 @@ pub(crate) fn configured_sources(config: &crate::config::SourceRoots) -> Vec<Sou
         display_name: "WorkBuddy",
         root: workbuddy::sessions_root(root),
         format: SourceFormat::WorkBuddy,
+        archived: false,
+    }));
+    sources.extend(lists.antigravity.iter().map(|root| Source {
+        kind: "antigravity",
+        display_name: "Antigravity",
+        root: root.clone(),
+        format: SourceFormat::Antigravity,
         archived: false,
     }));
     sources
@@ -811,6 +827,7 @@ pub(crate) fn discover_files(source: &Source) -> Vec<PathBuf> {
             | SourceFormat::ZCode
             | SourceFormat::Devin
             | SourceFormat::Hermes
+            | SourceFormat::Antigravity
     ) {
         return source
             .root
@@ -860,6 +877,9 @@ pub(crate) fn source_matches_path(source: &Source, path: &Path) -> bool {
     if matches!(source.format, SourceFormat::Codex) {
         return is_codex_rollout(path);
     }
+    if matches!(source.format, SourceFormat::Gemini) {
+        return gemini::matches_path(&source.root, path);
+    }
     if source.format == SourceFormat::ClaudeCowork {
         return claude_cowork::matches_path(&source.root, path);
     }
@@ -874,6 +894,9 @@ pub(crate) fn source_matches_path(source: &Source, path: &Path) -> bool {
     }
     if matches!(source.format, SourceFormat::Hermes) {
         return hermes::matches_path(&source.root, path);
+    }
+    if matches!(source.format, SourceFormat::Antigravity) {
+        return antigravity::matches_path(&source.root, path);
     }
     if matches!(
         source.format,

@@ -35,7 +35,7 @@ test("来源概览按 Agent 去重并统计当前检测结果", () => {
     },
   });
 
-  assert.deepEqual(result, { supported: 17, detected: 2 });
+  assert.deepEqual(result, { supported: 18, detected: 2 });
 });
 
 const {
@@ -80,6 +80,7 @@ test("设置页来源卡片按索引数据动态排序，同档保持静态顺�
       // 未检测到：静态顺序
       "claude_cowork",
       "gemini",
+      "antigravity",
       "grok",
       "pi",
       "omp",

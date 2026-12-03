@@ -15,9 +15,37 @@ use super::roots::{
     opencode_event_matches, path_identity, source_matches_path,
 };
 use super::{
-    DetailLocator, ScanDiagnostics, SessionStore, SourceFormat, StoredSession, copilot, cursor,
-    devin, gemini, grok, hermes, jetbrains_air, kimi, opencode, vscode_copilot, zcode,
+    DetailLocator, ScanDiagnostics, SessionStore, SourceFormat, StoredSession, antigravity,
+    copilot, cursor, devin, gemini, grok, hermes, jetbrains_air, kimi, opencode, vscode_copilot,
+    zcode,
 };
+
+/// 同一 Antigravity 会话跨桌面版/CLI 多根出现时，优先保留带完整转录 JSONL 的记录；
+/// 全量刷新与热启动共用此规则，避免启动先显示回退摘要后再切换正文。
+fn insert_antigravity_record(
+    records: &mut HashMap<String, StoredSession>,
+    key: String,
+    record: StoredSession,
+) {
+    let has_transcript = matches!(
+        record.detail_locator,
+        Some(DetailLocator::Antigravity(ref locator)) if locator.transcript_path.is_some()
+    );
+    match records.entry(key) {
+        Entry::Vacant(slot) => {
+            slot.insert(record);
+        }
+        Entry::Occupied(mut slot) => {
+            let existing_fallback = matches!(
+                slot.get().detail_locator,
+                Some(DetailLocator::Antigravity(ref locator)) if locator.transcript_path.is_none()
+            );
+            if has_transcript && existing_fallback {
+                slot.insert(record);
+            }
+        }
+    }
+}
 
 impl SessionStore {
     /// 仅测试使用：同步完成摘要刷新和索引重建。后端运行时走
@@ -241,6 +269,41 @@ impl SessionStore {
                 }
                 continue;
             }
+            if matches!(source.format, SourceFormat::Antigravity) {
+                if !source.root.exists() {
+                    continue;
+                }
+                match antigravity::parse_source(source, &self.index_cache) {
+                    Ok(parsed) => {
+                        for (path, id, error) in parsed.errors {
+                            diagnostics.record_session_error(&diagnostic_kind, &path, &id, &error);
+                        }
+                        for path in &parsed.active_paths {
+                            diagnostics.discover(&diagnostic_kind, Path::new(path));
+                            active_paths.insert(path.clone());
+                            active_paths.insert(path_identity(Path::new(path)));
+                        }
+                        for session in parsed.sessions {
+                            let key = session.summary["_key"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_string();
+                            let record = StoredSession {
+                                search_text: session.search_text,
+                                summary: session.summary,
+                                source: source.clone(),
+                                path: session.path,
+                                detail_locator: Some(DetailLocator::Antigravity(
+                                    session.detail_locator,
+                                )),
+                            };
+                            insert_antigravity_record(&mut next, key, record);
+                        }
+                    }
+                    Err(error) => diagnostics.record_error(&diagnostic_kind, &source.root, &error),
+                }
+                continue;
+            }
             for path in discover_files(source) {
                 diagnostics.discover(&diagnostic_kind, &path);
                 let path_key = path_identity(&path);
@@ -346,6 +409,7 @@ impl SessionStore {
                 SourceFormat::Cursor => Some(cursor::cache_key(source)),
                 SourceFormat::Devin => Some(devin::cache_key(source)),
                 SourceFormat::Hermes => Some(hermes::cache_key(source)),
+                SourceFormat::Antigravity => Some(antigravity::cache_key(source)),
                 _ => None,
             };
             if let Some(path) = key {
@@ -381,7 +445,9 @@ impl SessionStore {
         // 单路径更新无法可靠重建聚合结果或来源优先级，因此复用缓存全量刷新。
         if paths.iter().any(|path| {
             self.sources.iter().any(|source| {
-                let belongs_to_source = if matches!(source.format, SourceFormat::ClaudeCowork) {
+                let belongs_to_source = if matches!(source.format, SourceFormat::Gemini) {
+                    gemini::matches_path(&source.root, path)
+                } else if matches!(source.format, SourceFormat::ClaudeCowork) {
                     super::claude_cowork::event_matches(&source.root, path)
                 } else if matches!(source.format, SourceFormat::Cursor) {
                     cursor::matches_path(&source.root, path)
@@ -389,6 +455,8 @@ impl SessionStore {
                     devin::matches_path(&source.root, path)
                 } else if matches!(source.format, SourceFormat::Hermes) {
                     hermes::matches_path(&source.root, path)
+                } else if matches!(source.format, SourceFormat::Antigravity) {
+                    antigravity::matches_path(&source.root, path)
                 } else if matches!(
                     source.format,
                     SourceFormat::OpenCode | SourceFormat::Kilo | SourceFormat::ZCode
@@ -408,6 +476,7 @@ impl SessionStore {
                         | SourceFormat::Cursor
                         | SourceFormat::Devin
                         | SourceFormat::Hermes
+                        | SourceFormat::Antigravity
                 ) || matches!(source.format, SourceFormat::Codex)
                     && codex_rollout_counterpart(path).is_some_and(|other| other.is_file())
                     || matches!(source.format, SourceFormat::Grok)
@@ -472,6 +541,7 @@ impl SessionStore {
                             | SourceFormat::Cursor
                             | SourceFormat::Devin
                             | SourceFormat::Hermes
+                            | SourceFormat::Antigravity
                     ) && path.starts_with(&source.root)
                 })
                 .cloned()
@@ -710,6 +780,21 @@ impl SessionStore {
                             .collect()
                     })
                 }
+                SourceFormat::Antigravity => antigravity::cached_source(source, &self.index_cache)
+                    .map(|parsed| {
+                        parsed
+                            .sessions
+                            .into_iter()
+                            .map(|session| {
+                                (
+                                    session.summary,
+                                    session.search_text,
+                                    session.path,
+                                    DetailLocator::Antigravity(session.detail_locator),
+                                )
+                            })
+                            .collect()
+                    }),
                 _ => None,
             };
             let Some(sessions) = sessions else {
@@ -721,13 +806,18 @@ impl SessionStore {
                     .and_then(|value| value.as_str())
                     .unwrap_or_default()
                     .to_string();
-                next.entry(key).or_insert_with(|| StoredSession {
+                let record = StoredSession {
                     summary,
                     search_text,
                     source: source.clone(),
                     path,
                     detail_locator: Some(locator),
-                });
+                };
+                if matches!(source.format, SourceFormat::Antigravity) {
+                    insert_antigravity_record(&mut next, key, record);
+                } else {
+                    next.entry(key).or_insert(record);
+                }
             }
         }
         if next.is_empty() {
@@ -788,6 +878,7 @@ impl SessionStore {
                 Some(DetailLocator::Cursor(locator)) => Some(&locator.content_fingerprint),
                 Some(DetailLocator::Devin(locator)) => Some(&locator.content_fingerprint),
                 Some(DetailLocator::Hermes(locator)) => Some(&locator.content_fingerprint),
+                Some(DetailLocator::Antigravity(locator)) => Some(&locator.content_fingerprint),
                 _ => None,
             };
             let paths = match &record.detail_locator {
@@ -860,6 +951,9 @@ impl SessionStore {
                         }
                         Some(DetailLocator::Hermes(locator)) => {
                             hermes::visit_detail(&record.source, locator, visitor)
+                        }
+                        Some(DetailLocator::Antigravity(locator)) => {
+                            antigravity::visit_detail(&record.source, locator, visitor)
                         }
                         None => visit_detail(&record.path, &record.source, visitor),
                     }

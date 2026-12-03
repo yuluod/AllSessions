@@ -41,6 +41,14 @@ export const SOURCE_DESCRIPTORS = [
     colorToken: "--src-gemini",
   },
   {
+    key: "antigravity",
+    agent: "antigravity",
+    label: "Antigravity",
+    railAgent: "antigravity",
+    kinds: ["antigravity"],
+    colorToken: "--src-antigravity",
+  },
+  {
     key: "grok",
     agent: "grok",
     label: "Grok Build",

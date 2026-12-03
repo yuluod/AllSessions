@@ -1546,6 +1546,13 @@ body.is-resizing {
   background: color-mix(in srgb, var(--src-workbuddy) 13%, var(--surface));
 }
 
+.session-source-kind[data-source-kind="antigravity"],
+.detail-tag.tag-source[data-source-kind="antigravity"] {
+  border-color: color-mix(in srgb, var(--src-antigravity) 42%, var(--surface));
+  color: var(--src-antigravity);
+  background: color-mix(in srgb, var(--src-antigravity) 13%, var(--surface));
+}
+
 .session-source-kind[data-source-kind="cursor"],
 .detail-tag.tag-source[data-source-kind="cursor"] {
   border-color: color-mix(in srgb, var(--text) 42%, var(--surface));
@@ -3976,6 +3983,11 @@ body.is-resizing {
   color: var(--src-workbuddy);
 }
 
+.source-tree__item[data-source-agent="antigravity"] .source-tree__dot,
+.settings-source-card[data-source-agent="antigravity"] .source-tree__dot {
+  color: var(--src-antigravity);
+}
+
 .source-tree__item[data-source-agent="codex"] .source-tree__dot,
 .settings-source-card[data-source-agent="codex"] .source-tree__dot {
   mask-image: url("../assets/agents/openai.svg");
@@ -4025,6 +4037,12 @@ body.is-resizing {
 .settings-source-card[data-source-agent="workbuddy"] .source-tree__dot {
   mask: none;
   background: url("../assets/agents/workbuddy.png") center / contain no-repeat;
+}
+
+.source-tree__item[data-source-agent="antigravity"] .source-tree__dot,
+.settings-source-card[data-source-agent="antigravity"] .source-tree__dot {
+  mask: none;
+  background: url("../assets/agents/antigravity.png") center / contain no-repeat;
 }
 
 .source-tree__item[data-source-agent="cursor"] .source-tree__dot,

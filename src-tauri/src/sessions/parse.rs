@@ -509,6 +509,8 @@ impl ParseState {
                 // WorkBuddy 可切换多家模型；模型名记录在 providerData，
                 // 未记录时不做推断。
                 SourceFormat::WorkBuddy => "unknown",
+                // Antigravity 默认调用 Google Gemini 系列模型。
+                SourceFormat::Antigravity => "google",
             }
         } else {
             &self.provider
@@ -534,6 +536,7 @@ impl ParseState {
                 SourceFormat::DeepSeek => "deepseek_harness",
                 SourceFormat::JetBrainsAir => "jetbrains_air",
                 SourceFormat::WorkBuddy => "workbuddy",
+                SourceFormat::Antigravity => "antigravity",
             }
         } else {
             &self.originator
@@ -558,6 +561,7 @@ pub(crate) fn parse_summary(path: &Path, source: &Source) -> Result<(Value, Stri
         SourceFormat::ZCode => return Err("ZCode 数据库必须通过聚合来源解析".into()),
         SourceFormat::Devin => return Err("Devin 消息库必须通过聚合来源解析".into()),
         SourceFormat::Hermes => return Err("Hermes 状态库必须通过聚合来源解析".into()),
+        SourceFormat::Antigravity => return Err("Antigravity 来源必须通过聚合来源解析".into()),
         _ => {}
     }
     if path.extension().and_then(|value| value.to_str()) == Some("json") {
@@ -619,6 +623,8 @@ pub(crate) fn visit_detail(
         }
         SourceFormat::ZCode => return Err("ZCode 数据库必须通过详情定位器解析".into()),
         SourceFormat::Devin => return Err("Devin 消息库必须通过详情定位器解析".into()),
+        SourceFormat::Hermes => return Err("Hermes 状态库必须通过详情定位器解析".into()),
+        SourceFormat::Antigravity => return Err("Antigravity 来源必须通过详情定位器解析".into()),
         _ => {}
     }
     if path.extension().and_then(|value| value.to_str()) == Some("json") {
@@ -972,7 +978,7 @@ fn command_from_tool_call(name: &str, text: &str) -> Option<String> {
         .find('{')
         .and_then(|start| serde_json::from_str::<Value>(&text[start..]).ok())
         .and_then(|args| {
-            ["command", "cmd", "input", "script", "code"]
+            ["command", "CommandLine", "cmd", "input", "script", "code"]
                 .iter()
                 .find_map(|key| {
                     args[*key]
@@ -1042,7 +1048,7 @@ pub(crate) fn annotate_activity(message: &mut Value) {
     else {
         return;
     };
-    let mut paths = ["file_path", "filePath", "path"]
+    let mut paths = ["file_path", "filePath", "path", "Path"]
         .iter()
         .filter_map(|field| args[*field].as_str())
         .collect::<Vec<_>>();
@@ -1083,7 +1089,7 @@ fn bounded_edit_text(value: &Value) -> Option<(String, bool)> {
 }
 
 fn file_edit(args: &Value, action: &str) -> Option<Value> {
-    let path = ["file_path", "filePath", "path"]
+    let path = ["file_path", "filePath", "path", "Path"]
         .iter()
         .find_map(|field| args[*field].as_str())
         .unwrap_or_default();
@@ -1094,7 +1100,7 @@ fn file_edit(args: &Value, action: &str) -> Option<Value> {
     let mut truncated = false;
     if action == "write" {
         // Write 只带新文本：整个文件作为新增段渲染。
-        let content = ["content", "new_string", "newString", "text"]
+        let content = ["content", "Content", "new_string", "newString", "text"]
             .iter()
             .find_map(|field| args.get(*field));
         if let Some((text, cut)) = content.and_then(bounded_edit_text) {
@@ -1129,8 +1135,16 @@ fn push_edit(edits: &mut Vec<Value>, truncated: &mut bool, value: &Value) {
         return;
     }
     let pick = |keys: &[&str]| keys.iter().find_map(|field| value.get(*field));
-    let old = pick(&["old_string", "oldString", "old"]).and_then(bounded_edit_text);
-    let new = pick(&["new_string", "newString", "new", "content"]).and_then(bounded_edit_text);
+    let old = pick(&["old_string", "oldString", "old", "Target"]).and_then(bounded_edit_text);
+    let new = pick(&[
+        "new_string",
+        "newString",
+        "new",
+        "content",
+        "Content",
+        "Replacement",
+    ])
+    .and_then(bounded_edit_text);
     if old.is_none() && new.is_none() {
         return;
     }

@@ -435,6 +435,8 @@ export function resumeCommandForKind(kind, sessionId) {
       return `copilot --resume ${sessionId}`;
     case "hermes":
       return `hermes --resume ${sessionId}`;
+    case "antigravity":
+      return `agy --resume ${sessionId}`;
     default:
       return null;
   }

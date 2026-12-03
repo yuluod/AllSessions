@@ -25,6 +25,8 @@ fn resume_template(kind: &str) -> Option<&'static str> {
         "devin" => "devin --resume",
         "copilot" => "copilot --resume",
         "hermes" => "hermes --resume",
+        // Antigravity CLI（agy）支持通过 `--resume <conversation_id>` 恢复指定会话。
+        "antigravity" => "agy --resume",
         _ => return None,
     })
 }
@@ -480,6 +482,10 @@ mod tests {
             resume_command("devin", "trusted-judo"),
             Some("devin --resume trusted-judo".into())
         );
+        assert_eq!(
+            resume_command("antigravity", "conv-123"),
+            Some("agy --resume conv-123".into())
+        );
         assert_eq!(resume_command("unknown", "abc"), None);
     }
 
@@ -499,6 +505,7 @@ mod tests {
             "devin",
             "copilot",
             "hermes",
+            "antigravity",
         ] {
             assert!(resume_supported(kind), "{kind} 应支持恢复");
         }

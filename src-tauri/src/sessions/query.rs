@@ -7,8 +7,8 @@ use super::helpers::{bool_query, paginate, scan_timestamp, timestamp_of};
 use super::parse::parse_detail;
 use super::{
     DetailLocator, EXPORT_MESSAGE_LIMIT, EXPORT_MESSAGE_OVERHEAD, EXPORT_TOTAL_LIMIT, SessionStore,
-    SourceFormat, cursor, deepseek, devin, gemini, hermes, jetbrains_air, opencode, workbuddy,
-    zcode,
+    SourceFormat, antigravity, cursor, deepseek, devin, gemini, hermes, jetbrains_air, opencode,
+    workbuddy, zcode,
 };
 
 impl SessionStore {
@@ -591,6 +591,9 @@ impl DetailPlan {
                 DetailLocator::Hermes(locator) => {
                     hermes::parse_detail(&self.record.source, locator)
                 }
+                DetailLocator::Antigravity(locator) => {
+                    antigravity::parse_detail(&self.record.source, locator)
+                }
             }
         } else {
             parse_detail(&self.record.path, &self.record.source)
@@ -672,6 +675,9 @@ impl ExportPlan {
                 }
                 Some(DetailLocator::Hermes(locator)) => {
                     hermes::visit_detail(&self.record.source, locator, visitor)
+                }
+                Some(DetailLocator::Antigravity(locator)) => {
+                    antigravity::visit_detail(&self.record.source, locator, visitor)
                 }
                 None => super::parse::visit_detail(&self.record.path, &self.record.source, visitor),
             }

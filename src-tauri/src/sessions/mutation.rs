@@ -53,7 +53,8 @@ impl SessionStore {
                 DetailLocator::ZCode(_)
                 | DetailLocator::Cursor(_)
                 | DetailLocator::Devin(_)
-                | DetailLocator::Hermes(_) => return Err(read_only_source_error()),
+                | DetailLocator::Hermes(_)
+                | DetailLocator::Antigravity(_) => return Err(read_only_source_error()),
             }
         } else {
             let mut paths = session_backup_paths(&record.path);
@@ -101,7 +102,8 @@ impl SessionStore {
                 DetailLocator::ZCode(_)
                 | DetailLocator::Cursor(_)
                 | DetailLocator::Devin(_)
-                | DetailLocator::Hermes(_) => return Err(read_only_source_error()),
+                | DetailLocator::Hermes(_)
+                | DetailLocator::Antigravity(_) => return Err(read_only_source_error()),
             }
         } else {
             if record.path.extension().and_then(|value| value.to_str()) == Some("json") {
@@ -175,6 +177,7 @@ impl SessionStore {
                 | SourceFormat::DeepSeek
                 | SourceFormat::JetBrainsAir
                 | SourceFormat::WorkBuddy
+                | SourceFormat::Antigravity
         ) {
             return Err(read_only_source_error());
         }
@@ -212,6 +215,7 @@ impl SessionStore {
                 | SourceFormat::DeepSeek
                 | SourceFormat::JetBrainsAir
                 | SourceFormat::WorkBuddy
+                | SourceFormat::Antigravity
         ) {
             return Err("该来源当前为只读模式；请在原 Agent 中删除消息".into());
         }
@@ -235,7 +239,8 @@ impl SessionStore {
                 DetailLocator::ZCode(_)
                 | DetailLocator::Cursor(_)
                 | DetailLocator::Devin(_)
-                | DetailLocator::Hermes(_) => return Err(read_only_source_error()),
+                | DetailLocator::Hermes(_)
+                | DetailLocator::Antigravity(_) => return Err(read_only_source_error()),
             }
         } else {
             message_backup_paths(&record.path, &delete_ref)?
@@ -257,7 +262,8 @@ impl SessionStore {
                 DetailLocator::ZCode(_)
                 | DetailLocator::Cursor(_)
                 | DetailLocator::Devin(_)
-                | DetailLocator::Hermes(_) => return Err(read_only_source_error()),
+                | DetailLocator::Hermes(_)
+                | DetailLocator::Antigravity(_) => return Err(read_only_source_error()),
             }
         } else if record.path.extension().and_then(|value| value.to_str()) == Some("json") {
             delete_legacy_message(&record.path, &delete_ref)?;

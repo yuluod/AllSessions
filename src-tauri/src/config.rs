@@ -12,12 +12,13 @@ use crate::sessions::ModelPrices;
 
 const ROOT_LIMIT_PER_KIND: usize = 16;
 const ROOT_TEXT_LIMIT: usize = 1024;
-const SOURCE_KINDS: [&str; 20] = [
+const SOURCE_KINDS: [&str; 21] = [
     "codex",
     "codex_archived",
     "claude",
     "claude_cowork",
     "gemini",
+    "antigravity",
     "grok",
     "pi",
     "omp",
@@ -121,6 +122,8 @@ pub struct SourceRoots {
     pub jetbrains_air: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workbuddy: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub antigravity: Option<Vec<String>>,
 }
 
 impl SourceRoots {
@@ -131,6 +134,7 @@ impl SourceRoots {
             "claude" => self.claude.as_ref(),
             "claude_cowork" => self.claude_cowork.as_ref(),
             "gemini" => self.gemini.as_ref(),
+            "antigravity" => self.antigravity.as_ref(),
             "grok" => self.grok.as_ref(),
             "pi" => self.pi.as_ref(),
             "omp" => self.omp.as_ref(),
@@ -157,6 +161,7 @@ impl SourceRoots {
             "claude" => self.claude = roots,
             "claude_cowork" => self.claude_cowork = roots,
             "gemini" => self.gemini = roots,
+            "antigravity" => self.antigravity = roots,
             "grok" => self.grok = roots,
             "pi" => self.pi = roots,
             "omp" => self.omp = roots,

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::cache::IndexCache;
 
 mod activity;
+mod antigravity;
 mod attachment;
 mod claude_cowork;
 mod claude_legacy;
@@ -122,6 +123,8 @@ pub(crate) enum SourceFormat {
     JetBrainsAir,
     /// WorkBuddy 桌面版会话日志；事件日志回放，只读。
     WorkBuddy,
+    /// Antigravity 桌面版/IDE 与 CLI 会话；转录 JSONL 优先，回退索引库 FTS，只读。
+    Antigravity,
 }
 
 #[derive(Clone)]
@@ -132,6 +135,7 @@ pub(crate) enum DetailLocator {
     Cursor(cursor::DetailLocator),
     Devin(devin::DetailLocator),
     Hermes(hermes::DetailLocator),
+    Antigravity(antigravity::DetailLocator),
 }
 
 #[derive(Clone)]
@@ -310,6 +314,7 @@ impl SessionStore {
             "deepseek",
             "jetbrains_air",
             "workbuddy",
+            "antigravity",
         ] {
             let enabled = self
                 .sources_config
@@ -353,6 +358,7 @@ impl SessionStore {
             ("deepseek", lists.deepseek.as_slice()),
             ("jetbrains_air", lists.jetbrains_air.as_slice()),
             ("workbuddy", lists.workbuddy.as_slice()),
+            ("antigravity", lists.antigravity.as_slice()),
         ] {
             let entry = sources.entry(kind.to_string()).or_insert_with(|| json!({}));
             entry["declared_roots"] = json!(roots.len());

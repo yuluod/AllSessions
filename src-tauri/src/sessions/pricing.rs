@@ -106,8 +106,14 @@ const PRICES: &[(&str, ModelPrice)] = &[
     ("codex-mini", ModelPrice::new(1.5, 6.0, 0.375, 0.0)),
     ("o4-mini", ModelPrice::new(1.1, 4.4, 0.275, 0.0)),
     ("o3", ModelPrice::new(2.0, 8.0, 0.5, 0.0)),
-    // Google（Gemini CLI chats）
+    // Google（Gemini CLI chats / Antigravity）
+    ("gemini-3.1-pro", ModelPrice::new(2.0, 12.0, 0.2, 0.0)),
+    (
+        "gemini-3.1-flash-lite",
+        ModelPrice::new(0.25, 1.5, 0.025, 0.0),
+    ),
     ("gemini-3-pro", ModelPrice::new(2.0, 12.0, 0.2, 0.0)),
+    ("gemini-3-flash", ModelPrice::new(0.75, 3.75, 0.075, 0.0)),
     ("gemini-2.5-pro", ModelPrice::new(1.25, 10.0, 0.31, 0.0)),
     (
         "gemini-2.5-flash-lite",

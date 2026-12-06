@@ -406,7 +406,7 @@ backend.rs      # Tauri 边界
 maintenance.rs  # 维护操作
 ```
 
-增加新的来源前，请先阅读[来源架构](./docs/source-adapters.md)。
+各来源的数据布局与可用操作见[会话来源兼容性](./docs/source-adapters.md)。
 
 ## 许可证
 

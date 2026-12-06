@@ -1,5 +1,4 @@
-// 交接预览 P1 控制器:选择模式、模态预览、复制闭环与草稿生命周期。
-// 交互契约见 docs/cross-agent-context.zh-CN.md §4.1；文本结构见 §4.2。
+// 交接预览控制器负责选择、复制与草稿生命周期。
 import { t, getLang } from "../i18n.js";
 import { formatTimestamp } from "../session-format.js";
 import {

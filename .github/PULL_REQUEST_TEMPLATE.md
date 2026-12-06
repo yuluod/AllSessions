@@ -4,18 +4,10 @@
 
 ## 验证
 
-<!-- 只勾选实际跑过的检查，并在下方补充说明（输出摘要、截图、未验证项） -->
-
-- [ ] `pnpm test`
-- [ ] `pnpm lint`
-- [ ] `pnpm build`
-- [ ] `cargo test --manifest-path src-tauri/Cargo.toml --locked`
-- [ ] `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings`
-- [ ] 格式检查：`pnpm exec prettier --check <改动文件>` / `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`
+<!-- 写明实际完成的验证、实机或浏览器的覆盖范围和未验证项。自动检查见 CI。 -->
 
 ## 文案与文档
 
-- [ ] 新增界面文案已同时补充中英文（`public/i18n.js`）
 - [ ] README / `docs/` 已同步（如适用）
 
 ## 安全边界

@@ -415,7 +415,7 @@ backend.rs      # Tauri boundary
 maintenance.rs  # maintenance operations
 ```
 
-Read the [source architecture](./docs/source-adapters.md) before adding a new source.
+See [source compatibility](./docs/source-adapters.md) for data layouts and supported operations.
 
 ## License
 

@@ -1,5 +1,4 @@
-// 交接预览 P1 纯逻辑:可选判定、草稿、预算分配与 handoff_format=1 文本生成。
-// 见 docs/cross-agent-context.zh-CN.md §4。
+// 交接预览的选段、草稿、预算与文本格式。
 
 export const HANDOFF_LIMITS = {
   maxExcerpts: 10,

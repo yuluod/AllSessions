@@ -87,8 +87,10 @@ impl SessionStore {
         };
         let session_id = record.summary["id"].as_str().unwrap_or_default();
         let backup = backup(record.source.kind, session_id, &backup_paths)?;
-        if record.source.format == SourceFormat::Codex
-            && backup["copied_files"].as_u64() != Some(backup_paths.len() as u64)
+        if matches!(
+            record.source.format,
+            SourceFormat::Codex | SourceFormat::Gemini
+        ) && backup["copied_files"].as_u64() != Some(backup_paths.len() as u64)
         {
             return Err(ApiError::new(
                 ApiError::FILE_CHANGED,
@@ -97,7 +99,9 @@ impl SessionStore {
         }
         let deleted_files = if let Some(locator) = &record.detail_locator {
             match locator {
-                DetailLocator::Gemini(locator) => gemini::delete_session(&record.source, locator)?,
+                DetailLocator::Gemini(locator) => {
+                    gemini::delete_session(&record.source, locator, &backup_paths)?
+                }
                 DetailLocator::OpenCode(_) => return Err(read_only_source_error()),
                 DetailLocator::ZCode(_)
                 | DetailLocator::Cursor(_)

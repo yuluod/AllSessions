@@ -901,6 +901,9 @@ impl SessionStore {
                 _ => session_backup_paths(&record.path),
             };
             let mut stamps = Vec::new();
+            if matches!(&record.detail_locator, Some(DetailLocator::Gemini(_))) {
+                stamps.push("gemini-artifact-ownership:1".into());
+            }
             if matches!(
                 record.source.format,
                 SourceFormat::Codex | SourceFormat::Claude | SourceFormat::ClaudeCowork

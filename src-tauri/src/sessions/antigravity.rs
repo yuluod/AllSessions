@@ -40,7 +40,7 @@ const SUMMARIES_DB: &str = "conversation_summaries.db";
 const TRANSCRIPT_FULL: &str = "transcript_full.jsonl";
 const TRANSCRIPT_COMPACT: &str = "transcript.jsonl";
 const RAW_PAYLOAD_LIMIT: usize = 10_000;
-const SOURCE_STAMP_VERSION: &str = "antigravity-v2";
+const SOURCE_STAMP_VERSION: &str = "antigravity-v3";
 /// 整源刷新单次扫描 `conversations_fts` 时的有界上限，避免异常巨库撑爆内存。
 const FTS_SCAN_TOTAL_CHUNKS_LIMIT: usize = 16_384;
 const FTS_SCAN_SESSION_CHUNKS_LIMIT: usize = 512;
@@ -104,6 +104,12 @@ struct FtsChunk {
     last_modified_time: String,
     workspace: String,
     title: String,
+}
+
+#[derive(Default)]
+struct FtsSummary {
+    chunks: Vec<FtsChunk>,
+    hash: Sha256,
 }
 
 pub(super) fn default_roots(home: &Path) -> Vec<PathBuf> {
@@ -394,16 +400,17 @@ fn load_summary_metadata(connection: &Connection) -> Result<BTreeMap<String, Sum
     Ok(result)
 }
 
-fn load_fts_chunks(
+fn visit_fts_chunks(
     connection: &Connection,
     conversation_id: &str,
-) -> Result<Vec<FtsChunk>, String> {
+    visit: &mut dyn FnMut(&FtsChunk),
+) -> Result<(), String> {
     if !table_exists(connection, "conversations_fts")? {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let columns = existing_columns(connection, "conversations_fts")?;
     if !columns.contains("conversation_id") {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let col = |name: &str| {
         if columns.contains(name) {
@@ -435,23 +442,21 @@ fn load_fts_chunks(
     let mut rows = statement
         .query([conversation_id])
         .map_err(|error| format!("无法读取 conversations_fts：{error}"))?;
-    let mut chunks = Vec::new();
     while let Some(row) = rows
         .next()
         .map_err(|error| format!("遍历 conversations_fts 失败：{error}"))?
     {
         crate::request_control::check()?;
-        chunks.push(fts_chunk_from_row(row));
+        visit(&fts_chunk_from_row(row));
     }
-    Ok(chunks)
+    Ok(())
 }
 
-/// 整源刷新时单次有界扫描 `conversations_fts`，避免对 UNINDEXED 的
-/// `conversation_id` 做 N 次虚拟表全扫与临时排序。
+/// 整源扫描只保留有限的摘要分块，但为每个会话计算覆盖全部分块的指纹。
 fn load_all_fts_chunks(
     connection: &Connection,
     needed_ids: &BTreeSet<String>,
-) -> Result<BTreeMap<String, Vec<FtsChunk>>, String> {
+) -> Result<BTreeMap<String, FtsSummary>, String> {
     if needed_ids.is_empty() || !table_exists(connection, "conversations_fts")? {
         return Ok(BTreeMap::new());
     }
@@ -469,7 +474,7 @@ fn load_all_fts_chunks(
     let sql = format!(
         "select {chunk_index}, {user_body}, {agent_body}, {last_step_created_at}, \
          {last_modified_time}, {workspace}, {title}, conversation_id \
-         from conversations_fts",
+         from conversations_fts order by rowid",
         chunk_index = col("chunk_index"),
         user_body = col("user_body"),
         agent_body = col("agent_body"),
@@ -484,15 +489,13 @@ fn load_all_fts_chunks(
     let mut rows = statement
         .query([])
         .map_err(|error| format!("无法读取 conversations_fts：{error}"))?;
-    let mut grouped: BTreeMap<String, Vec<FtsChunk>> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, FtsSummary> = BTreeMap::new();
     let mut total_collected = 0_usize;
     while let Some(row) = rows
         .next()
         .map_err(|error| format!("遍历 conversations_fts 失败：{error}"))?
     {
-        if total_collected >= FTS_SCAN_TOTAL_CHUNKS_LIMIT {
-            break;
-        }
+        crate::request_control::check()?;
         let id = row
             .get::<_, Option<String>>(7)
             .unwrap_or_default()
@@ -501,14 +504,28 @@ fn load_all_fts_chunks(
             continue;
         }
         let bucket = grouped.entry(id).or_default();
-        if bucket.len() >= FTS_SCAN_SESSION_CHUNKS_LIMIT {
-            continue;
+        let chunk = fts_chunk_from_row(row);
+        bucket.hash.update(chunk.chunk_index.to_le_bytes());
+        for field in [
+            &chunk.user_body,
+            &chunk.agent_body,
+            &chunk.last_step_created_at,
+            &chunk.last_modified_time,
+            &chunk.workspace,
+            &chunk.title,
+        ] {
+            bucket.hash.update((field.len() as u64).to_le_bytes());
+            bucket.hash.update(field.as_bytes());
         }
-        bucket.push(fts_chunk_from_row(row));
-        total_collected += 1;
+        if total_collected < FTS_SCAN_TOTAL_CHUNKS_LIMIT
+            && bucket.chunks.len() < FTS_SCAN_SESSION_CHUNKS_LIMIT
+        {
+            bucket.chunks.push(chunk);
+            total_collected += 1;
+        }
     }
-    for chunks in grouped.values_mut() {
-        chunks.sort_by_key(|chunk| chunk.chunk_index);
+    for bucket in grouped.values_mut() {
+        bucket.chunks.sort_by_key(|chunk| chunk.chunk_index);
     }
     Ok(grouped)
 }
@@ -983,32 +1000,15 @@ fn parse_fts_fallback(
     source: &Source,
     conversation_id: &str,
     meta: &SummaryMeta,
-    chunks: &[FtsChunk],
+    read_chunks: impl FnOnce(&mut dyn FnMut(&FtsChunk)) -> Result<(), String>,
     visitor: &mut dyn FnMut(&Value),
     detail: bool,
-) -> (Value, String, String) {
+) -> Result<(Value, String), String> {
     let mut state = ParseState::new(database);
     state.id = conversation_id.to_string();
     state.provider = "google".into();
     let mut messages = HeadTail::new(DETAIL_MESSAGE_LIMIT);
     let mut events = detail.then(|| HeadTail::new(DETAIL_EVENT_LIMIT));
-    let mut hash = Sha256::new();
-    hash.update(
-        json!([
-            "fts",
-            conversation_id,
-            meta.title,
-            meta.preview,
-            meta.cwd,
-            meta.last_modified_time,
-            meta.last_user_input_time,
-            meta.parent_session_id,
-            meta.nesting_depth,
-            meta.step_count,
-        ])
-        .to_string()
-        .as_bytes(),
-    );
 
     if let Some(events) = events.as_mut() {
         events.push(json!({
@@ -1026,7 +1026,7 @@ fn parse_fts_fallback(
         }));
     }
 
-    for chunk in chunks {
+    read_chunks(&mut |chunk| {
         state.event_count += 1;
         if state.cwd.is_empty() && !chunk.workspace.trim().is_empty() {
             state.cwd = decode_file_uri(&chunk.workspace);
@@ -1042,9 +1042,6 @@ fn parse_fts_fallback(
             meta.last_modified_time.clone()
         };
         update_time_bounds(&mut state.timestamp, &mut state.last_timestamp, &time);
-        hash.update(chunk.chunk_index.to_le_bytes());
-        hash.update(chunk.user_body.as_bytes());
-        hash.update(chunk.agent_body.as_bytes());
         if let Some(events) = events.as_mut() {
             let user_len = chunk.user_body.chars().count();
             let agent_len = chunk.agent_body.chars().count();
@@ -1082,7 +1079,7 @@ fn parse_fts_fallback(
                 }
             }
         }
-    }
+    })?;
 
     // CLI 等环境可能没有 conversations_fts，仅有 conversation_summaries.preview。
     if state.message_count == 0 && !meta.preview.trim().is_empty() {
@@ -1111,12 +1108,6 @@ fn parse_fts_fallback(
 
     apply_summary_meta(&mut state, conversation_id, meta);
     let (mut summary, search_text) = finalize_summary(&state, database, source, meta, false);
-    let fingerprint = hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-
     let detail_value = if detail {
         let (mut message_values, omitted_messages, total_messages) = messages.finish(json!({
             "role": "system",
@@ -1168,7 +1159,7 @@ fn parse_fts_fallback(
         json!({ "summary": summary })
     };
 
-    (detail_value, search_text, fingerprint)
+    Ok((detail_value, search_text))
 }
 
 fn source_stamp(source: &Source, transcripts: &BTreeMap<String, PathBuf>) -> String {
@@ -1307,13 +1298,25 @@ pub(super) fn parse_source(
         if connection.is_none() {
             continue;
         }
-        let chunks = fts_by_id.remove(&id).unwrap_or_default();
-        let (parsed, search_text, fingerprint) =
-            parse_fts_fallback(&db_path, source, &id, &meta, &chunks, &mut |_| {}, false);
+        let FtsSummary { chunks, hash } = fts_by_id.remove(&id).unwrap_or_default();
+        let (parsed, search_text) = parse_fts_fallback(
+            &db_path,
+            source,
+            &id,
+            &meta,
+            |visit| {
+                chunks.iter().for_each(visit);
+                Ok(())
+            },
+            &mut |_| {},
+            false,
+        )?;
         let summary = parsed["summary"].clone();
         if summary["message_count"].as_u64().unwrap_or(0) == 0 {
             continue;
         }
+        let fingerprint =
+            super::json_fingerprint(&json!(["antigravity-fts-v1", meta, &hash.finalize()[..]]));
         sessions.push(ParsedSession {
             summary,
             search_text,
@@ -1370,16 +1373,15 @@ pub(super) fn visit_detail(
     };
     validate_within_root(&locator.root, db_path)?;
     let connection = open_database(db_path)?;
-    let chunks = load_fts_chunks(&connection, &locator.conversation_id)?;
-    let (detail, _, _) = parse_fts_fallback(
+    let (detail, _) = parse_fts_fallback(
         db_path,
         source,
         &locator.conversation_id,
         &locator.metadata,
-        &chunks,
+        |visit| visit_fts_chunks(&connection, &locator.conversation_id, visit),
         visitor,
         true,
-    );
+    )?;
     Ok(detail)
 }
 
@@ -1648,6 +1650,194 @@ mod tests {
     }
 
     #[test]
+    fn fts大会话完整导出与索引中段且详情准确计数() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join(SUMMARIES_DB);
+        let conn = init_summaries_db(&db_path, true);
+        conn.execute(
+            "INSERT INTO conversation_summaries
+             (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, source, last_user_input_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                "conv-huge",
+                "超大历史会话",
+                "",
+                3000,
+                "2026-11-20 10:00:00+00:00",
+                "[]",
+                "",
+                "2026-11-20 09:50:00+00:00",
+            ],
+        )
+        .unwrap();
+        let total = DETAIL_EVENT_LIMIT + 100;
+        let middle = total / 2;
+        for index in (0..total).rev() {
+            conn.execute(
+                "INSERT INTO conversations_fts
+                 (conversation_id, chunk_index, last_modified_time, last_step_created_at, title, workspace, user_body, agent_body)
+                 VALUES (?1, ?2, '', '', '', '', ?3, ?4)",
+                rusqlite::params![
+                    "conv-huge",
+                    index as i64,
+                    if index == middle {
+                        "middleprobe".to_owned()
+                    } else {
+                        format!("提问{index}")
+                    },
+                    format!("回答{index}"),
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO conversation_summaries (conversation_id, title, last_modified_time)
+             VALUES ('conv-unchanged', '另一条会话', '2026-11-20 10:00:00+00:00');
+             INSERT INTO conversations_fts (conversation_id, chunk_index, user_body)
+             VALUES ('conv-unchanged', 0, 'unchangedprobe');",
+        )
+        .unwrap();
+
+        let source = antigravity_source(dir.path().to_path_buf());
+        let index_cache = IndexCache::disabled();
+        let load_records = || {
+            parse_source(&source, &index_cache)
+                .unwrap()
+                .sessions
+                .into_iter()
+                .map(|session| {
+                    (
+                        session.summary["_key"].as_str().unwrap().to_owned(),
+                        crate::sessions::StoredSession {
+                            summary: session.summary,
+                            search_text: session.search_text,
+                            source: source.clone(),
+                            path: session.path,
+                            detail_locator: Some(crate::sessions::DetailLocator::Antigravity(
+                                session.detail_locator,
+                            )),
+                        },
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let key = "antigravity:conv-huge";
+        let unchanged_key = "antigravity:conv-unchanged";
+        let records = load_records();
+        let session = &records[key];
+        let Some(crate::sessions::DetailLocator::Antigravity(locator)) = &session.detail_locator
+        else {
+            panic!("缺少 Antigravity 会话定位");
+        };
+        let detail = parse_detail(&source, locator).unwrap();
+        let messages = detail["conversation_messages"].as_array().unwrap();
+        assert_eq!(messages.len(), DETAIL_MESSAGE_LIMIT + 1);
+        // 首端仍是首块内容，尾端仍是末块内容，截断标记如实呈现。
+        assert_eq!(messages.first().unwrap()["text"], "提问0");
+        assert_eq!(
+            messages.last().unwrap()["text"],
+            format!("回答{}", total - 1)
+        );
+        let omitted_messages = total * 2 - DETAIL_MESSAGE_LIMIT;
+        let omitted_events = total + 1 - DETAIL_EVENT_LIMIT;
+        assert_eq!(
+            detail["truncation"]["messages"],
+            json!({"total": total * 2, "omitted": omitted_messages})
+        );
+        assert_eq!(
+            detail["truncation"]["raw_events"],
+            json!({"total": total + 1, "omitted": omitted_events})
+        );
+        assert_eq!(
+            messages[DETAIL_MESSAGE_LIMIT.div_ceil(2)]["omitted_count"],
+            omitted_messages
+        );
+        let events = detail["raw_events"].as_array().unwrap();
+        assert_eq!(events.len(), DETAIL_EVENT_LIMIT + 1);
+        assert_eq!(
+            events[DETAIL_EVENT_LIMIT.div_ceil(2)]["payload"]["omitted_events"],
+            omitted_events
+        );
+        assert_eq!(detail["summary"]["detail_truncated"], true);
+        assert_eq!(detail["truncation"]["truncated"], true);
+
+        let unchanged = &records[unchanged_key];
+        let Some(crate::sessions::DetailLocator::Antigravity(unchanged_locator)) =
+            &unchanged.detail_locator
+        else {
+            panic!("缺少 Antigravity 会话定位");
+        };
+        let unchanged_fingerprint = crate::sessions::search_fingerprint(
+            &unchanged.summary,
+            &unchanged.search_text,
+            &[],
+            Some(&unchanged_locator.content_fingerprint),
+        );
+        let mut store = SessionStore {
+            summaries: records
+                .values()
+                .map(|record| record.summary.clone())
+                .collect(),
+            records,
+            sources: Vec::new(),
+            sources_config: crate::config::SourceRoots::default(),
+            index_cache: IndexCache::disabled(),
+            detail_cache: crate::sessions::DetailCache::new(crate::sessions::DETAIL_CACHE_BYTES),
+            scan_diagnostics: Default::default(),
+        };
+        let workspace = crate::workspace::WorkspaceSnapshot::default();
+        let export = store.prepare_export(key).unwrap().read(&workspace).unwrap();
+        assert_eq!(
+            export["conversation_messages"].as_array().unwrap().len(),
+            total * 2
+        );
+        assert_eq!(
+            export["conversation_messages"][middle * 2]["text"],
+            "middleprobe"
+        );
+        assert_eq!(export["export_info"]["total_messages"], total * 2);
+        assert_eq!(export["export_info"]["omitted_messages"], 0);
+        assert_eq!(export["export_info"]["partial"], false);
+
+        let query = std::collections::HashMap::from([("q".into(), "middleprobe".into())]);
+        let unchanged_query =
+            std::collections::HashMap::from([("q".into(), "unchangedprobe".into())]);
+        // 用空索引记录观察未修改会话是否被重新读取。
+        store
+            .index_cache
+            .search
+            .refresh(unchanged_key, &unchanged_fingerprint, |_| Ok(()))
+            .unwrap();
+        store.rebuild_search_index().unwrap();
+        assert_eq!(store.search(&query, &workspace).unwrap()["total"], 1);
+
+        conn.execute(
+            "UPDATE conversations_fts SET user_body = 'revisedprobe'
+             WHERE conversation_id = 'conv-huge' AND chunk_index = ?1",
+            [middle as i64],
+        )
+        .unwrap();
+        let refreshed = load_records();
+        assert_eq!(refreshed[key].search_text, store.records[key].search_text);
+        store.records = refreshed;
+        assert!(
+            store
+                .rebuild_search_index_with_progress(|_, _| Ok(()))
+                .unwrap()
+        );
+        assert_eq!(store.search(&query, &workspace).unwrap()["total"], 0);
+        let revised_query = std::collections::HashMap::from([("q".into(), "revisedprobe".into())]);
+        assert_eq!(
+            store.search(&revised_query, &workspace).unwrap()["total"],
+            1
+        );
+        assert_eq!(
+            store.search(&unchanged_query, &workspace).unwrap()["total"],
+            0
+        );
+    }
+
+    #[test]
     fn 监听路径规则排除shm且超长正文截断() {
         let dir = tempdir().unwrap();
         assert!(matches_path(dir.path(), &dir.path().join(SUMMARIES_DB)));
@@ -1806,8 +1996,18 @@ mod tests {
         let brain_dir = ag_root.join("brain").join("shared-uuid");
         let logs_dir = brain_dir.join(".system_generated").join("logs");
         fs::create_dir_all(&logs_dir).unwrap();
+        // 带伴随文件的 artifact 组归属明确，删除会话时一并清理；
+        // 无伴随证据的裸文件归属无法确认，必须保留。
         let artifact = brain_dir.join("task.md");
         fs::write(&artifact, "旧版 Gemini artifact").unwrap();
+        fs::write(
+            brain_dir.join("task.md.metadata.json"),
+            json!({ "updatedAt": "2026-12-03T03:00:00Z" }).to_string(),
+        )
+        .unwrap();
+        fs::write(brain_dir.join("task.md.resolved"), "已解决的产物").unwrap();
+        let stray = brain_dir.join("stray-notes.md");
+        fs::write(&stray, "归属不明的裸文件").unwrap();
         let transcript = logs_dir.join(TRANSCRIPT_FULL);
         fs::write(
             &transcript,
@@ -1879,13 +2079,39 @@ mod tests {
         assert!(store.detail("gemini:shared-uuid").is_ok());
         assert!(store.detail("antigravity:shared-uuid").is_ok());
 
-        // 从 Gemini 侧永久删除会话，只清理 Gemini 日志和顶层 artifact，绝不删除 Antigravity 转录。
+        let error = store
+            .delete_session_with_backup("gemini:shared-uuid", |_, _, paths| {
+                Ok(json!({ "copied_files": paths.len() - 1 }))
+            })
+            .unwrap_err();
+        assert_eq!(error.code, crate::error::ApiError::FILE_CHANGED);
+        assert!(artifact.is_file());
+
+        let stray_companion = brain_dir.join("stray-notes.md.metadata.json");
+        let error = store
+            .delete_session_with_backup("gemini:shared-uuid", |_, _, paths| {
+                assert!(!paths.contains(&stray));
+                fs::write(&stray_companion, "{}").unwrap();
+                Ok(json!({ "copied_files": paths.len() }))
+            })
+            .unwrap_err();
+        assert_eq!(error.code, crate::error::ApiError::FILE_CHANGED);
+        assert!(stray.is_file());
+        assert!(stray_companion.is_file());
+        assert!(artifact.is_file());
+        fs::remove_file(stray_companion).unwrap();
+
+        // 从 Gemini 侧永久删除会话，只清理 Gemini 日志和归属确认的顶层 artifact 组，
+        // 绝不删除 Antigravity 转录与归属无法确认的裸文件。
         store
             .delete_session_with_backup("gemini:shared-uuid", |_, _, paths| {
                 Ok(json!({ "copied_files": paths.len(), "path": "" }))
             })
             .unwrap();
         assert!(!artifact.exists());
+        assert!(!brain_dir.join("task.md.metadata.json").exists());
+        assert!(!brain_dir.join("task.md.resolved").exists());
+        assert!(stray.is_file());
         assert!(transcript.is_file());
         let ag_detail = store.detail("antigravity:shared-uuid").unwrap();
         assert_eq!(

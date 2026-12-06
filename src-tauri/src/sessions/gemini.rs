@@ -20,6 +20,7 @@ use super::{
     legacy_timestamp, message_value, nullable_string, replace_file_contents, truncate_message,
 };
 use crate::cache::IndexCache;
+use crate::error::ApiError;
 
 const GEMINI_CACHE_KIND: &str = "gemini_file_v1";
 const GEMINI_CHAT_CACHE_KIND: &str = "gemini_chat_v2";
@@ -1729,34 +1730,82 @@ fn locator_log_path(locator: &DetailLocator, value: &Value) -> Result<PathBuf, S
         .ok_or_else(|| "消息不属于当前 Gemini 会话".to_string())
 }
 
-/// 枚举 Gemini 实际读取的旧版顶层 artifact 文件（本体、`.metadata.json` 与 `.resolved*`），
-/// 严格不进入 `.system_generated` 等子目录，避免跨来源触碰 Antigravity 转录。
-fn brain_artifact_files(brain_dir: &Path) -> Vec<PathBuf> {
+/// `<name>.resolved.N` 片段命名：结尾为 `.resolved.` 加十进制序号，返回 artifact 主名。
+fn resolved_fragment_base(name: &str) -> Option<&str> {
+    let (stem, index) = name.rsplit_once('.')?;
+    if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    stem.strip_suffix(".resolved")
+}
+
+/// 共享目录里，只有主体和至少一个伴随文件同时存在时才确认 Gemini 归属。
+fn brain_artifact_groups(brain_dir: &Path) -> BTreeMap<PathBuf, Vec<PathBuf>> {
     let Ok(metadata) = fs::symlink_metadata(brain_dir) else {
-        return Vec::new();
+        return BTreeMap::new();
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Vec::new();
+    if !metadata.is_dir() {
+        return BTreeMap::new();
     }
     let Ok(entries) = fs::read_dir(brain_dir) else {
-        return Vec::new();
+        return BTreeMap::new();
     };
-    let mut files = Vec::new();
+    let mut companions: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    let mut primaries = BTreeMap::new();
     for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_file() {
+        if !entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
         if name.to_ascii_lowercase().starts_with("uploaded_") {
             continue;
         }
-        files.push(entry.path());
+        if let Some(base) = name
+            .strip_suffix(".metadata.json")
+            .or_else(|| name.strip_suffix(".resolved"))
+            .or_else(|| resolved_fragment_base(&name))
+        {
+            companions
+                .entry(base.to_owned())
+                .or_default()
+                .push(entry.path());
+        } else {
+            primaries.insert(name, entry.path());
+        }
     }
-    files.sort();
-    files
+    primaries
+        .into_iter()
+        .filter_map(|(name, path)| Some((path, companions.remove(&name)?)))
+        .collect()
+}
+
+fn artifact_message_target(
+    brain_dir: &Path,
+    delete_ref: &Value,
+) -> Result<(PathBuf, bool), String> {
+    let path = delete_ref["path"]
+        .as_str()
+        .map(PathBuf::from)
+        .ok_or_else(|| "Gemini artifact 删除标识缺少路径".to_string())?;
+    if path.parent() == Some(brain_dir) && !is_artifact_metadata(&path) {
+        for (primary, companions) in brain_artifact_groups(brain_dir) {
+            if path == primary {
+                return Ok((path, true));
+            }
+            if companions.contains(&path) {
+                return Ok((path, companions.len() == 1));
+            }
+        }
+    }
+    Err("消息不属于当前 Gemini artifact 组；请刷新详情后重试".into())
+}
+
+fn is_artifact_metadata(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".metadata.json"))
 }
 
 /// 监听事件过滤：仅匹配 Gemini 真实消费的 `tmp/` 与 `antigravity/brain/<id>` 顶层 artifact，
@@ -1789,11 +1838,40 @@ pub(super) fn session_backup_paths(
     source: &Source,
     locator: &DetailLocator,
 ) -> Result<Vec<PathBuf>, String> {
-    let mut paths = locator.paths.clone();
-    paths.extend(locator.chat_paths.iter().cloned());
-    paths.extend(locator.shadowed_chat_paths.iter().cloned());
     let brain_dir = brain_session_dir(source, &locator.session_id)?;
-    paths.extend(brain_artifact_files(&brain_dir));
+    session_paths(locator, &brain_artifact_groups(&brain_dir))
+}
+
+fn session_paths(
+    locator: &DetailLocator,
+    artifact_groups: &BTreeMap<PathBuf, Vec<PathBuf>>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    for path in locator
+        .paths
+        .iter()
+        .chain(&locator.shadowed_chat_paths)
+        .chain(&locator.chat_paths)
+    {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => paths.push(path.clone()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(format!("Gemini 会话路径不是普通文件：{}", path.display())),
+            Err(error) => {
+                return Err(format!(
+                    "无法检查 Gemini 会话文件（{}）：{error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let mut artifacts = artifact_groups
+        .iter()
+        .flat_map(|(primary, companions)| std::iter::once(primary).chain(companions))
+        .cloned()
+        .collect::<Vec<_>>();
+    artifacts.sort();
+    paths.extend(artifacts);
     Ok(paths)
 }
 
@@ -1806,23 +1884,75 @@ pub(super) fn message_backup_paths(
         Some("gemini_log") => Ok(vec![locator_log_path(locator, &delete_ref["path"])?]),
         Some("gemini_artifact") => {
             let brain_dir = brain_session_dir(source, &locator.session_id)?;
-            let path = delete_ref["path"]
-                .as_str()
-                .map(PathBuf::from)
-                .ok_or_else(|| "Gemini artifact 删除标识缺少路径".to_string())?;
-            if !path.starts_with(&brain_dir) || path == brain_dir {
-                return Err("消息不属于当前 Gemini artifact 目录".into());
-            }
-            Ok(vec![path])
+            artifact_message_target(&brain_dir, delete_ref).map(|(path, _)| vec![path])
         }
         _ => Err("消息删除标识与 Gemini 格式不匹配".into()),
     }
 }
 
-pub(super) fn delete_session(source: &Source, locator: &DetailLocator) -> Result<usize, String> {
+fn remove_artifact_group(
+    primary: &Path,
+    companions: &[PathBuf],
+    mut remove_file: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<usize, String> {
+    for path in companions {
+        remove_file(path)
+            .map_err(|error| format!("无法删除 Gemini 产物（{}）：{error}", path.display()))?;
+    }
+    if let Err(error) = remove_file(primary) {
+        let message = format!("无法删除 Gemini 产物（{}）：{error}", primary.display());
+        // 主体仍在时，恢复一个空伴随文件以便重试；原文已保存在备份中。
+        if error.kind() != std::io::ErrorKind::NotFound
+            && let Some(path) = companions.last()
+            && let Err(restore_error) = File::create_new(path)
+            && restore_error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(format!(
+                "{message}；无法恢复产物归属标记（{}）：{restore_error}",
+                path.display()
+            ));
+        }
+        return Err(message);
+    }
+    Ok(companions.len() + 1)
+}
+
+pub(super) fn delete_session(
+    source: &Source,
+    locator: &DetailLocator,
+    backed_up_paths: &[PathBuf],
+) -> Result<usize, ApiError> {
     let brain_dir = brain_session_dir(source, &locator.session_id)?;
+    let artifact_groups = brain_artifact_groups(&brain_dir);
+    if session_paths(locator, &artifact_groups)? != backed_up_paths {
+        return Err(ApiError::new(
+            ApiError::FILE_CHANGED,
+            "会话文件在备份期间发生变化；请刷新列表后重试",
+        ));
+    }
     let mut deleted_files = 0_usize;
-    for path in &locator.paths {
+    // 先处理产物，失败后会话记录仍可用于重试。每组最后移除主体。
+    for (primary, companions) in &artifact_groups {
+        deleted_files += remove_artifact_group(primary, companions, |path| fs::remove_file(path))?;
+    }
+    if !artifact_groups.is_empty()
+        && let Err(error) = fs::remove_dir(&brain_dir)
+        && !matches!(
+            error.kind(),
+            std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::NotFound
+        )
+    {
+        return Err(format!(
+            "无法移除 Gemini 产物目录（{}）：{error}",
+            brain_dir.display()
+        )
+        .into());
+    }
+    for path in locator
+        .paths
+        .iter()
+        .filter(|path| backed_up_paths.contains(path))
+    {
         let removed = rewrite_log_file(path, |_, record| {
             record.get("sessionId").and_then(Value::as_str) == Some(locator.session_id.as_str())
         })?;
@@ -1833,31 +1963,13 @@ pub(super) fn delete_session(source: &Source, locator: &DetailLocator) -> Result
     // chats 文件（含被 .jsonl 隐藏的旧版 .json 副本）是会话独占的，整体移除；
     // 删除前已由调用方完成备份。
     for path in locator
-        .chat_paths
+        .shadowed_chat_paths
         .iter()
-        .chain(&locator.shadowed_chat_paths)
+        .chain(&locator.chat_paths)
+        .filter(|path| backed_up_paths.contains(path))
     {
-        if path.is_file() {
-            fs::remove_file(path).map_err(error_text)?;
-            deleted_files += 1;
-        }
-    }
-    // 仅删除 Gemini 消费的顶层 artifact 文件，不递归移除 `.system_generated` 等
-    // Antigravity 目录；目录完全清空后才删除空目录本身。
-    let artifact_files = brain_artifact_files(&brain_dir);
-    for file in &artifact_files {
-        if file.is_file() {
-            fs::remove_file(file).map_err(error_text)?;
-            deleted_files += 1;
-        }
-    }
-    if !artifact_files.is_empty()
-        && fs::read_dir(&brain_dir)
-            .ok()
-            .and_then(|mut entries| entries.next())
-            .is_none()
-    {
-        let _ = fs::remove_dir(&brain_dir);
+        fs::remove_file(path).map_err(error_text)?;
+        deleted_files += 1;
     }
     if deleted_files == 0 {
         return Err("原始文件已经变化，未找到要删除的 Gemini 会话".into());
@@ -1891,13 +2003,7 @@ pub(super) fn delete_message(
             Ok(())
         }
         Some("gemini_artifact") => {
-            let path = delete_ref["path"]
-                .as_str()
-                .map(PathBuf::from)
-                .ok_or_else(|| "Gemini artifact 删除标识缺少路径".to_string())?;
-            if !path.starts_with(&brain_dir) || path == brain_dir {
-                return Err("消息不属于当前 Gemini artifact 目录".into());
-            }
+            let (path, preserve_group) = artifact_message_target(&brain_dir, delete_ref)?;
             let metadata = fs::symlink_metadata(&path).map_err(|error| {
                 format!("无法读取 Gemini artifact（{}）：{error}", path.display())
             })?;
@@ -1910,8 +2016,14 @@ pub(super) fn delete_message(
             if delete_ref["content_fingerprint"].as_str() != Some(fingerprint.as_str()) {
                 return Err("原始文件已经变化；请刷新详情后重试".into());
             }
-            fs::remove_file(&path)
-                .map_err(|error| format!("无法删除 Gemini artifact（{}）：{error}", path.display()))
+            if preserve_group {
+                // 清空已备份的消息正文，保留其余文件所需的归属证据。
+                replace_file_contents(&path, |_| Ok(()))
+            } else {
+                fs::remove_file(&path).map_err(|error| {
+                    format!("无法删除 Gemini artifact（{}）：{error}", path.display())
+                })
+            }
         }
         _ => Err("消息删除标识与 Gemini 格式不匹配".into()),
     }
@@ -2013,44 +2125,37 @@ fn visit_brain_messages(
         return;
     }
     let brain_dir = root.join("antigravity").join("brain").join(session_id);
-    let Ok(entries) = fs::read_dir(&brain_dir) else {
-        return;
-    };
-    let mut entries = entries.flatten().collect::<Vec<_>>();
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".metadata.json")
-            || name.ends_with(".resolved")
-            || name.to_ascii_lowercase().starts_with("uploaded_")
-        {
-            continue;
-        }
-        let prompt = read_text_limited(&entry.path(), DETAIL_TEXT_LIMIT).unwrap_or_default();
+    for (primary, mut companions) in brain_artifact_groups(&brain_dir) {
+        let name = primary.file_name().unwrap_or_default().to_string_lossy();
+        let prompt = read_text_limited(&primary, DETAIL_TEXT_LIMIT).unwrap_or_default();
         let prompt = prompt.trim();
         if !prompt.is_empty() {
-            let timestamp =
-                read_text_limited(&brain_dir.join(format!("{name}.metadata.json")), 16_384)
-                    .and_then(|content| serde_json::from_str::<Value>(&content).ok())
-                    .and_then(|metadata| legacy_timestamp(&metadata, &["updatedAt"]))
-                    .unwrap_or_default();
-            callback("user", prompt, &timestamp, "artifact", &entry.path());
+            let timestamp = companions
+                .iter()
+                .find(|path| is_artifact_metadata(path))
+                .and_then(|path| read_text_limited(path, 16_384))
+                .and_then(|content| serde_json::from_str::<Value>(&content).ok())
+                .and_then(|metadata| legacy_timestamp(&metadata, &["updatedAt"]))
+                .unwrap_or_default();
+            callback("user", prompt, &timestamp, "artifact", &primary);
         }
 
-        let resolved_path = brain_dir.join(format!("{name}.resolved"));
-        visit_resolved(&resolved_path, &name, &mut callback);
-        for index in 0.. {
-            let fragment = PathBuf::from(format!("{}.{}", resolved_path.display(), index));
-            if !fragment.is_file() {
-                break;
-            }
-            visit_resolved(&fragment, &name, &mut callback);
+        companions.retain(|path| !is_artifact_metadata(path));
+        companions.sort_by_cached_key(|path| {
+            let suffix = path
+                .extension()
+                .and_then(|suffix| suffix.to_str())
+                .unwrap_or_default();
+            let index = suffix.trim_start_matches('0');
+            (
+                suffix != "resolved",
+                index.len(),
+                index.to_owned(),
+                path.clone(),
+            )
+        });
+        for path in companions {
+            visit_resolved(&path, &name, &mut callback);
         }
     }
 }
@@ -2092,13 +2197,21 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        chat_message_values, delete_message, delete_session, parse_detail, parse_source,
-        session_backup_paths, visit_detail,
+        chat_message_values, delete_message, parse_detail, parse_source, session_backup_paths,
+        visit_detail,
     };
     use crate::{
         cache::IndexCache,
         sessions::{DETAIL_EVENT_LIMIT, DETAIL_MESSAGE_LIMIT, Source, SourceFormat},
     };
+
+    fn delete_session(
+        source: &Source,
+        locator: &super::DetailLocator,
+    ) -> Result<usize, crate::error::ApiError> {
+        let paths = session_backup_paths(source, locator)?;
+        super::delete_session(source, locator, &paths)
+    }
 
     #[test]
     fn chats_图片部分使用占位() {
@@ -2332,6 +2445,7 @@ mod tests {
             format!("message-{duplicated_index}"),
         )
         .unwrap();
+        std::fs::write(brain_dir.join("prompt.metadata.json"), "{}").unwrap();
 
         let source = source(directory.path());
         let parsed = parse_source(&source, &IndexCache::disabled()).unwrap();
@@ -2419,6 +2533,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(brain_dir.join("prompt"), "原始提示").unwrap();
+        std::fs::write(brain_dir.join("prompt.metadata.json"), "{}").unwrap();
         let cache = IndexCache::open_at(&directory.path().join("index.sqlite"));
 
         let first = parse_source(&source(directory.path()), &cache).unwrap();
@@ -2470,6 +2585,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(brain_dir.join("prompt"), "继续").unwrap();
+        std::fs::write(brain_dir.join("prompt.metadata.json"), "{}").unwrap();
 
         let parsed = parse_source(&source(directory.path()), &IndexCache::disabled()).unwrap();
         assert_eq!(parsed.sessions[0].summary["message_count"], 2);
@@ -2956,5 +3072,254 @@ mod tests {
         let messages = chat_message_values(&record);
         assert_eq!(messages[0]["role"], "system");
         assert_eq!(messages[0]["synthetic_context"], true);
+    }
+
+    #[test]
+    fn brain展示备份与删除共用artifact归属() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let log_dir = root.join("tmp").join("queue");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(
+            log_dir.join("logs.json"),
+            json!([{ "sessionId": "own1", "messageId": 1, "type": "user", "message": "问题" }])
+                .to_string(),
+        )
+        .unwrap();
+        let brain_dir = root.join("antigravity").join("brain").join("own1");
+        std::fs::create_dir_all(&brain_dir).unwrap();
+        // 归属明确：主体伴随 metadata / resolved / 不连续序号片段任一证据即确认整组。
+        let confirmed = [
+            "prompt-a",
+            "prompt-a.metadata.json",
+            "prompt-a.resolved",
+            "prompt-a.resolved.0",
+            "prompt-a.resolved.2",
+            "prompt-a.resolved.10",
+            "meta-only",
+            "meta-only.metadata.json",
+            "resolved-only",
+            "resolved-only.resolved",
+            "fragment-only",
+            "fragment-only.resolved.2",
+        ];
+        for name in confirmed {
+            std::fs::write(brain_dir.join(name), name).unwrap();
+        }
+        // 归属无法确认：裸主体、孤儿伴随文件、uploaded_ 前缀，一律保留。
+        let preserved = [
+            "bare-notes",
+            "orphan.metadata.json",
+            "orphan.resolved",
+            "orphan.resolved.1",
+            "uploaded_photo.png",
+        ];
+        for name in preserved {
+            std::fs::write(brain_dir.join(name), "内容").unwrap();
+        }
+        let generated = brain_dir.join(".system_generated");
+        std::fs::create_dir_all(&generated).unwrap();
+        std::fs::write(generated.join("transcript_full.jsonl"), "{}").unwrap();
+
+        let source = source(root);
+        let parsed = parse_source(&source, &IndexCache::disabled()).unwrap();
+        let session = &parsed.sessions[0];
+        let detail = parse_detail(&source, &session.detail_locator).unwrap();
+        let artifacts = detail["conversation_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["source_type"] == "artifact")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            artifacts
+                .iter()
+                .map(|message| message["text"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "fragment-only",
+                "fragment-only.resolved.2",
+                "meta-only",
+                "prompt-a",
+                "prompt-a.resolved",
+                "prompt-a.resolved.0",
+                "prompt-a.resolved.2",
+                "prompt-a.resolved.10",
+                "resolved-only",
+                "resolved-only.resolved",
+            ]
+        );
+        for name in preserved.into_iter().chain(["meta-only.metadata.json"]) {
+            let delete_ref = json!({
+                "kind": "gemini_artifact",
+                "path": brain_dir.join(name),
+                "content_fingerprint": super::json_fingerprint(&json!(if name == "meta-only.metadata.json" { name } else { "内容" })),
+            });
+            assert!(
+                super::message_backup_paths(&source, &session.detail_locator, &delete_ref).is_err()
+            );
+            assert!(delete_message(&source, &session.detail_locator, &delete_ref).is_err());
+        }
+        // 备份范围与删除范围一致：确认组全部纳入，保留文件一律不在备份中。
+        let backup_paths = session_backup_paths(&source, &session.detail_locator).unwrap();
+        for name in confirmed {
+            assert!(
+                backup_paths.contains(&brain_dir.join(name)),
+                "备份应包含 {name}"
+            );
+        }
+        for name in preserved {
+            assert!(
+                !backup_paths.contains(&brain_dir.join(name)),
+                "备份不应包含 {name}"
+            );
+        }
+
+        let fragment_ref = &artifacts
+            .iter()
+            .find(|message| message["text"] == "prompt-a.resolved.2")
+            .unwrap()["_delete_ref"];
+        let fragment_path = brain_dir.join("prompt-a.resolved.2");
+        assert_eq!(
+            super::message_backup_paths(&source, &session.detail_locator, fragment_ref).unwrap(),
+            vec![fragment_path.clone()]
+        );
+        delete_message(&source, &session.detail_locator, fragment_ref).unwrap();
+        assert!(!fragment_path.exists());
+
+        delete_session(&source, &session.detail_locator).unwrap();
+        for name in confirmed {
+            assert!(!brain_dir.join(name).exists(), "{name} 应被删除");
+        }
+        for name in preserved {
+            assert!(brain_dir.join(name).is_file(), "{name} 应保留");
+        }
+        assert!(generated.join("transcript_full.jsonl").is_file());
+        assert!(brain_dir.is_dir(), "目录内仍有保留文件，不应移除");
+    }
+
+    #[test]
+    fn 产物组删除失败后保留归属以供重试() {
+        for blocked_file in ["prompt.resolved", "prompt"] {
+            let dir = tempdir().unwrap();
+            let primary = dir.path().join("prompt");
+            let companions = [
+                dir.path().join("prompt.metadata.json"),
+                dir.path().join("prompt.resolved"),
+            ];
+            std::fs::write(&primary, "提问").unwrap();
+            for path in &companions {
+                std::fs::write(path, "伴随内容").unwrap();
+            }
+
+            let error = super::remove_artifact_group(&primary, &companions, |path| {
+                if path == dir.path().join(blocked_file) {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                std::fs::remove_file(path)
+            })
+            .unwrap_err();
+            assert!(error.contains(blocked_file));
+            assert_eq!(std::fs::read_to_string(&primary).unwrap(), "提问");
+            let remaining = super::brain_artifact_groups(dir.path());
+            assert_eq!(remaining[&primary], [companions[1].clone()]);
+            if blocked_file == "prompt.resolved" {
+                assert_eq!(std::fs::read_to_string(&companions[1]).unwrap(), "伴随内容");
+            } else {
+                assert_eq!(std::fs::metadata(&companions[1]).unwrap().len(), 0);
+            }
+
+            super::remove_artifact_group(&primary, &remaining[&primary], |path| {
+                std::fs::remove_file(path)
+            })
+            .unwrap();
+            assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn 删除二文件产物组中的任一消息后保留另一条() {
+        for (deleted, retained) in [("prompt", "prompt.resolved"), ("prompt.resolved", "prompt")] {
+            let directory = tempdir().unwrap();
+            let root = directory.path();
+            let log_dir = root.join("tmp").join("queue");
+            std::fs::create_dir_all(&log_dir).unwrap();
+            std::fs::write(
+                log_dir.join("logs.json"),
+                r#"[{"sessionId":"pair","messageId":1,"type":"user","message":"日志提问"}]"#,
+            )
+            .unwrap();
+            let brain_dir = root.join("antigravity").join("brain").join("pair");
+            std::fs::create_dir_all(&brain_dir).unwrap();
+            for name in [deleted, retained] {
+                std::fs::write(brain_dir.join(name), name).unwrap();
+            }
+
+            let source = source(root);
+            let parsed = parse_source(&source, &IndexCache::disabled()).unwrap();
+            let locator = &parsed.sessions[0].detail_locator;
+            let before = parse_detail(&source, locator).unwrap();
+            let delete_ref = &before["conversation_messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["text"] == deleted)
+                .unwrap()["_delete_ref"];
+            assert_eq!(
+                super::message_backup_paths(&source, locator, delete_ref).unwrap(),
+                [brain_dir.join(deleted)]
+            );
+            delete_message(&source, locator, delete_ref).unwrap();
+            assert_eq!(std::fs::read(brain_dir.join(deleted)).unwrap(), b"");
+            assert_eq!(
+                std::fs::read_to_string(brain_dir.join(retained)).unwrap(),
+                retained
+            );
+
+            let mut visited = Vec::new();
+            visit_detail(&source, locator, &mut |message| {
+                visited.push(message["text"].as_str().unwrap().to_owned());
+            })
+            .unwrap();
+            assert_eq!(visited, ["日志提问", retained]);
+            let after = parse_detail(&source, locator).unwrap();
+            let artifacts = after["conversation_messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["source_type"] == "artifact")
+                .map(|message| message["text"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(artifacts, [retained]);
+
+            let backup = session_backup_paths(&source, locator).unwrap();
+            assert!(backup.contains(&brain_dir.join(retained)));
+            assert!(backup.contains(&brain_dir.join(deleted)));
+            delete_session(&source, locator).unwrap();
+            assert!(!brain_dir.exists());
+        }
+    }
+
+    #[test]
+    fn brain目录清空后仅移除空目录本身() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let log_dir = root.join("tmp").join("queue");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(
+            log_dir.join("logs.json"),
+            json!([{ "sessionId": "own2", "messageId": 1, "type": "user", "message": "问题" }])
+                .to_string(),
+        )
+        .unwrap();
+        let brain_dir = root.join("antigravity").join("brain").join("own2");
+        std::fs::create_dir_all(&brain_dir).unwrap();
+        std::fs::write(brain_dir.join("prompt"), "提问").unwrap();
+        std::fs::write(brain_dir.join("prompt.metadata.json"), "{}").unwrap();
+
+        let source = source(root);
+        let parsed = parse_source(&source, &IndexCache::disabled()).unwrap();
+        delete_session(&source, &parsed.sessions[0].detail_locator).unwrap();
+        assert!(!brain_dir.exists(), "确认组删净后空目录本身应移除");
     }
 }

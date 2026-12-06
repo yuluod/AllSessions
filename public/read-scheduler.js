@@ -5,6 +5,10 @@ export function createReadScheduler() {
   const lanes = new Map();
   return function schedule(lane, run, signal) {
     if (!lane || !signal) return run();
+    if (signal.aborted) {
+      recordMetric("read.skipped");
+      return Promise.reject(new DOMException("请求已取消", "AbortError"));
+    }
     return new Promise((resolve, reject) => {
       let state = lanes.get(lane);
       if (!state) {
@@ -28,7 +32,6 @@ export function createReadScheduler() {
       }
       state.pending = entry;
       signal.addEventListener("abort", abort, { once: true });
-      if (signal.aborted) abort();
       const pump = async () => {
         if (state.running) return;
         state.running = true;

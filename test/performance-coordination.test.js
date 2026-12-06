@@ -14,7 +14,15 @@ import {
   resetPerformanceMetrics,
   recordMetric,
 } from "../public/performance-metrics.js";
-import { fetchJson } from "../public/api-client.js";
+import { DESKTOP_RUNTIME_REQUIRED, fetchJson } from "../public/api-client.js";
+
+test("普通浏览器中的应用数据请求以缺少桌面运行时报错", async (t) => {
+  globalThis.window = {};
+  t.after(() => delete globalThis.window);
+  await assert.rejects(fetchJson("/api/sessions"), {
+    code: DESKTOP_RUNTIME_REQUIRED,
+  });
+});
 
 test("只读 IPC 取消通知后端，写请求不携带取消标识", async (t) => {
   const original = globalThis.window;
@@ -118,6 +126,44 @@ test("只读队列丢弃中间请求，写操作不参与替代", async () => {
   await Promise.all([first, third, rejected]);
   assert.deepEqual(calls, [1, "write", 3]);
   assert.equal(readLane("/api/refresh"), null);
+});
+
+test("入队前已取消的搜索不会替代有效搜索", async (t) => {
+  const first = Promise.withResolvers();
+  const runningUrl = "/api/search?q=running";
+  const pendingUrl = "/api/search?q=pending";
+  const calls = [];
+  globalThis.window = {
+    __TAURI__: {
+      core: {
+        invoke(command, { request }) {
+          assert.equal(command, "request_json");
+          calls.push(request.url);
+          return request.url === runningUrl
+            ? first.promise
+            : Promise.resolve(request.url);
+        },
+      },
+    },
+  };
+  t.after(() => delete globalThis.window);
+  const running = fetchJson(runningUrl, {
+    signal: new AbortController().signal,
+  });
+  const pending = fetchJson(pendingUrl, {
+    signal: new AbortController().signal,
+  });
+  const cancelled = fetchJson("/api/search?q=cancelled", {
+    signal: AbortSignal.abort(),
+  });
+  const results = Promise.allSettled([running, pending, cancelled]);
+  first.resolve(runningUrl);
+  const [runningResult, pendingResult, cancelledResult] = await results;
+  assert.deepEqual(runningResult, { status: "fulfilled", value: runningUrl });
+  assert.deepEqual(pendingResult, { status: "fulfilled", value: pendingUrl });
+  assert.equal(cancelledResult.status, "rejected");
+  assert.equal(cancelledResult.reason.name, "AbortError");
+  assert.deepEqual(calls, [runningUrl, pendingUrl]);
 });
 
 test("等待期间取消不会执行任务，通道释放后能继续请求", async () => {

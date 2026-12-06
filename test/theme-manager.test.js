@@ -61,6 +61,28 @@ const {
   toggleScheme,
 } = await import("../public/theme-manager.js");
 
+test("样式入口先加载基础和主题参数，最后加载共享组件和响应式覆盖", async () => {
+  const css = await fs.readFile(
+    path.join(rootDir, "public/styles.css"),
+    "utf8"
+  );
+  const imports = Array.from(
+    css.matchAll(/^@import url\("\.\/styles\/([^"]+)"\);/gm),
+    ([, file]) => file
+  );
+  const themeImports = imports.filter((file) => file.startsWith("themes/"));
+  assert.deepEqual(
+    new Set(themeImports),
+    new Set(THEMES.map((theme) => `themes/${theme}.css`))
+  );
+  assert.deepEqual(imports.slice(0, themeImports.length + 1), [
+    "foundation.css",
+    ...themeImports,
+  ]);
+  assert.deepEqual(imports.slice(-2), ["components.css", "responsive.css"]);
+  assert.equal(new Set(imports).size, imports.length);
+});
+
 test("主题管理器声明六套主题、三种明暗偏好和三档界面密度", () => {
   assert.deepEqual(THEMES, [
     "greenbar",

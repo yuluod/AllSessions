@@ -170,7 +170,13 @@ test("桌面运行时完全由 Rust 与 Tauri 提供", async () => {
   assert.match(config, /"devCsp"[\s\S]*?ws:\/\/127\.0\.0\.1:3210/);
   assert.match(config, /"withGlobalTauri": true/);
   assert.match(config, /"installMode": "currentUser"/);
-  assert.doesNotMatch(config, /"csp": null/);
+  const directives = JSON.parse(config).app.security.csp.split(";");
+  assert.deepEqual(
+    directives
+      .map((value) => value.trim())
+      .filter((value) => value.startsWith("connect-src ")),
+    ["connect-src 'none'"]
+  );
   assert.match(cargo, /rusqlite/);
   assert.match(cargo, /notify =/);
   assert.match(rustSource, /TrayIconBuilder/);

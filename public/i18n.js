@@ -556,6 +556,7 @@ const DICT = {
       "当前显示条件下没有可显示的消息，可调整角色筛选或显示选项。",
     noRawEvents: "这个会话没有原始事件记录，建议切到对话视图查看。",
     partialDetail: "安全截断",
+    codexHistoryIncomplete: "Codex 历史前缀不完整",
     detailMessagesOmitted: "为安全展示已省略中间 {n} 条消息",
     detailMessageTextTruncated: "这条消息正文过长，仅显示前 {n} 个字符",
     imageAttachment: "会话图片",
@@ -1550,6 +1551,7 @@ const DICT = {
     noRawEvents:
       "This session has no raw event records. Switch to the Conversation tab.",
     partialDetail: "Safely truncated",
+    codexHistoryIncomplete: "Codex history prefix incomplete",
     detailMessagesOmitted:
       "{n} messages in the middle were omitted for safe display",
     detailMessageTextTruncated:

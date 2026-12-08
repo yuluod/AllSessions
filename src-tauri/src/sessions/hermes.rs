@@ -9,8 +9,7 @@
 //! - root 也可以直接指向某个 state.db 文件。
 //!
 //! 解析要点（对齐官方 session-storage 文档）：
-//! - 就地压缩：旧消息行 `active=0` 归档，保留上下文重新插入 `active=1`；
-//!   只读取 active 行，避免同一条消息出现两代。
+//! - 就地压缩：按消息身份折叠活跃行和压缩行，最新副本已撤回时隐藏整组。
 //! - 委托子代理会话（`source='subagent'` 或 `model_config` 带
 //!   `$._delegate_from` 标记）不进列表。
 //! - 时间戳为 Unix epoch 浮点，统一转 ISO 8601。
@@ -19,7 +18,7 @@
 //!   顺序回退。
 //! - 压缩分裂产生的 `parent_session_id` 链不合并：每代都是独立会话，
 //!   且该字段在 AllSessions 里有子代理语义，不填充以免误导。
-//! - 官方 schema_version 已到 30 且列集随版本增减，查询按现存列自适应，
+//! - 按现存列适配不同 schema 版本，
 //!   缺失的列以 null 占位，旧库与新库共用同一解析路径。
 //!
 //! 来源整体只读，不生成 `_delete_ref`。
@@ -38,8 +37,8 @@ use sha2::{Digest, Sha256};
 
 use super::{
     DETAIL_EVENT_LIMIT, DETAIL_MESSAGE_LIMIT, HeadTail, ParseState, SEARCH_TEXT_LIMIT, Source,
-    append_limited, attach_message_key, message_value, summary_search_text, timestamp_from_millis,
-    truncate_message,
+    append_limited, attach_message_key, error_text, message_value, summary_search_text,
+    timestamp_from_millis, truncate_message,
 };
 use crate::cache::IndexCache;
 
@@ -94,6 +93,55 @@ struct MessageRow {
     timestamp: f64,
     reasoning: String,
     codex_message_items: String,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct DisplayKey {
+    role: String,
+    content: Option<String>,
+    timestamp: u64,
+    tool_call_id: String,
+    tool_calls: String,
+    tool_name: String,
+}
+
+impl DisplayKey {
+    fn from_row(row: &MessageRow, steer: Option<String>) -> Self {
+        let stable_calls = (row.role == "assistant")
+            .then(|| serde_json::from_str::<Vec<Value>>(&row.tool_calls).ok())
+            .flatten()
+            .filter(|calls| !calls.is_empty())
+            .and_then(|calls| {
+                calls
+                    .iter()
+                    .map(|call| call["id"].as_str().filter(|id| !id.is_empty()))
+                    .collect::<Option<Vec<_>>>()
+                    .map(|ids| json!(ids).to_string())
+            });
+        Self {
+            role: row.role.clone(),
+            content: stable_calls
+                .is_none()
+                .then(|| steer.unwrap_or_else(|| row.content.clone())),
+            timestamp: row.timestamp.to_bits(),
+            tool_call_id: row.tool_call_id.clone(),
+            tool_calls: stable_calls.unwrap_or_else(|| row.tool_calls.clone()),
+            tool_name: row.tool_name.clone(),
+        }
+    }
+}
+
+struct DisplayMessage {
+    row: MessageRow,
+    active: bool,
+    compacted: bool,
+    order: Option<i64>,
+    model_only: bool,
+    compressed_summary: bool,
+    uid: Option<String>,
+    absorbed: Vec<String>,
+    identity: Option<Vec<u8>>,
+    steer: Option<String>,
 }
 
 fn state_databases(root: &Path) -> Vec<PathBuf> {
@@ -212,8 +260,6 @@ fn session_row(row: &Row<'_>) -> SessionRow {
     }
 }
 
-/// reasoning 优先，缺失时回退 reasoning_content；active 过滤把归档代排除，
-/// NULL 视为活跃（旧库没有该列时 coalesce 不生效于查询外）。
 fn message_select_sql(columns: &BTreeMap<String, usize>) -> String {
     let column = |name: &str| {
         if columns.contains_key(name) {
@@ -233,20 +279,36 @@ fn message_select_sql(columns: &BTreeMap<String, usize>) -> String {
         (false, true) => column("reasoning_content"),
         (false, false) => "null".to_string(),
     };
-    let active_filter = if columns.contains_key("active") {
+    let active = columns.contains_key("active");
+    let generations = active && columns.contains_key("compacted");
+    let filter = if active && !generations {
         " and coalesce(active, 1) != 0"
     } else {
         ""
     };
+    let metadata = column("display_metadata");
+    let kind = column("display_kind");
+    let api_content = column("api_content");
+    let order = if generations { "id" } else { "timestamp, id" };
     format!(
         "select id, role, {content}, {tool_call_id}, {tool_calls}, {tool_name}, timestamp, \
-         {reasoning} as reasoning, {codex_message_items} \
-         from messages where session_id = ?1{active_filter} order by timestamp, id",
+         {reasoning} as reasoning, {codex_message_items},
+         coalesce({active}, 1), coalesce({compacted}, 0), {display_order}, {metadata},
+         {uid}, {absorbed}, {identity},
+         case when {kind} = 'steer' then {api_content} end, coalesce({summary}, 0)
+         from messages where session_id = ?1{filter} order by {order}",
         content = column("content"),
         tool_call_id = column("tool_call_id"),
         tool_calls = column("tool_calls"),
         tool_name = column("tool_name"),
         codex_message_items = column("codex_message_items"),
+        active = column("active"),
+        compacted = column("compacted"),
+        display_order = column("display_order"),
+        uid = column("message_uid"),
+        absorbed = column("absorbed_message_uids"),
+        identity = column("display_identity"),
+        summary = column("_compressed_summary"),
     )
 }
 
@@ -313,14 +375,160 @@ fn load_messages(
     let mut rows = statement
         .query([session_id])
         .map_err(|error| format!("无法查询 Hermes 消息：{error}"))?;
+    let generations = columns.contains_key("active") && columns.contains_key("compacted");
     let mut messages = Vec::new();
+    let mut display = Vec::new();
     while let Some(row) = rows
         .next()
         .map_err(|error| format!("无法读取 Hermes 消息：{error}"))?
     {
-        messages.push(message_row(row));
+        crate::request_control::check()?;
+        let metadata = row
+            .get::<_, Option<String>>(12)
+            .map_err(error_text)?
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .unwrap_or_default();
+        let model_only =
+            metadata["model_only"] == true || metadata["model_only"].as_i64() == Some(1);
+        if !generations {
+            if !model_only {
+                messages.push(message_row(row));
+            }
+            continue;
+        }
+        display.push(DisplayMessage {
+            row: message_row(row),
+            active: row.get::<_, i64>(9).map_err(error_text)? != 0,
+            compacted: row.get::<_, i64>(10).map_err(error_text)? == 1,
+            order: row.get(11).map_err(error_text)?,
+            model_only,
+            compressed_summary: row.get::<_, i64>(17).map_err(error_text)? != 0
+                || metadata["_compressed_summary"] == true,
+            uid: row
+                .get::<_, Option<String>>(13)
+                .map_err(error_text)?
+                .filter(|value| !value.is_empty()),
+            absorbed: row
+                .get::<_, Option<String>>(14)
+                .map_err(error_text)?
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default(),
+            identity: row.get::<_, Option<Vec<u8>>>(15).map_err(error_text)?,
+            steer: row.get::<_, Option<String>>(16).map_err(error_text)?,
+        });
+    }
+    if generations {
+        return collapse_display_messages(display, !columns.contains_key("display_identity"));
     }
     Ok(messages)
+}
+
+fn collapse_display_messages(
+    messages: Vec<DisplayMessage>,
+    legacy_slots: bool,
+) -> Result<Vec<MessageRow>, String> {
+    let mut latest_by_key = HashMap::new();
+    let mut latest_by_uid = HashMap::new();
+    let mut latest_by_identity = HashMap::new();
+    let mut first_by_uid = HashMap::new();
+    let mut first_tools = HashMap::new();
+    let mut groups: HashMap<DisplayKey, (i64, DisplayMessage)> = HashMap::new();
+    for message in messages {
+        crate::request_control::check()?;
+        let removed = !message.active && !message.compacted;
+        let key = DisplayKey::from_row(&message.row, message.steer.clone());
+        latest_by_key.insert(key.clone(), removed);
+        for uid in message.uid.iter().chain(&message.absorbed) {
+            latest_by_uid.insert(uid.clone(), removed);
+        }
+        if let Some(identity) = &message.identity {
+            latest_by_identity.insert(identity.clone(), removed);
+        }
+        if removed || message.model_only {
+            continue;
+        }
+        if message.row.role == "tool"
+            && let Some(uid) = &message.uid
+        {
+            let tool = (uid.clone(), message.row.timestamp.to_bits());
+            if first_tools
+                .get(&tool)
+                .is_some_and(|order| message.order.unwrap_or(message.row.id) > *order)
+            {
+                continue;
+            }
+            if !message.active && message.compacted {
+                first_tools
+                    .entry(tool)
+                    .or_insert(message.order.unwrap_or(message.row.id));
+            }
+        }
+        let key = if let Some(uid) = &message.uid {
+            if message.compressed_summary {
+                first_by_uid.get(uid).cloned().unwrap_or(key)
+            } else {
+                first_by_uid
+                    .entry(uid.clone())
+                    .or_insert_with(|| key.clone());
+                key
+            }
+        } else {
+            key
+        };
+        let first = if legacy_slots {
+            message.order.unwrap_or(message.row.id)
+        } else {
+            message.row.id
+        };
+        match groups.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((first, message));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let (position, current) = entry.get_mut();
+                *position = (*position).min(first);
+                if (message.active, message.row.id) > (current.active, current.row.id) {
+                    *current = message;
+                }
+            }
+        }
+    }
+    let selected = groups.into_iter().filter_map(|(key, (position, message))| {
+        let removed = latest_by_key.get(&key) == Some(&true)
+            || message
+                .identity
+                .as_ref()
+                .and_then(|id| latest_by_identity.get(id))
+                == Some(&true)
+            || message
+                .uid
+                .iter()
+                .chain(&message.absorbed)
+                .any(|uid| latest_by_uid.get(uid) == Some(&true));
+        (!removed).then_some((position, message))
+    });
+    let mut visible = if legacy_slots {
+        // 无持久显示身份的旧库沿用每个显示槽优先保留活跃副本的规则。
+        let mut slots = HashMap::new();
+        for (position, message) in selected {
+            let current = slots
+                .entry((message.order.is_none(), position))
+                .or_insert_with(|| (message.active, message.row.id, None));
+            if (message.active, message.row.id) >= (current.0, current.1) {
+                *current = (message.active, message.row.id, Some(message.row));
+            }
+        }
+        slots
+            .into_iter()
+            .filter_map(|((_, position), (_, _, row))| row.map(|row| (position, row)))
+            .collect::<Vec<_>>()
+    } else {
+        selected
+            .map(|(position, message)| (position, message.row))
+            .collect()
+    };
+    visible.sort_by_key(|(position, row)| (*position, row.id));
+    Ok(visible.into_iter().map(|(_, row)| row).collect())
 }
 
 /// epoch 浮点秒转毫秒级 ISO 8601；非法值视为缺失。

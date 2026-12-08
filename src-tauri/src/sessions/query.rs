@@ -234,6 +234,7 @@ impl SessionStore {
         let result = match &record.detail_locator {
             Some(DetailLocator::ZCode(locator)) => zcode::read_attachment(locator, request),
             Some(DetailLocator::Devin(locator)) => devin::read_attachment(locator, request),
+            Some(DetailLocator::Codex(_)) => super::attachment::read_image(record, request),
             Some(_) => Err("当前来源暂不支持图片预览".into()),
             None if record.source.format == SourceFormat::DeepSeek => {
                 deepseek::read_attachment(&record.path, &record.source, request)
@@ -546,7 +547,17 @@ pub(crate) struct DetailPlan {
     record: super::StoredSession,
 }
 
-fn detail_stamp(path: &std::path::Path) -> Vec<Option<(u64, std::time::SystemTime)>> {
+fn detail_stamp(record: &super::StoredSession) -> Vec<Option<(u64, std::time::SystemTime)>> {
+    let path = &record.path;
+    if let Some(DetailLocator::Codex(history)) = &record.detail_locator {
+        return history
+            .paths()
+            .map(|path| {
+                let metadata = std::fs::metadata(path).ok()?;
+                Some((metadata.len(), metadata.modified().ok()?))
+            })
+            .collect();
+    }
     [
         path.to_path_buf(),
         std::path::PathBuf::from(format!("{}-wal", path.display())),
@@ -574,9 +585,15 @@ impl DetailPlan {
     pub fn read_with_change_flag(&self) -> Result<(Value, usize, bool), crate::error::ApiError> {
         use crate::error::ApiError;
         crate::request_control::check()?;
-        let before = detail_stamp(&self.record.path);
+        let before = detail_stamp(&self.record);
         let mut detail = if let Some(locator) = &self.record.detail_locator {
             match locator {
+                DetailLocator::Codex(history) => super::parse::visit_detail_with_history(
+                    &self.record.path,
+                    &self.record.source,
+                    Some(history),
+                    &mut |_| {},
+                ),
                 DetailLocator::Gemini(locator) => {
                     gemini::parse_detail(&self.record.source, locator)
                 }
@@ -610,7 +627,7 @@ impl DetailPlan {
             .unwrap_or_default();
 
         crate::request_control::check()?;
-        let changed = before != detail_stamp(&self.record.path);
+        let changed = before != detail_stamp(&self.record);
         Ok((detail, size, changed))
     }
 }
@@ -630,7 +647,7 @@ impl ExportPlan {
     ) -> Result<Value, crate::error::ApiError> {
         use crate::error::ApiError;
         crate::request_control::check()?;
-        let before = detail_stamp(&self.record.path);
+        let before = detail_stamp(&self.record);
         let mut collected: Vec<Value> = Vec::new();
         let mut visited = 0_usize;
         let mut collected_bytes = 0_usize;
@@ -655,6 +672,12 @@ impl ExportPlan {
                 collected.push(message.clone());
             };
             match &self.record.detail_locator {
+                Some(DetailLocator::Codex(history)) => super::parse::visit_detail_with_history(
+                    &self.record.path,
+                    &self.record.source,
+                    Some(history),
+                    visitor,
+                ),
                 Some(DetailLocator::Gemini(locator)) => {
                     // Gemini 的 visit_detail 只回放消息、不产出详情骨架，
                     // 需要 parse_detail 补齐 summary 与原始事件。
@@ -719,7 +742,7 @@ impl ExportPlan {
             .as_u64()
             .map(|value| value as usize)
             .unwrap_or_else(|| window_errors("read_error"));
-        let changed = before != detail_stamp(&self.record.path);
+        let changed = before != detail_stamp(&self.record);
         if let Some(summary) = detail["summary"].as_object_mut() {
             // detail_truncated 描述的是「详情展示被截断」；完整导出的完整性
             // 以 export_info 为准，不继承该标记。
@@ -736,6 +759,7 @@ impl ExportPlan {
                 }
             }
         }
+        let incomplete_history = detail["summary"]["codex_history_incomplete"].is_string();
         let exported = collected.len();
         detail["conversation_messages"] = json!(collected);
         detail["export_info"] = json!({
@@ -743,7 +767,7 @@ impl ExportPlan {
             // partial 只描述「导出内容不完整」：达到导出硬上限、原始记录
             // 解析失败或读取窗口内来源仍在写入。软移除是刻意排除，不算缺失；
             // 原始事件只提供有界视图，条数单列不算不完整。
-            "partial": export_limited || changed || parse_errors + read_errors > 0,
+            "partial": export_limited || changed || incomplete_history || parse_errors + read_errors > 0,
             "message_count": exported,
             "total_messages": visited,
             "omitted_messages": omitted,

@@ -1,6 +1,671 @@
 use std::io::Write;
 
 #[test]
+fn hermes显示压缩历史并去重且过滤撤回行() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("create table sessions (id text primary key, source text, started_at real);
+        create table messages (id integer primary key, session_id text, role text, content text, timestamp real, active integer, compacted integer, display_order integer, display_metadata text, message_uid text);
+        insert into sessions values ('review', 'cli', 1760514473);
+        insert into messages values (1, 'review', 'user', '早期压缩历史', 1760514473, 0, 1, 1, null, null);
+        insert into messages values (2, 'review', 'user', '已撤回消息', 1760514480, 0, 0, 2, null, null);
+        insert into messages values (3, 'review', 'assistant', '过期压缩副本', 1760514490, 0, 1, 3, null, null);
+        insert into messages values (4, 'review', 'assistant', '当前回复', 1760514490, 1, 0, 3, null, null);
+        insert into messages values (5, 'review', 'user', '未分配显示位置', 1760514500, 1, 0, null, null, null);
+        insert into messages values (6, 'review', 'user', '只供模型查看', 1760514510, 1, 0, 6, '{\"model_only\":true}', null);
+        insert into messages values (7, 'review', 'tool', '原始工具输出', 1760514520, 0, 1, 7, null, 'tool-uid');
+        insert into messages values (8, 'review', 'tool', '重复工具输出', 1760514520, 1, 0, 8, null, 'tool-uid');
+        insert into messages values (9, 'review', 'assistant', '代际显示位置漂移', 1760514530, 0, 1, 9, null, 'drifted');
+        insert into messages values (10, 'review', 'assistant', '撤回后不可复现', 1760514540, 0, 1, 10, null, 'rewound');
+        insert into messages values (11, 'review', 'assistant', '相同内容但属不同消息', 1760514550, 1, 0, 11, null, 'other');
+        insert into messages values (12, 'review', 'assistant', '代际显示位置漂移', 1760514530, 1, 0, 12, null, 'drifted');
+        insert into messages values (13, 'review', 'assistant', '撤回副本正文已改变', 1760514540, 0, 0, 13, null, 'rewound');").unwrap();
+    drop(db);
+    let source = Source {
+        kind: "hermes",
+        display_name: "Hermes Agent",
+        root: directory.path().into(),
+        format: SourceFormat::Hermes,
+        archived: false,
+    };
+    let parsed =
+        super::hermes::parse_source(&source, &crate::cache::IndexCache::disabled()).unwrap();
+    let session = &parsed.sessions[0];
+    assert!(session.search_text.contains("早期压缩历史"));
+    assert!(!session.search_text.contains("已撤回消息"));
+    assert!(!session.search_text.contains("过期压缩副本"));
+    assert!(!session.search_text.contains("只供模型查看"));
+    assert!(!session.search_text.contains("重复工具输出"));
+    assert!(!session.search_text.contains("撤回后不可复现"));
+    let mut exported = Vec::new();
+    let detail = super::hermes::visit_detail(&source, &session.detail_locator, &mut |message| {
+        exported.push(message.clone())
+    })
+    .unwrap();
+    assert_eq!(detail["conversation_messages"], json!(exported));
+    assert_eq!(exported[0]["text"], "早期压缩历史");
+    assert_eq!(exported[1]["text"], "当前回复");
+    assert_eq!(exported[2]["text"], "未分配显示位置");
+    assert_eq!(exported[3]["text"], "原始工具输出");
+    assert_eq!(exported[4]["text"], "代际显示位置漂移");
+    assert_eq!(exported[5]["text"], "相同内容但属不同消息");
+    assert_eq!(exported.len(), 6);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("alter table messages add column display_identity blob;
+        alter table messages add column _compressed_summary integer not null default 0;
+        update messages set display_identity = x'12' where id in (10, 13);
+        update messages set message_uid = null where id in (10, 13);
+        insert into messages values (14, 'review', 'user', '同槽独立消息', 1760514560, 1, 0, 1, null, 'different', x'13', 0);
+        update messages set message_uid = 'carrier' where id = 1;
+        insert into messages values (15, 'review', 'user', '压缩摘要载体', 1760514570, 1, 0, 99, null, 'carrier', x'14', 1);")
+        .unwrap();
+    let parsed =
+        super::hermes::parse_source(&source, &crate::cache::IndexCache::disabled()).unwrap();
+    let search = &parsed.sessions[0].search_text;
+    assert!(search.contains("同槽独立消息"));
+    assert!(search.contains("压缩摘要载体"));
+    assert!(!search.contains("早期压缩历史"));
+    assert!(!search.contains("撤回后不可复现"));
+}
+
+#[test]
+fn 官方环境变量采用自定义来源根且保留其他项目历史() {
+    const CHILD_ROOT: &str = "ALLSESSIONS_SOURCE_ROOTS_TEST_TMP";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = PathBuf::from(root);
+        let (roots, origins) = super::roots::root_lists(&crate::config::SourceRoots::default());
+        assert_eq!(roots.claude, [root.join("claude")]);
+        assert_eq!(
+            roots.gemini.first(),
+            Some(&root.join("gemini-home/.gemini"))
+        );
+        assert_eq!(origins["claude"]["origin"], "env");
+        assert_eq!(origins["gemini"]["origin"], "env");
+        if cfg!(target_os = "macos") {
+            assert!(
+                roots
+                    .gemini
+                    .contains(&root.join("gemini-home/.cache/.gemini"))
+            );
+        }
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(roots.omp.contains(&root.join("xdg/omp/sessions")));
+            assert!(
+                roots
+                    .omp
+                    .contains(&root.join("xdg/omp/profiles/work/sessions"))
+            );
+        }
+        assert!(
+            roots
+                .omp
+                .iter()
+                .any(|path| path.ends_with(".allsessions-source-test/agent/sessions"))
+        );
+        let mut config = codex_roots_config(&[]);
+        config.claude = None;
+        let sources = configured_sources(&config);
+        let files = super::roots::discover_files(&sources[0]);
+        assert!(files.contains(&root.join("claude/projects/named/a.jsonl")));
+        assert!(files.contains(&root.join("claude/projects/existing/b.jsonl")));
+        return;
+    }
+    let directory = tempdir().unwrap();
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("xdg/omp/profiles/work/sessions")).unwrap();
+    for file in [
+        "claude/projects/named/a.jsonl",
+        "claude/projects/existing/b.jsonl",
+    ] {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "{}\n").unwrap();
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sessions::tests::官方环境变量采用自定义来源根且保留其他项目历史",
+        ])
+        .env(CHILD_ROOT, root)
+        .env("CLAUDE_CONFIG_DIR", root.join("claude"))
+        .env("CLAUDE_CODE_PROJECT_DIR_NAME", "named")
+        .env("GEMINI_CLI_HOME", root.join("gemini-home"))
+        .env("XDG_DATA_HOME", root.join("xdg"))
+        .env("PI_CONFIG_DIR", ".allsessions-source-test")
+        .env_remove("CLAUDE_SESSIONS_DIR")
+        .env_remove("GEMINI_SESSIONS_DIR")
+        .env_remove("OMP_SESSIONS_DIR")
+        .env_remove("OMP_AGENT_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+}
+
+#[test]
+fn omp共享变量只接管有来源依据的默认档目录() {
+    const CHILD_ROOT: &str = "ALLSESSIONS_OMP_ROOT_REVIEW_TMP";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = PathBuf::from(root);
+        let (roots, origins) = super::roots::root_lists(&crate::config::SourceRoots::default());
+        let shared = root.join("shared/sessions");
+        if root.join("shared/agent.db").is_file() {
+            assert!(roots.omp.contains(&shared));
+            assert!(!roots.pi.contains(&shared));
+            assert_eq!(origins["omp"]["origin"], "env");
+        } else {
+            assert!(roots.pi.contains(&shared));
+            assert!(!roots.omp.contains(&shared));
+        }
+        return;
+    }
+    let directory = tempdir().unwrap();
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("shared/sessions")).unwrap();
+    for known_omp in [false, true] {
+        if known_omp {
+            rusqlite::Connection::open(root.join("shared/agent.db")).unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sessions::tests::omp共享变量只接管有来源依据的默认档目录",
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, root)
+            .env("PI_CODING_AGENT_DIR", root.join("shared"))
+            .env_remove("PI_SESSIONS_DIR")
+            .env_remove("PI_CODING_AGENT_SESSION_DIR")
+            .env_remove("OMP_SESSIONS_DIR")
+            .env_remove("OMP_AGENT_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+}
+
+#[test]
+fn codex回退同步更新摘要全文索引详情和导出() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("rollout-rollback.jsonl");
+    let mut file = std::fs::File::create(&path).unwrap();
+    for record in [
+        json!({"type":"session_meta","payload":{"id":"rollback"}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"retainedquestion"}}),
+        json!({"type":"event_msg","payload":{"type":"agent_message","message":"retainedanswer"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"b"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"<model_switch>removedcontext</model_switch>"}]}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"removedquestion"}]}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"removedquestion"}}),
+        json!({"type":"event_msg","payload":{"type":"agent_message","message":"removedanswer"}}),
+        json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"laterremovedquestion"}}),
+        json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u","content":[{"type":"text","text":"newquestion"}]}}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"a","content":[{"type":"Text","text":"newanswer"}]}}}),
+        json!({"timestamp":"2026-01-01T00:00:00Z","type":"token_usage_record","payload":{"model":"gpt-5","thread_token_usage":{"input_tokens":12,"cached_input_tokens":2,"output_tokens":3}}}),
+    ] {
+        writeln!(file, "{record}").unwrap();
+    }
+    let mut store = SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: codex_roots_config(&[directory.path().to_path_buf()]),
+        index_cache: crate::cache::IndexCache::disabled(),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    let key = "codex:rollback";
+    let workspace = crate::workspace::WorkspaceSnapshot::default();
+    store.refresh().unwrap();
+    let record = &store.records[key];
+    assert!(!record.search_text.contains("removed"));
+    assert_eq!(record.summary["message_permanent_delete_supported"], false);
+    assert_eq!(record.summary["input_tokens"], 10);
+    assert_eq!(record.summary["output_tokens"], 3);
+    assert_eq!(
+        store
+            .search(
+                &HashMap::from([("q".into(), "removedanswer".into())]),
+                &workspace
+            )
+            .unwrap()["total"],
+        0
+    );
+    assert_eq!(
+        store
+            .search(
+                &HashMap::from([("q".into(), "newanswer".into())]),
+                &workspace
+            )
+            .unwrap()["total"],
+        1
+    );
+    let detail = store.detail(key).unwrap();
+    let export = store.prepare_export(key).unwrap().read(&workspace).unwrap();
+    let visible = |value: &Value| {
+        value["conversation_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["text"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        visible(&detail),
+        [
+            "retainedquestion",
+            "retainedanswer",
+            "newquestion",
+            "newanswer"
+        ]
+    );
+    assert_eq!(visible(&export), visible(&detail));
+    assert!(
+        detail["raw_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["payload"]["message"] == "removedanswer")
+    );
+}
+
+#[test]
+fn codex分页回退复原多段归档前缀并刷新索引() {
+    let directory = tempdir().unwrap();
+    let sessions = directory.path().join("sessions");
+    let archive = directory.path().join("archived_sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    std::fs::create_dir(&archive).unwrap();
+    let thread = "11111111-1111-4111-8111-111111111111";
+    let middle_id = "22222222-2222-4222-8222-222222222222";
+    let newest_id = "33333333-3333-4333-8333-333333333333";
+    let original = archive.join(format!("rollout-2026-01-01T00-00-00-{thread}.jsonl.zst"));
+    let middle = sessions.join(format!(
+        "rollout-2026-01-02T00-00-00-{thread}_{middle_id}.jsonl"
+    ));
+    let newest = sessions.join(format!(
+        "rollout-2026-01-03T00-00-00-{thread}_{newest_id}.jsonl"
+    ));
+    let record = |ordinal, text: &str| json!({"ordinal":ordinal,"type":"event_msg","payload":{"type":"user_message","message":text}});
+    let header = |ordinal, base| json!({"ordinal":ordinal,"type":"session_meta","payload":{"id":thread,"history_mode":"paginated","history_base":base}});
+    let lines = |records: &[Value]| {
+        records
+            .iter()
+            .map(|record| format!("{record}\r\n"))
+            .collect::<String>()
+    };
+    let data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII=";
+    let prefix = lines(&[
+        header(0, Value::Null),
+        json!({"ordinal":1,"type":"response_item","payload":{
+            "type":"message","role":"user","content":[
+                {"type":"input_text","text":"keptprefix"},
+                {"type":"input_image","image_url":data_url}
+            ]
+        }}),
+    ]);
+    let middle_text = lines(&[
+        header(
+            2,
+            json!({"thread_id":thread,"end_ordinal_exclusive":2,"end_byte_offset":prefix.len()}),
+        ),
+        record(3, "keptmiddle"),
+    ]);
+    let write_original = |prefix: &str| {
+        let full = format!("{prefix}{}", lines(&[record(2, "discardedancestor")]));
+        std::fs::write(
+            &original,
+            zstd::stream::encode_all(full.as_bytes(), 0).unwrap(),
+        )
+        .unwrap();
+    };
+    write_original(&prefix);
+    std::fs::write(
+        &middle,
+        format!("{middle_text}{}", lines(&[record(4, "discardedmiddle")])),
+    )
+    .unwrap();
+    std::fs::write(&newest, lines(&[
+        header(4, json!({"thread_id":middle_id,"end_ordinal_exclusive":4,"end_byte_offset":middle_text.len()})),
+        record(5, "newtail"),
+    ])).unwrap();
+    let mut config = codex_roots_config(&[sessions]);
+    config.codex_archived = Some(vec![archive.to_string_lossy().into_owned()]);
+    let mut store = SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: config,
+        index_cache: crate::cache::IndexCache::open_at(&directory.path().join("index.db")),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    let key = format!("codex:{thread}");
+    let workspace = crate::workspace::WorkspaceSnapshot::default();
+    let texts = |value: Value| {
+        value["conversation_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["text"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let search_total = |store: &SessionStore, text: &str| {
+        store
+            .search(
+                &HashMap::from([
+                    ("q".into(), text.into()),
+                    ("source_kind".into(), "codex".into()),
+                ]),
+                &workspace,
+            )
+            .unwrap()["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["_key"] == key)
+            .count()
+    };
+    store.refresh().unwrap();
+    assert_eq!(store.records[&key].path, newest);
+    assert_eq!(
+        store.records[&key].summary["message_permanent_delete_supported"],
+        false
+    );
+    let expected = ["keptprefix\n\n[image]", "keptmiddle", "newtail"];
+    let detail = store.detail(&key).unwrap();
+    let attachment = &detail["conversation_messages"][0]["attachments"][0]["locator"];
+    assert_eq!(
+        store.read_attachment(&key, attachment).unwrap()["data_url"],
+        data_url
+    );
+    assert_eq!(texts(detail), expected);
+    assert_eq!(
+        texts(
+            store
+                .prepare_export(&key)
+                .unwrap()
+                .read(&workspace)
+                .unwrap()
+        ),
+        expected
+    );
+    assert_eq!(search_total(&store, "keptprefix"), 1);
+    assert_eq!(search_total(&store, "discardedmiddle"), 0);
+    store.warm_from_cache();
+    assert_eq!(texts(store.detail(&key).unwrap()), expected);
+
+    write_original(&prefix.replace("keptprefix", "editprefix"));
+    assert!(
+        store
+            .refresh_paths(&BTreeSet::from([original.clone()]))
+            .unwrap()
+    );
+    assert_eq!(search_total(&store, "editprefix"), 1);
+    assert_eq!(search_total(&store, "keptprefix"), 0);
+    std::fs::remove_file(original).unwrap();
+    assert!(store.refresh_paths(&BTreeSet::from([archive])).unwrap());
+    let detail = store.detail(&key).unwrap();
+    assert!(detail["summary"]["codex_history_incomplete"].is_string());
+    assert_eq!(texts(detail), ["keptmiddle", "newtail"]);
+    let exported = store
+        .prepare_export(&key)
+        .unwrap()
+        .read(&workspace)
+        .unwrap();
+    assert_eq!(exported["export_info"]["partial"], true);
+}
+
+#[test]
+fn codex共享前缀在创建备份前拒绝永久删除() {
+    let directory = tempdir().unwrap();
+    let thread = "11111111-1111-4111-8111-111111111111";
+    let parent = directory
+        .path()
+        .join(format!("rollout-2026-01-01T00-00-00-{thread}.jsonl"));
+    let child = "22222222-2222-4222-8222-222222222222";
+    let child_path = directory
+        .path()
+        .join(format!("rollout-2026-01-02T00-00-00-{child}.jsonl"));
+    let prefix = format!(
+        "{}\n",
+        json!({"ordinal":0,"type":"session_meta","payload":{"id":thread,"history_mode":"paginated"}})
+    );
+    std::fs::write(&parent, &prefix).unwrap();
+    std::fs::write(&child_path, format!("{}\n", json!({"ordinal":1,"type":"session_meta","payload":{
+        "id":child,"history_mode":"paginated","history_base":{"thread_id":thread,"end_ordinal_exclusive":1,"end_byte_offset":prefix.len()}
+    }}))).unwrap();
+    let mut store = SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: codex_roots_config(&[directory.path().to_path_buf()]),
+        index_cache: crate::cache::IndexCache::disabled(),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    store.refresh().unwrap();
+    let error = store
+        .delete_session_with_backup(&format!("codex:{thread}"), |_, _, _| {
+            panic!("共享前缀不应进入备份和删除流程")
+        })
+        .unwrap_err();
+    assert!(error.message.contains("被其他会话引用"));
+    assert!(parent.exists() && child_path.exists());
+
+    let child_contents = std::fs::read(&child_path).unwrap();
+    std::fs::remove_file(&child_path).unwrap();
+    let error = store
+        .delete_session_with_backup(&format!("codex:{thread}"), |_, _, paths| {
+            std::fs::write(&child_path, child_contents).unwrap();
+            Ok(json!({"copied_files": paths.len()}))
+        })
+        .unwrap_err();
+    assert!(error.message.contains("被其他会话引用"));
+    assert!(parent.exists() && child_path.exists());
+}
+
+#[test]
+fn codex旧式回退识别代理通信和跨记录双写() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("rollout-legacy.jsonl");
+    let source = Source {
+        kind: "codex",
+        display_name: "Codex",
+        root: directory.path().into(),
+        format: SourceFormat::Codex,
+        archived: false,
+    };
+    let event = |kind, text| json!({"type":"event_msg","payload":{"type":kind,"message":text}});
+    let keep = [
+        event("user_message", "keep"),
+        event("agent_message", "keep-answer"),
+    ];
+    let communication =
+        json!({"author":"/root/a","recipient":"/root","content":"ping","trigger_turn":false});
+    let response = |role, kind, text: &str| json!({"type":"response_item","payload":{"type":"message","role":role,"content":[{"type":kind,"text":text}]}});
+    let cases = [
+        vec![response("assistant", "output_text", &communication.to_string()), event("agent_message", "remove")],
+        std::iter::once(response("user", "input_text", "remove"))
+            .chain(std::iter::repeat_n(json!({"type":"event_msg","payload":{"type":"token_count"}}), 9))
+            .chain([
+                json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u","content":[{"type":"text","text":"remove"}]}}}),
+                event("user_message", "remove"),
+                event("agent_message", "remove-answer"),
+            ]).collect(),
+    ];
+    for transcript in cases {
+        let mut file = std::fs::File::create(&path).unwrap();
+        for record in keep.iter().cloned().chain(transcript).chain([
+            json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}),
+        ]) {
+            writeln!(file, "{record}").unwrap();
+        }
+        let detail = super::parse_detail(&path, &source).unwrap();
+        let texts = detail["conversation_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value["text"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(texts, ["keep", "keep-answer"]);
+    }
+}
+
+#[test]
+fn codex后续转录热启动优先且删除前检查全部同根副本() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("sessions");
+    let archive = directory.path().join("archive");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&archive).unwrap();
+    let thread = "11111111-1111-4111-8111-111111111111";
+    let key = format!("codex:{thread}");
+    let original = root.join(format!("rollout-2026-12-01T00-00-00-{thread}.jsonl"));
+    let newer = root.join(format!(
+        "rollout-2026-12-02T00-00-00-{thread}_22222222-2222-4222-8222-222222222222.jsonl"
+    ));
+    let mismatch = root.join(format!(
+        "rollout-2026-12-03T00-00-00-{thread}_33333333-3333-4333-8333-333333333333.jsonl"
+    ));
+    let archived = archive.join(original.file_name().unwrap());
+    for (path, id, message) in [
+        (&original, thread, "旧副本"),
+        (&newer, thread, "较新副本"),
+        (&mismatch, "other", "其他会话"),
+        (&archived, thread, "独立归档"),
+    ] {
+        std::fs::write(
+            path,
+            format!(
+                "{}\n{}\n",
+                json!({"type":"session_meta","payload":{"id":id}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":message}}),
+            ),
+        )
+        .unwrap();
+    }
+    let mut store = SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: {
+            let mut config = codex_roots_config(&[root]);
+            config.codex_archived = Some(vec![archive.to_string_lossy().into_owned()]);
+            config
+        },
+        index_cache: crate::cache::IndexCache::open_at(&directory.path().join("index.db")),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    store.refresh_metadata().unwrap();
+    assert_eq!(store.records[&key].path, newer);
+    store.warm_from_cache();
+    assert_eq!(store.records[&key].path, newer);
+    let result = store
+        .delete_session_with_backup(&key, |_, _, paths| {
+            assert_eq!(paths, &[newer.clone(), original.clone()]);
+            writeln!(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&original)
+                    .unwrap(),
+                " "
+            )
+            .unwrap();
+            Ok(json!({"copied_files": paths.len()}))
+        })
+        .unwrap_err();
+    assert_eq!(result.code, crate::error::ApiError::FILE_CHANGED);
+    assert!(newer.exists() && original.exists());
+    let result = store
+        .delete_session_with_backup(&key, |kind, id, paths| {
+            crate::deletion_backup::create_at(
+                &directory.path().join("backup"),
+                "delete_session",
+                kind,
+                id,
+                paths,
+                None,
+            )
+        })
+        .unwrap();
+    assert_eq!(result["deleted_files"], 2);
+    assert!(mismatch.exists() && archived.exists());
+    assert!(!store.records.contains_key(&key));
+}
+
+#[test]
+fn vscode_copilot迁移后选择新副本且删除后回退() {
+    let directory = tempdir().unwrap();
+    let old_dir = directory
+        .path()
+        .join("globalStorage/emptyWindowChatSessions");
+    let workspace = directory.path().join("workspaceStorage/synthetic");
+    let new_dir = workspace.join("chatSessions");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::create_dir_all(&new_dir).unwrap();
+    let metadata = workspace.join("workspace.json");
+    std::fs::write(&metadata, r#"{"folder":"file:///synthetic/repo"}"#).unwrap();
+    let old = old_dir.join("review.jsonl");
+    let newer = new_dir.join("review.jsonl");
+    let write = |path: &PathBuf, text: &str, time: i64| {
+        std::fs::write(path, json!({
+            "kind":0, "v":{"version":3,"sessionId":"review","creationDate":1760514473246_i64,
+                "requests":[{"requestId":"r","message":{"text":text,"parts":[]},"timestamp":time,"response":[{"value":"合成回复"}]}]}
+        }).to_string()).unwrap();
+    };
+    write(&old, "空窗口旧问题", 1760514475000);
+    let mut store = SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: {
+            let mut config = codex_roots_config(&[]);
+            config.vscode_copilot = Some(vec![directory.path().to_string_lossy().into_owned()]);
+            config
+        },
+        index_cache: crate::cache::IndexCache::open_at(&directory.path().join("index.db")),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    let key = "vscode_copilot:review";
+    store.refresh_metadata().unwrap();
+    assert_eq!(store.records[key].path, old);
+    write(&newer, "迁移后的新问题", 1760514490000);
+    assert!(
+        store
+            .refresh_paths(&BTreeSet::from([newer.clone()]))
+            .unwrap()
+    );
+    assert_eq!(store.records[key].summary["cwd"], "/synthetic/repo");
+    assert!(store.records[key].search_text.contains("迁移后的新问题"));
+    store.warm_from_cache();
+    assert_eq!(store.records[key].path, newer);
+    std::fs::write(&metadata, r#"{"folder":"file:///synthetic/renamed-repo"}"#).unwrap();
+    store.warm_from_cache();
+    assert_eq!(store.records[key].path, old);
+    assert!(store.refresh_paths(&BTreeSet::from([metadata])).unwrap());
+    assert_eq!(store.records[key].summary["cwd"], "/synthetic/renamed-repo");
+    std::fs::remove_file(&newer).unwrap();
+    assert!(store.refresh_paths(&BTreeSet::from([newer])).unwrap());
+    assert_eq!(store.records[key].path, old);
+}
+
+#[test]
 fn 普通来源保留旧搜索指纹并复用已有索引() {
     let summary = serde_json::json!({"id":"s", "title":"测试"});
     let stamps = vec!["file:100:mtime".to_string()];

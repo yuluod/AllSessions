@@ -12,6 +12,7 @@ mod antigravity;
 mod attachment;
 mod claude_cowork;
 mod claude_legacy;
+mod codex_history;
 mod copilot;
 mod cursor;
 mod deepseek;
@@ -129,6 +130,7 @@ pub(crate) enum SourceFormat {
 
 #[derive(Clone)]
 pub(crate) enum DetailLocator {
+    Codex(codex_history::History),
     Gemini(gemini::DetailLocator),
     OpenCode(opencode::DetailLocator),
     ZCode(zcode::DetailLocator),

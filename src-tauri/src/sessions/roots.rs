@@ -60,6 +60,58 @@ pub(crate) fn resolve_kind(
     (fallback, "default")
 }
 
+fn inherited_home(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .map(expand_tilde)
+}
+
+fn inherited_origin(origin: &'static str, overridden: bool) -> &'static str {
+    if origin == "default" && overridden {
+        "env"
+    } else {
+        origin
+    }
+}
+
+fn omp_session_roots(
+    config_root: &Path,
+    agent_dir: Option<&Path>,
+    xdg: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = vec![
+        agent_dir
+            .unwrap_or(&config_root.join("agent"))
+            .join("sessions"),
+    ];
+    for (base, agent) in [(Some(config_root), true), (xdg, false)] {
+        let Some(base) = base else { continue };
+        if !agent && agent_dir.is_none() {
+            roots.push(base.join("sessions"));
+        }
+        let mut profiles = Vec::new();
+        if let Ok(entries) = fs::read_dir(base.join("profiles")) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    let profile = entry.path();
+                    let sessions = if agent {
+                        profile.join("agent").join("sessions")
+                    } else {
+                        profile.join("sessions")
+                    };
+                    if sessions.is_dir() {
+                        profiles.push(sessions);
+                    }
+                }
+            }
+        }
+        profiles.sort();
+        roots.extend(profiles);
+    }
+    roots
+}
+
 pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Value) {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let codex_home = env::var_os("CODEX_HOME")
@@ -76,21 +128,30 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
         &["CODEX_ARCHIVED_SESSIONS_DIR"],
         vec![codex_home.join("archived_sessions")],
     );
+    let claude_home = inherited_home("CLAUDE_CONFIG_DIR");
     let (claude, claude_origin) = resolve_kind(
         config.get("claude"),
         &["CLAUDE_SESSIONS_DIR"],
-        vec![home.join(".claude")],
+        vec![claude_home.clone().unwrap_or_else(|| home.join(".claude"))],
     );
+    let claude_origin = inherited_origin(claude_origin, claude_home.is_some());
     let (claude_cowork, cowork_origin) = resolve_kind(
         config.get("claude_cowork"),
         &["CLAUDE_COWORK_SESSIONS_DIR"],
         claude_cowork::default_roots(),
     );
+    let gemini_home = inherited_home("GEMINI_CLI_HOME");
+    let gemini_base = gemini_home.as_ref().unwrap_or(&home);
+    let mut gemini_defaults = vec![gemini_base.join(".gemini")];
+    if cfg!(target_os = "macos") {
+        gemini_defaults.push(gemini_base.join(".cache").join(".gemini"));
+    }
     let (gemini, gemini_origin) = resolve_kind(
         config.get("gemini"),
         &["GEMINI_SESSIONS_DIR"],
-        vec![home.join(".gemini")],
+        gemini_defaults,
     );
+    let gemini_origin = inherited_origin(gemini_origin, gemini_home.is_some());
     let grok_home = env::var_os("GROK_HOME")
         .map(PathBuf::from)
         .map(expand_tilde);
@@ -107,11 +168,29 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
     if grok_origin == "default" && grok_home.is_some() {
         grok_origin = "env";
     }
-    let pi_agent_dir = env::var_os("PI_CODING_AGENT_DIR")
-        .map(PathBuf::from)
-        .map(expand_tilde);
+    let shared_agent_dir = inherited_home("PI_CODING_AGENT_DIR");
+    let omp_override = inherited_home("OMP_AGENT_DIR");
+    let omp_config_name = env::var_os("PI_CONFIG_DIR").filter(|name| {
+        !name.is_empty()
+            && Path::new(name)
+                .components()
+                .all(|component| matches!(component, Component::Normal(_)))
+    });
+    let omp_config = home.join(
+        omp_config_name
+            .as_deref()
+            .unwrap_or_else(|| OsStr::new(".omp")),
+    );
+    // Pi 与 OMP 共用变量，也共用 JSONL 格式；只把有来源证据的目录自动归给 OMP。
+    let shared_is_omp = shared_agent_dir.as_ref().is_some_and(|path| {
+        path.starts_with(&omp_config)
+            || path
+                .components()
+                .any(|component| component.as_os_str() == ".omp")
+            || path.join("agent.db").is_file()
+    });
+    let pi_agent_dir = shared_agent_dir.as_ref().filter(|_| !shared_is_omp);
     let pi_fallback = pi_agent_dir
-        .as_ref()
         .map(|path| path.join("sessions"))
         .unwrap_or_else(|| home.join(".pi").join("agent").join("sessions"));
     let (pi, mut pi_origin) = resolve_kind(
@@ -122,20 +201,27 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
     if pi_origin == "default" && pi_agent_dir.is_some() {
         pi_origin = "env";
     }
-    // Oh My Pi（omp）沿用 Pi 的目录布局：默认 `~/.omp/agent/sessions`，
-    // `OMP_AGENT_DIR` 对应上游的 agent 目录概念（上游亦响应 PI_CODING_AGENT_DIR）。
-    let omp_agent_dir = env::var_os("OMP_AGENT_DIR")
-        .map(PathBuf::from)
-        .map(expand_tilde);
-    let omp_fallback = omp_agent_dir
+    let omp_agent_dir = omp_override
         .as_ref()
-        .map(|path| path.join("sessions"))
-        .unwrap_or_else(|| home.join(".omp").join("agent").join("sessions"));
-    let (omp, mut omp_origin) =
-        resolve_kind(config.get("omp"), &["OMP_SESSIONS_DIR"], vec![omp_fallback]);
-    if omp_origin == "default" && omp_agent_dir.is_some() {
-        omp_origin = "env";
-    }
+        .or(shared_agent_dir.as_ref().filter(|_| shared_is_omp));
+    let omp_xdg = if cfg!(any(target_os = "linux", target_os = "macos")) {
+        inherited_home("XDG_DATA_HOME").map(|root| root.join("omp"))
+    } else {
+        None
+    };
+    let (omp, omp_origin) = resolve_kind(
+        config.get("omp"),
+        &["OMP_SESSIONS_DIR"],
+        omp_session_roots(
+            &omp_config,
+            omp_agent_dir.map(PathBuf::as_path),
+            omp_xdg.as_deref(),
+        ),
+    );
+    let omp_origin = inherited_origin(
+        omp_origin,
+        omp_agent_dir.is_some() || omp_xdg.is_some() || omp_config_name.is_some(),
+    );
     let kimi_home = env::var_os("KIMI_CODE_HOME")
         .map(PathBuf::from)
         .map(expand_tilde);
@@ -768,6 +854,37 @@ fn is_codex_rollout(path: &Path) -> bool {
         .is_some_and(|name| name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
 }
 
+/// Codex 回退可为同一线程写出带独立 rollout ID 的新文件。
+pub(super) fn codex_rollout_name(path: &Path) -> Option<(&str, uuid::Uuid, Option<uuid::Uuid>)> {
+    let name = path.file_name()?.to_str()?.strip_prefix("rollout-")?;
+    let name = name
+        .strip_suffix(".zst")
+        .unwrap_or(name)
+        .strip_suffix(".jsonl")?;
+    let stamp = name.get(..19)?;
+    let ids = name.get(19..)?.strip_prefix('-')?;
+    let (thread, generation) = if let Some((thread, generation)) = ids.split_once('_') {
+        (thread, Some(uuid::Uuid::parse_str(generation).ok()?))
+    } else {
+        (ids, None)
+    };
+    Some((stamp, uuid::Uuid::parse_str(thread).ok()?, generation))
+}
+
+pub(super) fn codex_rollout_files(
+    root: &Path,
+) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> {
+    WalkDir::new(root)
+        .max_depth(16)
+        .follow_links(false)
+        .into_iter()
+        .filter(|entry| {
+            entry.as_ref().map_or(true, |entry| {
+                entry.file_type().is_file() && is_codex_rollout(entry.path())
+            })
+        })
+}
+
 pub(crate) fn codex_rollout_counterpart(path: &Path) -> Option<PathBuf> {
     if !is_codex_rollout(path) {
         return None;
@@ -782,13 +899,7 @@ pub(crate) fn codex_rollout_counterpart(path: &Path) -> Option<PathBuf> {
 /// Codex 会把历史 rollout 压缩为 `.jsonl.zst`；同一会话并存时优先未压缩文件。
 fn discover_codex_files(root: &Path) -> Vec<PathBuf> {
     let mut best: BTreeMap<PathBuf, (bool, PathBuf)> = BTreeMap::new();
-    for entry in WalkDir::new(root)
-        .max_depth(16)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file() && is_codex_rollout(entry.path()))
-    {
+    for entry in codex_rollout_files(root).filter_map(Result::ok) {
         let path = entry.into_path();
         let compressed = is_compressed_codex_rollout(&path);
         let key = if compressed {

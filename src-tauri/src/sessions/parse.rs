@@ -11,6 +11,7 @@ use super::activity::ActivityLedger;
 use super::usage::{TokenUsage, UsageLedger};
 
 use super::claude_legacy::{parse_legacy_claude_summary, visit_legacy_claude_detail};
+use super::codex_history::{self, History};
 use super::helpers::{
     compact, compact_title, error_text, is_synthetic_context, nullable_string, string_at,
 };
@@ -74,17 +75,24 @@ pub(crate) struct ParseState {
 }
 
 /// 解压后单行最多 32 MiB，为内嵌图片的 Base64 编码预留空间。
-const MAX_COMPRESSED_LINE_BYTES: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_COMPRESSED_LINE_BYTES: u64 = 32 * 1024 * 1024;
+
+pub(super) fn rollout_reader(path: &Path) -> Result<Box<dyn BufRead>, String> {
+    let reader = BufReader::new(File::open(path).map_err(error_text)?);
+    if !is_compressed_codex_rollout(path) {
+        return Ok(Box::new(reader));
+    }
+    let decoder = zstd::stream::Decoder::with_buffer(reader).map_err(error_text)?;
+    Ok(Box::new(BufReader::new(decoder)))
+}
 
 pub(crate) fn jsonl_lines(
     path: &Path,
 ) -> Result<Box<dyn Iterator<Item = io::Result<String>>>, String> {
-    let reader = BufReader::new(File::open(path).map_err(error_text)?);
+    let mut reader = rollout_reader(path)?;
     if !is_compressed_codex_rollout(path) {
         return Ok(Box::new(reader.lines()));
     }
-    let mut reader =
-        BufReader::new(zstd::stream::Decoder::with_buffer(reader).map_err(error_text)?);
     let mut finished = false;
     Ok(Box::new(std::iter::from_fn(move || {
         if finished {
@@ -134,6 +142,218 @@ pub(crate) fn codex_rollout_session_id(path: &Path) -> Result<String, String> {
         }
     }
     session_id.ok_or_else(|| format!("无法确认会话副本的 ID（{}）", path.display()))
+}
+
+#[derive(Default)]
+struct CodexRollback {
+    discarded: BTreeMap<usize, usize>,
+    line_count: usize,
+    present: bool,
+}
+
+impl CodexRollback {
+    fn read(lines: impl Iterator<Item = io::Result<String>>) -> Result<Self, String> {
+        let mut replay = Self::default();
+        let mut turns = Vec::new();
+        let mut pending_user = None;
+        let mut pending_context = None;
+        for (index, line) in lines.enumerate() {
+            crate::request_control::check()?;
+            replay.line_count = index + 1;
+            let Ok(line) = line else { break };
+            if !line.contains("response_item")
+                && !line.contains("event_msg")
+                && !line.contains("turn_context")
+            {
+                continue;
+            }
+            if ![
+                "thread_rolled_back",
+                "user_message",
+                "\"user\"",
+                "\"developer\"",
+                "UserMessage",
+                "agent_message",
+                "trigger_turn",
+                "turn_context",
+                "turn_started",
+                "task_started",
+                "turn_complete",
+                "task_complete",
+                "turn_aborted",
+            ]
+            .iter()
+            .any(|kind| line.contains(kind))
+            {
+                // 工具和模型输出会断开前置上下文与下一次输入的关联。
+                if line.contains("response_item") {
+                    pending_context = None;
+                    pending_user = None;
+                }
+                continue;
+            }
+            let Ok(record) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let payload = &record["payload"];
+            let kind = (
+                record["type"].as_str().unwrap_or_default(),
+                payload["type"].as_str().unwrap_or_default(),
+            );
+            if kind == ("event_msg", "thread_rolled_back") {
+                let Some(count) = payload["num_turns"].as_u64().filter(|count| *count > 0) else {
+                    continue;
+                };
+                replay.present = true;
+                let keep = turns
+                    .len()
+                    .saturating_sub(usize::try_from(count).unwrap_or(usize::MAX));
+                if let Some(start) = turns.get(keep).copied() {
+                    replay.discarded.split_off(&start);
+                    replay.discarded.insert(start, index);
+                    turns.truncate(keep);
+                }
+                pending_user = None;
+                pending_context = None;
+                continue;
+            }
+            if matches!(kind, ("event_msg", "turn_started" | "task_started")) {
+                pending_context.get_or_insert(index);
+                pending_user = None;
+                continue;
+            }
+            if kind.0 == "turn_context" {
+                pending_context.get_or_insert(index);
+                continue;
+            }
+            let completed =
+                kind == ("event_msg", "item_completed") && payload["item"]["type"] == "UserMessage";
+            let event = kind == ("event_msg", "user_message") || completed;
+            let response = kind == ("response_item", "message") && payload["role"] == "user";
+            if kind.0 == "response_item"
+                && payload["metadata"]["realtime_session_end_input"] == true
+            {
+                continue;
+            }
+            let communication = kind == ("response_item", "agent_message")
+                || kind == ("response_item", "message")
+                    && payload["role"] == "assistant"
+                    && is_codex_agent_communication(&payload["content"]);
+            let developer = kind == ("response_item", "message") && payload["role"] == "developer";
+            if developer {
+                pending_context.get_or_insert(index);
+                pending_user = None;
+                continue;
+            }
+            if !event && !response && !communication {
+                pending_user = None;
+                if kind.0 == "response_item"
+                    || matches!(
+                        kind.1,
+                        "agent_message" | "turn_complete" | "task_complete" | "turn_aborted"
+                    )
+                {
+                    pending_context = None;
+                }
+                continue;
+            }
+            let text = if completed {
+                extract_text(&payload["item"]["content"]).unwrap_or_default()
+            } else if event {
+                payload["message"].as_str().unwrap_or_default().to_owned()
+            } else {
+                extract_text(&payload["content"]).unwrap_or_default()
+            };
+            if response
+                && (is_synthetic_context(&text)
+                    || [
+                        "<skill>",
+                        "<user_shell_command>",
+                        "<turn_aborted>",
+                        "<subagent_notification>",
+                        "<goal_context>",
+                        "<external_",
+                        "<codex_internal_context",
+                        "<hook_prompt",
+                    ]
+                    .iter()
+                    .any(|prefix| text.trim_start().starts_with(prefix)))
+            {
+                pending_context.get_or_insert(index);
+                pending_user = None;
+                continue;
+            }
+            // 同一轮输入可能保存多种表示。日志噪声不影响配对，输出和轮次边界结束配对。
+            let fingerprint = Sha256::digest(text.trim().as_bytes());
+            let shape = if response {
+                1
+            } else if completed {
+                2
+            } else {
+                4
+            };
+            if !communication
+                && let Some((previous, shapes)) = &mut pending_user
+                && *previous == fingerprint
+                && *shapes & shape == 0
+            {
+                *shapes |= shape;
+            } else {
+                turns.push(pending_context.take().unwrap_or(index));
+                pending_user = (!communication).then_some((fingerprint, shape));
+            }
+        }
+        Ok(replay)
+    }
+
+    fn discards(&self, index: usize) -> bool {
+        self.discarded
+            .range(..=index)
+            .next_back()
+            .is_some_and(|(_, end)| index < *end)
+    }
+
+    fn apply_summary(&self, summary: &mut Value, path: &Path) {
+        if self.present || is_compressed_codex_rollout(path) {
+            summary["message_permanent_delete_supported"] = Value::Bool(false);
+        }
+    }
+}
+
+fn is_codex_agent_communication(content: &Value) -> bool {
+    let Some([item]) = content.as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    matches!(item["type"].as_str(), Some("input_text" | "output_text"))
+        && item["text"]
+            .as_str()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .is_some_and(|value| {
+                value["author"].is_string()
+                    && value["recipient"].is_string()
+                    && value["content"].is_string()
+                    && value["trigger_turn"].is_boolean()
+            })
+}
+
+pub(super) fn codex_allows_message_deletion(path: &Path) -> Result<bool, String> {
+    if is_compressed_codex_rollout(path) {
+        return Ok(false);
+    }
+    let header = codex_history::session_header(path)?;
+    Ok(header["history_mode"] != "paginated"
+        && header["history_base"].is_null()
+        && !CodexRollback::read(jsonl_lines(path)?)?.present)
+}
+
+fn session_lines(
+    path: &Path,
+    history: Option<&History>,
+) -> Result<Box<dyn Iterator<Item = io::Result<String>>>, String> {
+    match history {
+        Some(history) => history.lines(),
+        None => jsonl_lines(path),
+    }
 }
 
 impl ParseState {
@@ -325,12 +545,16 @@ impl ParseState {
     /// 其他来源该函数不匹配任何分支，token 保持 0。
     fn accept_usage(&mut self, record: &Value) {
         let record_type = record.get("type").and_then(Value::as_str);
-        if record_type == Some("event_msg") {
-            let payload = &record["payload"];
-            if payload["type"].as_str() != Some("token_count") {
-                return;
-            }
-            let total = &payload["info"]["total_token_usage"];
+        let payload = &record["payload"];
+        let usage = match record_type {
+            Some("event_msg") if payload["type"] == "token_count" => Some((
+                &payload["info"]["total_token_usage"],
+                &payload["info"]["model"],
+            )),
+            Some("token_usage_record") => Some((&payload["thread_token_usage"], &payload["model"])),
+            _ => None,
+        };
+        if let Some((total, model)) = usage {
             if !total.is_object() {
                 return;
             }
@@ -348,7 +572,9 @@ impl ParseState {
                 self.cached_input_tokens = 0;
                 self.output_tokens = 0;
             }
-            let model = string_at(&payload["info"], &["model"])
+            let model = model
+                .as_str()
+                .map(str::to_owned)
                 .unwrap_or_else(|| self.current_model.clone());
             self.record_usage(
                 if reset {
@@ -545,6 +771,14 @@ impl ParseState {
     }
 }
 pub(crate) fn parse_summary(path: &Path, source: &Source) -> Result<(Value, String), String> {
+    parse_summary_with_history(path, source, None)
+}
+
+pub(super) fn parse_summary_with_history(
+    path: &Path,
+    source: &Source,
+    history: Option<&History>,
+) -> Result<(Value, String), String> {
     match source.format {
         SourceFormat::Pi | SourceFormat::Omp => return pi::parse_summary(path, source),
         SourceFormat::Grok => return grok::parse_summary(path, source),
@@ -567,17 +801,39 @@ pub(crate) fn parse_summary(path: &Path, source: &Source) -> Result<(Value, Stri
     if path.extension().and_then(|value| value.to_str()) == Some("json") {
         return parse_legacy_claude_summary(path, source);
     }
+    let replay = (source.format == SourceFormat::Codex)
+        .then(|| CodexRollback::read(session_lines(path, history)?))
+        .transpose()?;
+    let line_count = replay
+        .as_ref()
+        .map_or(usize::MAX, |replay| replay.line_count);
     let mut state = ParseState::new(path);
-    for line in jsonl_lines(path)? {
+    let mut paginated = false;
+    for (index, line) in session_lines(path, history)?.take(line_count).enumerate() {
         let line = line.map_err(error_text)?;
         if line.trim().is_empty() {
             continue;
         }
         if let Ok(record) = serde_json::from_str::<Value>(&line) {
-            state.accept(&record);
+            paginated |= record["type"] == "session_meta"
+                && record["payload"]["history_mode"] == "paginated";
+            if replay.as_ref().is_some_and(|replay| replay.discards(index)) {
+                state.event_count += 1;
+                state.accept_usage(&record);
+            } else {
+                state.accept(&record);
+            }
         }
     }
-    let summary = state.summary(path, source);
+    let mut summary = state.summary(path, source);
+    if let Some(replay) = replay {
+        replay.apply_summary(&mut summary, path);
+    }
+    if let Some(history) = history {
+        history.annotate(&mut summary);
+    } else if paginated {
+        summary["message_permanent_delete_supported"] = Value::Bool(false);
+    }
     let mut search = summary_search_text(&summary);
     append_limited(&mut search, &[&state.search_text], SEARCH_TEXT_LIMIT);
     Ok((summary, search))
@@ -604,6 +860,15 @@ pub(crate) fn parse_detail(path: &Path, source: &Source) -> Result<Value, String
 pub(crate) fn visit_detail(
     path: &Path,
     source: &Source,
+    visitor: &mut dyn FnMut(&Value),
+) -> Result<Value, String> {
+    visit_detail_with_history(path, source, None, visitor)
+}
+
+pub(super) fn visit_detail_with_history(
+    path: &Path,
+    source: &Source,
+    history: Option<&History>,
     visitor: &mut dyn FnMut(&Value),
 ) -> Result<Value, String> {
     match source.format {
@@ -635,10 +900,17 @@ pub(crate) fn visit_detail(
         return visit_legacy_claude_detail(path, source, value, visitor)
             .ok_or_else(|| "旧版 Claude 会话缺少 ID".to_string());
     }
+    let replay = (source.format == SourceFormat::Codex)
+        .then(|| CodexRollback::read(session_lines(path, history)?))
+        .transpose()?;
+    let line_count = replay
+        .as_ref()
+        .map_or(usize::MAX, |replay| replay.line_count);
     let mut state = ParseState::new(path);
     let mut messages = HeadTail::new(DETAIL_MESSAGE_LIMIT);
     let mut events = HeadTail::new(DETAIL_EVENT_LIMIT);
-    for (index, line) in jsonl_lines(path)?.enumerate() {
+    let mut paginated = false;
+    for (index, line) in session_lines(path, history)?.take(line_count).enumerate() {
         // 详情请求在 IPC 读线程运行（ReadGuard 已注册）：
         // 大文件逐行解析期间及时响应取消，避免被废弃的请求占满解析时间。
         crate::request_control::check()?;
@@ -648,8 +920,17 @@ pub(crate) fn visit_detail(
         }
         match serde_json::from_str::<Value>(&line) {
             Ok(record) => {
+                paginated |= record["type"] == "session_meta"
+                    && record["payload"]["history_mode"] == "paginated";
                 let fingerprint = json_fingerprint(&record);
-                for (message_index, mut message) in state.accept(&record).into_iter().enumerate() {
+                let visible = if replay.as_ref().is_some_and(|replay| replay.discards(index)) {
+                    state.event_count += 1;
+                    state.accept_usage(&record);
+                    Vec::new()
+                } else {
+                    state.accept(&record)
+                };
+                for (message_index, mut message) in visible.into_iter().enumerate() {
                     attach_message_delete_ref(
                         &mut message,
                         json!({
@@ -691,7 +972,12 @@ pub(crate) fn visit_detail(
     }
     let (event_values, omitted_events, total_events) = events.finish(json!({ "line_number": Value::Null, "timestamp": Value::Null, "type": "viewer_truncation", "payload": { "omitted_events": 0 } }));
     let mut summary = state.summary(path, source);
-    if matches!(source.format, SourceFormat::Codex) && is_compressed_codex_rollout(path) {
+    if let Some(replay) = replay {
+        replay.apply_summary(&mut summary, path);
+    }
+    if let Some(history) = history {
+        history.annotate(&mut summary);
+    } else if paginated {
         summary["message_permanent_delete_supported"] = Value::Bool(false);
     }
     if omitted_messages + omitted_events > 0 {
@@ -793,6 +1079,40 @@ pub(crate) fn conversation_messages(
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
+    if record_type == "event_msg" && record["payload"]["type"] == "item_completed" {
+        let item = &record["payload"]["item"];
+        let kind = item["type"].as_str().unwrap_or_default();
+        let (role, subtype, content) = match kind {
+            "UserMessage" => ("user", "user_message", &item["content"]),
+            "AgentMessage" => ("assistant", "agent_message", &item["content"]),
+            "Plan" => ("assistant", "plan", &item["text"]),
+            "Reasoning" => ("assistant", "thinking", &item["summary_text"]),
+            _ => return Vec::new(),
+        };
+        if let Some(text) = extract_text(content).filter(|text| !text.trim().is_empty()) {
+            let mut value = message_value(
+                role,
+                &text,
+                timestamp,
+                record_type,
+                subtype,
+                kind == "Reasoning",
+            );
+            if kind == "UserMessage" {
+                let mut paths = Vec::new();
+                collect_image_paths(
+                    content,
+                    &mut vec![json!("payload"), json!("item"), json!("content")],
+                    &mut paths,
+                );
+                if !paths.is_empty() {
+                    value["attachments"] = attachments_from_paths(paths);
+                }
+            }
+            return vec![value];
+        }
+        return Vec::new();
+    }
     let message = record.get("message");
     if matches!(record_type, "user" | "assistant") && message.is_some_and(Value::is_object) {
         let message = message.unwrap_or(&Value::Null);

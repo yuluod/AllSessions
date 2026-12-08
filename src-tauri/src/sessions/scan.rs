@@ -11,14 +11,72 @@ use super::helpers::{
 use super::mutation::session_backup_paths;
 use super::parse::{parse_summary, visit_detail};
 use super::roots::{
-    codex_rollout_counterpart, configured_sources, discover_files, is_compressed_codex_rollout,
-    opencode_event_matches, path_identity, source_matches_path,
+    codex_rollout_counterpart, codex_rollout_name, configured_sources, discover_files,
+    is_compressed_codex_rollout, opencode_event_matches, path_identity, source_matches_path,
 };
 use super::{
     DetailLocator, ScanDiagnostics, SessionStore, SourceFormat, StoredSession, antigravity,
-    copilot, cursor, devin, gemini, grok, hermes, jetbrains_air, kimi, opencode, vscode_copilot,
-    zcode,
+    codex_history, copilot, cursor, devin, gemini, grok, hermes, jetbrains_air, kimi, opencode,
+    vscode_copilot, zcode,
 };
+
+fn insert_file_record(
+    records: &mut HashMap<String, StoredSession>,
+    key: String,
+    candidate: StoredSession,
+) {
+    match records.entry(key) {
+        Entry::Vacant(slot) => {
+            slot.insert(candidate);
+        }
+        Entry::Occupied(mut slot) => {
+            let current = slot.get();
+            if candidate.source.root != current.source.root {
+                return;
+            }
+            let preferred = match candidate.source.format {
+                SourceFormat::Codex => codex_rollout_name(&candidate.path)
+                    .zip(codex_rollout_name(&current.path))
+                    .is_some_and(
+                        |((stamp, id, generation), (old_stamp, old_id, old_generation))| {
+                            id == old_id
+                                && candidate.summary["id"]
+                                    .as_str()
+                                    .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                                    == Some(id)
+                                && (generation.is_some() || old_generation.is_some())
+                                && (stamp, generation) > (old_stamp, old_generation)
+                        },
+                    ),
+                SourceFormat::VsCodeCopilot => {
+                    let priority = |record: &StoredSession| {
+                        (
+                            record.summary["last_timestamp"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                            record.summary["event_count"].as_u64().unwrap_or_default(),
+                            fs::metadata(&record.path)
+                                .and_then(|metadata| metadata.modified())
+                                .ok(),
+                            record
+                                .path
+                                .parent()
+                                .and_then(Path::file_name)
+                                .is_some_and(|name| name == "chatSessions"),
+                            record.path.extension().is_some_and(|ext| ext == "jsonl"),
+                        )
+                    };
+                    priority(&candidate) > priority(current)
+                }
+                _ => false,
+            };
+            if preferred {
+                slot.insert(candidate);
+            }
+        }
+    }
+}
 
 /// 同一 Antigravity 会话跨桌面版/CLI 多根出现时，优先保留带完整转录 JSONL 的记录；
 /// 全量刷新与热启动共用此规则，避免启动先显示回退摘要后再切换正文。
@@ -63,6 +121,7 @@ impl SessionStore {
         let mut diagnostics = ScanDiagnostics::started();
         let mut next = HashMap::new();
         let mut active_paths = BTreeSet::new();
+        let codex = codex_history::Catalog::new(&self.sources);
         for source in &self.sources {
             let diagnostic_kind = diagnostic_source_kind(source.kind).to_string();
             if matches!(source.format, SourceFormat::Gemini) {
@@ -322,14 +381,69 @@ impl SessionStore {
                         continue;
                     }
                 };
-                let parsed = if matches!(
+                let mut detail_locator = None;
+                let parsed = if source.format == SourceFormat::Codex {
+                    if let Some(cached) = self.index_cache.get(&path, source.kind, &metadata) {
+                        Ok((cached.summary, cached.search_text))
+                    } else {
+                        match codex.history(&path) {
+                            Ok(Some(history)) => {
+                                let stamp = history.stamp();
+                                let parsed = match self.index_cache.get_stamped(
+                                    &path,
+                                    source.kind,
+                                    &stamp,
+                                ) {
+                                    Some(cached) => Ok((cached.summary, cached.search_text)),
+                                    None => {
+                                        let parsed = super::parse::parse_summary_with_history(
+                                            &path,
+                                            source,
+                                            Some(&history),
+                                        );
+                                        if let Ok((summary, search_text)) = &parsed {
+                                            self.index_cache.put_stamped(
+                                                &path,
+                                                source.kind,
+                                                &stamp,
+                                                summary,
+                                                search_text,
+                                            );
+                                        }
+                                        parsed
+                                    }
+                                };
+                                if let Some(error) = &history.error {
+                                    diagnostics.record_error(&diagnostic_kind, &path, error);
+                                }
+                                detail_locator = Some(DetailLocator::Codex(history));
+                                parsed
+                            }
+                            Ok(None) => {
+                                let parsed = parse_summary(&path, source);
+                                if let Ok((summary, search_text)) = &parsed {
+                                    self.index_cache.put(
+                                        &path,
+                                        source.kind,
+                                        &metadata,
+                                        summary,
+                                        search_text,
+                                    );
+                                }
+                                parsed
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                } else if matches!(
                     source.format,
                     SourceFormat::Kimi
                         | SourceFormat::Copilot
                         | SourceFormat::Grok
                         | SourceFormat::JetBrainsAir
+                        | SourceFormat::VsCodeCopilot
                 ) {
-                    // Kimi/Copilot/Grok/Air 的标题、目录或可见性存放在相邻文件里，
+                    // 部分来源的标题、目录或可见性存放在相邻文件里，
                     // 用「事件文件 + 相邻元数据」的复合指纹做逐文件缓存，
                     // 元数据变化后不会命中旧摘要。Cowork 的任务元数据命名
                     // 不定且分散，复合指纹不可靠，保持每次直读（会话量小）。
@@ -337,6 +451,7 @@ impl SessionStore {
                         SourceFormat::Kimi => kimi::cache_stamp(source, &path),
                         SourceFormat::Copilot => copilot::cache_stamp(&path),
                         SourceFormat::JetBrainsAir => jetbrains_air::cache_stamp(&path),
+                        SourceFormat::VsCodeCopilot => vscode_copilot::cache_stamp(&path),
                         _ => grok::cache_stamp(&path),
                     };
                     match self.index_cache.get_stamped(&path, source.kind, &stamp) {
@@ -383,13 +498,17 @@ impl SessionStore {
                             continue;
                         }
                         let key = summary["_key"].as_str().unwrap_or_default().to_string();
-                        next.entry(key).or_insert_with(|| StoredSession {
-                            summary,
-                            search_text,
-                            source: source.clone(),
-                            path,
-                            detail_locator: None,
-                        });
+                        insert_file_record(
+                            &mut next,
+                            key,
+                            StoredSession {
+                                summary,
+                                search_text,
+                                source: source.clone(),
+                                path,
+                                detail_locator,
+                            },
+                        );
                     }
                     Err(error) => {
                         diagnostics.record_error(&diagnostic_kind, &path, &error);
@@ -478,7 +597,20 @@ impl SessionStore {
                         | SourceFormat::Hermes
                         | SourceFormat::Antigravity
                 ) || matches!(source.format, SourceFormat::Codex)
-                    && codex_rollout_counterpart(path).is_some_and(|other| other.is_file())
+                    && (codex_rollout_counterpart(path).is_some_and(|other| other.is_file())
+                        || codex_rollout_name(path).is_some_and(|(_, _, generation)| generation.is_some())
+                        || self.records.values().any(|record| {
+                            matches!(&record.detail_locator, Some(DetailLocator::Codex(history))
+                                if history.error.is_some()
+                                    || history.paths().any(|segment| segment == path || segment.starts_with(path)))
+                        })
+                        || path.is_file() && source_matches_path(source, path)
+                            && codex_history::session_header(path).is_ok_and(|header| !header["history_base"].is_null())
+                        || codex_rollout_name(path).is_some_and(|(_, id, _)| {
+                            self.records
+                                .get(&format!("{}:{id}", source.kind))
+                                .is_some_and(|record| path != &record.path || !path.is_file())
+                        }))
                     || matches!(source.format, SourceFormat::Grok)
                         && (path.file_name().and_then(|value| value.to_str())
                             == Some("summary.json")
@@ -496,31 +628,14 @@ impl SessionStore {
                         && path.file_name().and_then(|value| value.to_str())
                             == Some("workspace.yaml")
                     || matches!(source.format, SourceFormat::VsCodeCopilot)
-                        && path.file_name().and_then(|value| value.to_str())
-                            == Some("workspace.json"))
+                        && (vscode_copilot::matches_path(&source.root, path)
+                            || path.is_dir()
+                            || !path.exists() && path.extension().is_none()
+                            || path.file_name().and_then(|value| value.to_str())
+                                == Some("workspace.json")))
                     && belongs_to_source
             })
         }) {
-            // VS Code Copilot Chat 的 cwd 取自会话同级 workspace.json，
-            // 事件文件指纹不覆盖它；全量重建前按目录失效对应缓存。
-            for path in paths {
-                if path.file_name().and_then(|v| v.to_str()) != Some("workspace.json")
-                    || !self.sources.iter().any(|source| {
-                        matches!(source.format, SourceFormat::VsCodeCopilot)
-                            && path.starts_with(&source.root)
-                    })
-                {
-                    continue;
-                }
-                let Some(dir) = path.parent() else {
-                    continue;
-                };
-                for record in self.records.values() {
-                    if record.path.starts_with(dir) {
-                        self.index_cache.remove(&record.path);
-                    }
-                }
-            }
             self.refresh_metadata()?;
             return Ok(true);
         }
@@ -542,6 +657,7 @@ impl SessionStore {
                             | SourceFormat::Devin
                             | SourceFormat::Hermes
                             | SourceFormat::Antigravity
+                            | SourceFormat::VsCodeCopilot
                     ) && path.starts_with(&source.root)
                 })
                 .cloned()
@@ -549,20 +665,11 @@ impl SessionStore {
                 continue;
             };
             let diagnostic_kind = diagnostic_source_kind(source.kind);
-            // VsCodeCopilot 的 .jsonl 追加日志取代同 id 的 .json 平铺文件；
-            // 旧记录的路径不等于当前 path，需要一并纳入受影响集合。
-            let shadowed = if matches!(source.format, SourceFormat::VsCodeCopilot) {
-                vscode_copilot::shadowed_flat_path(path)
-            } else {
-                None
-            };
             let affected = self
                 .records
                 .iter()
                 .filter(|(_, record)| {
-                    record.path == *path
-                        || shadowed.as_deref() == Some(record.path.as_path())
-                        || (!path.exists() && record.path.starts_with(path))
+                    record.path == *path || (!path.exists() && record.path.starts_with(path))
                 })
                 .map(|(key, record)| (key.clone(), record.path.clone()))
                 .collect::<Vec<_>>();
@@ -660,13 +767,20 @@ impl SessionStore {
     /// 显示扫描状态；扫描完成后 records 被全量结果整体替换。
     pub fn warm_from_cache(&mut self) {
         self.resolve_sources();
+        let codex = codex_history::Catalog::new(&self.sources);
         let mut next = HashMap::new();
+        let mut rows = Vec::new();
+        let source_roots = self
+            .sources
+            .iter()
+            .map(|source| path_identity(&source.root))
+            .collect::<Vec<_>>();
         for (kind, path, summary, search_text) in self.index_cache.load_cached_rows() {
             let path = PathBuf::from(path);
             let canonical_path = PathBuf::from(path_identity(&path));
-            let Some(source) = self.sources.iter().find(|source| {
+            let Some((rank, source)) = self.sources.iter().enumerate().find(|(rank, source)| {
                 source.kind == kind
-                    && canonical_path.starts_with(path_identity(&source.root))
+                    && canonical_path.starts_with(&source_roots[*rank])
                     && source_matches_path(source, &path)
             }) else {
                 continue;
@@ -686,15 +800,56 @@ impl SessionStore {
             if is_placeholder_session(source, &summary) {
                 continue;
             }
+            if source.format == SourceFormat::VsCodeCopilot
+                && self
+                    .index_cache
+                    .get_stamped(&path, source.kind, &vscode_copilot::cache_stamp(&path))
+                    .is_none()
+            {
+                continue;
+            }
+            let detail_locator = if source.format == SourceFormat::Codex
+                && summary["codex_history_linked"] == true
+            {
+                codex
+                    .history(&path)
+                    .ok()
+                    .flatten()
+                    .filter(|history| {
+                        self.index_cache
+                            .get_stamped(&path, source.kind, &history.stamp())
+                            .is_some()
+                    })
+                    .map(DetailLocator::Codex)
+            } else {
+                None
+            };
             let key = summary["_key"].as_str().unwrap_or_default().to_string();
-            next.entry(key).or_insert_with(|| StoredSession {
-                summary,
-                search_text,
-                source: source.clone(),
-                path,
-                detail_locator: None,
-            });
+            rows.push((
+                rank,
+                key,
+                StoredSession {
+                    summary,
+                    search_text,
+                    source: source.clone(),
+                    path,
+                    detail_locator,
+                },
+            ));
         }
+        rows.sort_by(|(rank, _, record), (other_rank, _, other)| {
+            rank.cmp(other_rank)
+                .then_with(|| record.path.cmp(&other.path))
+        });
+        for (_, key, record) in rows {
+            insert_file_record(&mut next, key, record);
+        }
+        // 引用了过期缓存的最新转录等待后台扫描。旧代文件不能代替它展示已回退的正文。
+        next.retain(|_, record| {
+            record.source.format != SourceFormat::Codex
+                || record.summary["codex_history_linked"] != true
+                || record.detail_locator.is_some()
+        });
         for source in &self.sources {
             // DB 型来源走整源缓存；指纹未变时直接反序列化，绝不触发全量解析。
             let sessions: Option<Vec<(Value, String, PathBuf, DetailLocator)>> = match source.format
@@ -882,6 +1037,9 @@ impl SessionStore {
                 _ => None,
             };
             let paths = match &record.detail_locator {
+                Some(DetailLocator::Codex(history)) => {
+                    history.paths().map(Path::to_path_buf).collect()
+                }
                 Some(DetailLocator::Gemini(locator)) => {
                     match gemini::session_backup_paths(&record.source, locator) {
                         Ok(paths) => paths,
@@ -904,9 +1062,11 @@ impl SessionStore {
             if matches!(&record.detail_locator, Some(DetailLocator::Gemini(_))) {
                 stamps.push("gemini-artifact-ownership:1".into());
             }
-            if matches!(
+            if record.source.format == SourceFormat::Codex {
+                stamps.push("codex-rollout-parser:3".into());
+            } else if matches!(
                 record.source.format,
-                SourceFormat::Codex | SourceFormat::Claude | SourceFormat::ClaudeCowork
+                SourceFormat::Claude | SourceFormat::ClaudeCowork
             ) {
                 // 摘要文本可能未变，但归一化消息和结构化工具索引仍需重新生成。
                 stamps.push("codex-claude-parser:1".into());
@@ -937,6 +1097,14 @@ impl SessionStore {
                 .search
                 .refresh(key, &fingerprint, |visitor| {
                     match &record.detail_locator {
+                        Some(DetailLocator::Codex(history)) => {
+                            super::parse::visit_detail_with_history(
+                                &record.path,
+                                &record.source,
+                                Some(history),
+                                visitor,
+                            )
+                        }
                         Some(DetailLocator::Gemini(locator)) => {
                             gemini::visit_detail(&record.source, locator, visitor)
                         }

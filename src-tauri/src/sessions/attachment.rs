@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{StoredSession, json_fingerprint};
+use super::{DetailLocator, StoredSession, json_fingerprint};
 
 /// 单张图片解码后的字节上限；超过时不传输，避免详情通道被大图拖垮。
 pub(crate) const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -27,7 +27,11 @@ pub(crate) fn read_image_with_limit(
     locator: &Value,
     limit: usize,
 ) -> Result<Value, String> {
-    if record.detail_locator.is_some() {
+    if record
+        .detail_locator
+        .as_ref()
+        .is_some_and(|locator| !matches!(locator, DetailLocator::Codex(_)))
+    {
         return Err("当前来源暂不支持图片预览".into());
     }
     if !matches!(
@@ -46,7 +50,16 @@ pub(crate) fn read_image_with_limit(
         .ok_or_else(|| "图片定位信息无效".to_string())?;
     let segments = parse_path(&locator["path"])?;
 
-    let line = read_line(&record.path, line_number)?;
+    let line = if let Some(DetailLocator::Codex(history)) = &record.detail_locator {
+        let index = usize::try_from(line_number - 1).map_err(super::error_text)?;
+        history
+            .lines()?
+            .nth(index)
+            .ok_or_else(|| "图片所在的历史记录已变化，请刷新后重试".to_string())?
+            .map_err(super::error_text)?
+    } else {
+        read_line(&record.path, line_number)?
+    };
     let record_value: Value =
         serde_json::from_str(&line).map_err(|error| format!("会话记录解析失败：{error}"))?;
     if json_fingerprint(&record_value) != fingerprint {

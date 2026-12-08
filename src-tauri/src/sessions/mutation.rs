@@ -11,9 +11,14 @@ use crate::deletion_backup::SecretString;
 use crate::error::ApiError;
 
 use super::helpers::{error_text, read_only_source_error};
-use super::parse::{ParseState, codex_rollout_session_id, json_fingerprint, parse_summary};
-use super::roots::{codex_rollout_counterpart, is_compressed_codex_rollout};
-use super::{DetailLocator, SessionStore, SourceFormat, StoredSession, gemini};
+use super::parse::{
+    ParseState, codex_allows_message_deletion, codex_rollout_session_id, json_fingerprint,
+    parse_summary,
+};
+use super::roots::{
+    codex_rollout_counterpart, codex_rollout_files, codex_rollout_name, configured_sources,
+};
+use super::{DetailLocator, SessionStore, SourceFormat, StoredSession, codex_history, gemini};
 
 impl SessionStore {
     pub fn delete_session(
@@ -32,59 +37,47 @@ impl SessionStore {
         backup: impl FnOnce(&str, &str, &[PathBuf]) -> Result<Value, String>,
     ) -> Result<Value, ApiError> {
         let (resolved, record) = self.resolve_writable_record(key)?;
-        let current_summary = if record.detail_locator.is_none() {
-            let (summary, _) = parse_summary(&record.path, &record.source)?;
-            if summary["_key"].as_str() != Some(resolved.as_str()) {
-                return Err(ApiError::new(
-                    ApiError::FILE_CHANGED,
-                    "原始文件已经变化；请刷新列表后重试",
-                ));
-            }
-            Some(summary)
-        } else {
-            None
-        };
-        let backup_paths = if let Some(locator) = &record.detail_locator {
+        let current_summary =
+            if record.detail_locator.is_none() || record.source.format == SourceFormat::Codex {
+                let (summary, _) = parse_summary(&record.path, &record.source)?;
+                if summary["_key"].as_str() != Some(resolved.as_str()) {
+                    return Err(ApiError::new(
+                        ApiError::FILE_CHANGED,
+                        "原始文件已经变化；请刷新列表后重试",
+                    ));
+                }
+                Some(summary)
+            } else {
+                None
+            };
+        let backup_paths = if record.source.format == SourceFormat::Codex {
+            codex_session_backup_paths(&record, record.summary["id"].as_str().unwrap_or_default())?
+        } else if let Some(locator) = &record.detail_locator {
             match locator {
                 DetailLocator::Gemini(locator) => {
                     gemini::session_backup_paths(&record.source, locator)?
                 }
                 DetailLocator::OpenCode(_) => return Err(read_only_source_error()),
-                DetailLocator::ZCode(_)
+                DetailLocator::Codex(_)
+                | DetailLocator::ZCode(_)
                 | DetailLocator::Cursor(_)
                 | DetailLocator::Devin(_)
                 | DetailLocator::Hermes(_)
                 | DetailLocator::Antigravity(_) => return Err(read_only_source_error()),
             }
         } else {
-            let mut paths = session_backup_paths(&record.path);
-            if record.source.format == SourceFormat::Codex
-                && let Some(counterpart) = codex_rollout_counterpart(&record.path)
-            {
-                match fs::symlink_metadata(&counterpart) {
-                    Ok(metadata) if metadata.is_file() => {
-                        let id = codex_rollout_session_id(&counterpart)?;
-                        if current_summary
-                            .as_ref()
-                            .and_then(|summary| summary["id"].as_str())
-                            == Some(id.as_str())
-                        {
-                            paths.push(counterpart);
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(format!(
-                            "无法检查会话副本（{}）：{error}",
-                            counterpart.display()
-                        )
-                        .into());
-                    }
-                }
-            }
-            paths
+            session_backup_paths(&record.path)
         };
+        let codex_stamps = (record.source.format == SourceFormat::Codex)
+            .then(|| codex_backup_stamps(&backup_paths))
+            .transpose()?;
+        let codex_sources = codex_stamps
+            .as_ref()
+            .map(|_| self.codex_mutation_sources(&record));
+        if let Some(sources) = &codex_sources {
+            codex_history::ensure_unreferenced(sources, &backup_paths)
+                .map_err(ApiError::invalid)?;
+        }
         let session_id = record.summary["id"].as_str().unwrap_or_default();
         let backup = backup(record.source.kind, session_id, &backup_paths)?;
         if matches!(
@@ -97,13 +90,31 @@ impl SessionStore {
                 "会话文件在备份期间发生变化；请刷新列表后重试",
             ));
         }
-        let deleted_files = if let Some(locator) = &record.detail_locator {
+        if let Some(stamps) = codex_stamps
+            && (codex_session_backup_paths(&record, session_id)? != backup_paths
+                || codex_backup_stamps(&backup_paths)? != stamps)
+        {
+            return Err(ApiError::new(
+                ApiError::FILE_CHANGED,
+                "会话副本在备份期间发生变化；请刷新列表后重试",
+            ));
+        }
+        if let Some(sources) = &codex_sources {
+            codex_history::ensure_unreferenced(sources, &backup_paths)
+                .map_err(ApiError::invalid)?;
+        }
+        let deleted_files = if let Some(locator) = record
+            .detail_locator
+            .as_ref()
+            .filter(|locator| !matches!(locator, DetailLocator::Codex(_)))
+        {
             match locator {
                 DetailLocator::Gemini(locator) => {
                     gemini::delete_session(&record.source, locator, &backup_paths)?
                 }
                 DetailLocator::OpenCode(_) => return Err(read_only_source_error()),
-                DetailLocator::ZCode(_)
+                DetailLocator::Codex(_)
+                | DetailLocator::ZCode(_)
                 | DetailLocator::Cursor(_)
                 | DetailLocator::Devin(_)
                 | DetailLocator::Hermes(_)
@@ -195,34 +206,20 @@ impl SessionStore {
         passphrase: Option<SecretString>,
     ) -> Result<Value, ApiError> {
         let (resolved, record) = self.resolve_writable_record(key)?;
-        if record.source.format == SourceFormat::Codex && is_compressed_codex_rollout(&record.path)
-        {
-            return Err(
-                "压缩的 Codex 会话暂不支持删除单条消息；请删除整个会话或在 Codex 中操作".into(),
-            );
-        }
-        if matches!(
-            record.source.format,
-            SourceFormat::Pi
-                | SourceFormat::Omp
-                | SourceFormat::Grok
-                | SourceFormat::ClaudeCowork
-                | SourceFormat::Kimi
-                | SourceFormat::OpenCode
-                | SourceFormat::Kilo
-                | SourceFormat::ZCode
-                | SourceFormat::Cursor
-                | SourceFormat::Devin
-                | SourceFormat::Copilot
-                | SourceFormat::Hermes
-                | SourceFormat::VsCodeCopilot
-                | SourceFormat::DeepSeek
-                | SourceFormat::JetBrainsAir
-                | SourceFormat::WorkBuddy
-                | SourceFormat::Antigravity
-        ) {
-            return Err("该来源当前为只读模式；请在原 Agent 中删除消息".into());
-        }
+        let codex_guard = if record.source.format == SourceFormat::Codex {
+            let paths = std::slice::from_ref(&record.path);
+            let stamps = codex_backup_stamps(paths)?;
+            if !codex_allows_message_deletion(&record.path)? {
+                return Err(ApiError::invalid(
+                    "压缩、分页或包含回退记录的 Codex 会话无法永久删除单条消息；可从 AllSessions 本地移除",
+                ));
+            }
+            let sources = self.codex_mutation_sources(&record);
+            codex_history::ensure_unreferenced(&sources, paths).map_err(ApiError::invalid)?;
+            Some((sources, stamps))
+        } else {
+            None
+        };
         let detail = self.detail(&resolved)?;
         let message = detail["conversation_messages"]
             .as_array()
@@ -240,7 +237,8 @@ impl SessionStore {
                     gemini::message_backup_paths(&record.source, locator, &delete_ref)?
                 }
                 DetailLocator::OpenCode(_) => return Err(read_only_source_error()),
-                DetailLocator::ZCode(_)
+                DetailLocator::Codex(_)
+                | DetailLocator::ZCode(_)
                 | DetailLocator::Cursor(_)
                 | DetailLocator::Devin(_)
                 | DetailLocator::Hermes(_)
@@ -257,13 +255,24 @@ impl SessionStore {
             &backup_paths,
             passphrase,
         )?;
+        if let Some((sources, stamps)) = codex_guard {
+            let paths = std::slice::from_ref(&record.path);
+            codex_history::ensure_unreferenced(&sources, paths).map_err(ApiError::invalid)?;
+            if backup["copied_files"].as_u64() != Some(1) || codex_backup_stamps(paths)? != stamps {
+                return Err(ApiError::new(
+                    ApiError::FILE_CHANGED,
+                    "会话文件在备份期间发生变化；请刷新列表后重试",
+                ));
+            }
+        }
         if let Some(locator) = &record.detail_locator {
             match locator {
                 DetailLocator::Gemini(locator) => {
                     gemini::delete_message(&record.source, locator, &delete_ref)?;
                 }
                 DetailLocator::OpenCode(_) => return Err(read_only_source_error()),
-                DetailLocator::ZCode(_)
+                DetailLocator::Codex(_)
+                | DetailLocator::ZCode(_)
                 | DetailLocator::Cursor(_)
                 | DetailLocator::Devin(_)
                 | DetailLocator::Hermes(_)
@@ -278,6 +287,65 @@ impl SessionStore {
         self.refresh_after_mutation(&record, backup_paths)?;
         Ok(json!({ "ok": true, "backup": backup }))
     }
+
+    fn codex_mutation_sources(&self, record: &StoredSession) -> Vec<super::Source> {
+        let mut sources = configured_sources(&self.sources_config);
+        sources.push(record.source.clone());
+        sources
+    }
+}
+
+fn codex_session_backup_paths(
+    record: &StoredSession,
+    session_id: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let mut candidates = BTreeSet::new();
+    if let Some(counterpart) = codex_rollout_counterpart(&record.path) {
+        match fs::symlink_metadata(&counterpart) {
+            Ok(metadata) if metadata.is_file() => {
+                candidates.insert(counterpart);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "无法检查会话副本（{}）：{error}",
+                    counterpart.display()
+                ));
+            }
+        }
+    }
+    if let Some((_, id, _)) = codex_rollout_name(&record.path)
+        && uuid::Uuid::parse_str(session_id).ok() == Some(id)
+    {
+        for entry in codex_rollout_files(&record.source.root) {
+            let entry = entry.map_err(error_text)?;
+            if codex_rollout_name(entry.path()).is_some_and(|(_, thread, _)| thread == id) {
+                candidates.insert(entry.into_path());
+            }
+        }
+    }
+    candidates.remove(&record.path);
+    let mut paths = vec![record.path.clone()];
+    for candidate in candidates {
+        if codex_rollout_session_id(&candidate)? == session_id {
+            paths.push(candidate);
+        }
+    }
+    Ok(paths)
+}
+
+fn codex_backup_stamps(paths: &[PathBuf]) -> Result<Vec<(u64, std::time::SystemTime)>, String> {
+    paths
+        .iter()
+        .map(|path| {
+            let metadata = fs::symlink_metadata(path).map_err(error_text)?;
+            if !metadata.is_file() {
+                return Err(format!("会话文件不再是普通文件（{}）", path.display()));
+            }
+            Ok((metadata.len(), metadata.modified().map_err(error_text)?))
+        })
+        .collect()
 }
 
 pub(crate) fn replacement_path(path: &Path, suffix: &str) -> Result<PathBuf, String> {

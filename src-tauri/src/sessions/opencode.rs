@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 use super::usage::TokenUsage;
 use super::{
     DETAIL_EVENT_LIMIT, DETAIL_MESSAGE_LIMIT, HeadTail, ParseState, SEARCH_TEXT_LIMIT, Source,
-    append_limited, attach_message_key, message_value, summary_search_text, timestamp_from_millis,
-    truncate_message,
+    append_limited, attach_message_key, error_text, message_value, summary_search_text,
+    timestamp_from_millis, truncate_message,
 };
 use crate::cache::IndexCache;
 
@@ -36,7 +36,23 @@ pub(super) struct ParsedSession {
 pub(crate) struct DetailLocator {
     database_path: PathBuf,
     session_id: String,
+    layout: Layout,
     pub(super) content_fingerprint: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum Layout {
+    Legacy,
+    Current,
+}
+
+impl Layout {
+    fn session_table(self) -> &'static str {
+        match self {
+            Self::Legacy => "session",
+            Self::Current => "session_v2",
+        }
+    }
 }
 
 struct SessionRow {
@@ -50,6 +66,7 @@ struct SessionRow {
     time_updated: i64,
 }
 
+#[derive(Clone)]
 struct MessageRow {
     session_id: String,
     time_created: i64,
@@ -66,12 +83,9 @@ struct PartRow {
 
 struct SessionAccumulator {
     row: SessionRow,
+    layout: Layout,
     state: ParseState,
     content_hash: Sha256,
-}
-
-fn database_path(root: &Path) -> PathBuf {
-    root.to_path_buf()
 }
 
 fn open_database(path: &Path) -> Result<Connection, String> {
@@ -109,12 +123,12 @@ fn session_row(row: &Row<'_>) -> rusqlite::Result<SessionRow> {
     })
 }
 
-fn load_sessions(connection: &Connection) -> Result<Vec<SessionRow>, String> {
+fn load_sessions(connection: &Connection, layout: Layout) -> Result<Vec<SessionRow>, String> {
     let mut statement = connection
-        .prepare(
-            "select id, parent_id, directory, title, agent, model, time_created, time_updated \
-             from session order by time_updated desc, id",
-        )
+        .prepare(&format!(
+            "select id, parent_id, directory, coalesce(title, ''), agent, model, time_created, time_updated \
+             from {} order by time_updated desc, id", layout.session_table(),
+        ))
         .map_err(|error| format!("OpenCode 数据库不是受支持的最新格式：{error}"))?;
     let rows = statement
         .query_map([], session_row)
@@ -123,11 +137,15 @@ fn load_sessions(connection: &Connection) -> Result<Vec<SessionRow>, String> {
         .map_err(|error| format!("无法读取 OpenCode 会话：{error}"))
 }
 
-fn load_session(connection: &Connection, session_id: &str) -> Result<SessionRow, String> {
+fn load_session(
+    connection: &Connection,
+    layout: Layout,
+    session_id: &str,
+) -> Result<SessionRow, String> {
     connection
         .query_row(
-            "select id, parent_id, directory, title, agent, model, time_created, time_updated \
-             from session where id = ?1",
+            &format!("select id, parent_id, directory, coalesce(title, ''), agent, model, time_created, time_updated \
+             from {} where id = ?1", layout.session_table()),
             [session_id],
             session_row,
         )
@@ -136,30 +154,30 @@ fn load_session(connection: &Connection, session_id: &str) -> Result<SessionRow,
 
 fn visit_parts(
     connection: &Connection,
+    layout: Layout,
     session_id: Option<&str>,
+    exclude_migrated: bool,
     mut visitor: impl FnMut(MessageRow, PartRow) -> Result<(), String>,
 ) -> Result<(), String> {
-    let (sql, parameter) = if let Some(session_id) = session_id {
-        (
-            "select p.id, p.message_id, p.session_id, p.time_created, p.data, \
-                    m.session_id, m.time_created, m.data \
-             from part p join message m on m.id = p.message_id \
-             where p.session_id = ?1 order by m.time_created, m.id, p.id",
-            Some(session_id),
-        )
+    if layout == Layout::Current {
+        return visit_current_parts(connection, session_id, visitor);
+    }
+    let filter = if session_id.is_some() {
+        "where p.session_id = ?1"
+    } else if exclude_migrated {
+        "where not exists (select 1 from session_v2 s where s.id = p.session_id)"
     } else {
-        (
-            "select p.id, p.message_id, p.session_id, p.time_created, p.data, \
-                    m.session_id, m.time_created, m.data \
-             from part p join message m on m.id = p.message_id \
-             order by p.session_id, m.time_created, m.id, p.id",
-            None,
-        )
+        ""
     };
     let mut statement = connection
-        .prepare(sql)
+        .prepare(&format!(
+            "select p.id, p.message_id, p.session_id, p.time_created, p.data, \
+                    m.session_id, m.time_created, m.data \
+             from part p join message m on m.id = p.message_id \
+             {filter} order by p.session_id, m.time_created, m.id, p.id"
+        ))
         .map_err(|error| format!("OpenCode 数据库不是受支持的最新格式：{error}"))?;
-    let mut rows = match parameter {
+    let mut rows = match session_id {
         Some(value) => statement.query([value]),
         None => statement.query([]),
     }
@@ -211,34 +229,207 @@ fn visit_parts(
     Ok(())
 }
 
-/// 是否为尚未写入任何表的空库(0 字节文件或安装后未使用)。
-/// 这类库没有任何可解析的数据,也不构成格式证据,按「来源暂无数据」
-/// 处理;只有库里存在别的表却缺少必需表时,才是真正的格式不符。
-fn database_is_empty(connection: &Connection) -> Result<bool, String> {
-    let tables = connection
-        .query_row(
-            "select count(*) from sqlite_master where type = 'table'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(|error| format!("无法检查 OpenCode 数据库结构：{error}"))?;
-    Ok(tables == 0)
-}
-
-fn validate_projector_tables(connection: &Connection) -> Result<(), String> {
-    for table in ["session", "message", "part"] {
-        let count = connection
-            .query_row(
-                "select count(*) from sqlite_master where type = 'table' and name = ?1",
-                [table],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(|error| format!("无法检查 OpenCode 数据库结构：{error}"))?;
-        if count != 1 {
-            return Err(format!("OpenCode 数据库缺少最新正式版所需的 {table} 表"));
+fn visit_current_parts(
+    connection: &Connection,
+    session_id: Option<&str>,
+    mut visitor: impl FnMut(MessageRow, PartRow) -> Result<(), String>,
+) -> Result<(), String> {
+    let filter = if session_id.is_some() {
+        "where m.session_id = ?1"
+    } else {
+        ""
+    };
+    let mut statement = connection
+        .prepare(&format!(
+            "select m.id, m.session_id, m.type, m.time_created, m.data,
+                p.ordinal, p.type, p.call_id, p.time_created, p.data
+         from session_message m
+         left join session_part p on p.message_id = m.id and p.session_id = m.session_id
+         {filter} order by m.session_id, m.seq, p.ordinal"
+        ))
+        .map_err(|error| format!("无法读取 OpenCode v2 消息结构：{error}"))?;
+    let mut rows = match session_id {
+        Some(id) => statement.query([id]),
+        None => statement.query([]),
+    }
+    .map_err(error_text)?;
+    let mut current: Option<(String, MessageRow)> = None;
+    while let Some(row) = rows.next().map_err(error_text)? {
+        crate::request_control::check()?;
+        let message_id = row.get::<_, String>(0).map_err(error_text)?;
+        let ordinal = row.get::<_, Option<i64>>(5).map_err(error_text)?;
+        if current.as_ref().is_none_or(|(id, _)| id != &message_id) {
+            if let Some((id, message)) = current.take() {
+                visit_inline_parts(&id, &message, &mut visitor)?;
+            }
+            let kind = row.get::<_, String>(2).map_err(error_text)?;
+            let mut data = parse_json(row.get(4).map_err(error_text)?, "消息", &message_id)?;
+            let fields = data
+                .as_object_mut()
+                .ok_or_else(|| format!("OpenCode 消息 {message_id} 的数据不是 JSON 对象"))?;
+            fields.insert("role".into(), json!(kind));
+            let message = MessageRow {
+                session_id: row.get(1).map_err(error_text)?,
+                time_created: row.get(3).map_err(error_text)?,
+                data,
+            };
+            if ordinal.is_none() {
+                visit_message_parts(
+                    &message_id,
+                    &message,
+                    standalone_parts(&message.data).into_iter(),
+                    &mut visitor,
+                )?;
+                continue;
+            }
+            current = Some((message_id.clone(), message));
+        }
+        if let Some(ordinal) = ordinal
+            && let Some((_, message)) = &current
+        {
+            let id = format!("{message_id}:part:{ordinal}");
+            let mut data = parse_json(row.get(9).map_err(error_text)?, "片段", &id)?;
+            let fields = data
+                .as_object_mut()
+                .ok_or_else(|| format!("OpenCode 片段 {id} 的数据不是 JSON 对象"))?;
+            fields.insert(
+                "type".into(),
+                json!(row.get::<_, String>(6).map_err(error_text)?),
+            );
+            if let Some(call_id) = row.get::<_, Option<String>>(7).map_err(error_text)? {
+                fields.insert("callID".into(), json!(call_id));
+            }
+            let part = PartRow {
+                id,
+                message_id,
+                session_id: message.session_id.clone(),
+                time_created: row.get(8).map_err(error_text)?,
+                data,
+            };
+            visitor(message.clone(), part)?;
         }
     }
+    if let Some((id, message)) = current {
+        visit_inline_parts(&id, &message, &mut visitor)?;
+    }
     Ok(())
+}
+
+fn visit_inline_parts(
+    id: &str,
+    message: &MessageRow,
+    visitor: &mut impl FnMut(MessageRow, PartRow) -> Result<(), String>,
+) -> Result<(), String> {
+    if message.data["role"] == "assistant"
+        && let Some(parts) = message.data["content"].as_array()
+    {
+        visit_message_parts(id, message, parts.iter().cloned(), visitor)?;
+    }
+    Ok(())
+}
+
+fn visit_message_parts(
+    id: &str,
+    message: &MessageRow,
+    parts: impl Iterator<Item = Value>,
+    visitor: &mut impl FnMut(MessageRow, PartRow) -> Result<(), String>,
+) -> Result<(), String> {
+    for (index, data) in parts.enumerate() {
+        crate::request_control::check()?;
+        visitor(
+            message.clone(),
+            PartRow {
+                id: format!("{id}:message:{index}"),
+                message_id: id.to_owned(),
+                session_id: message.session_id.clone(),
+                time_created: message.time_created,
+                data,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn standalone_parts(data: &Value) -> Vec<Value> {
+    match data["role"].as_str().unwrap_or_default() {
+        "user" => {
+            let mut parts = vec![json!({ "type": "text", "text": data["text"] })];
+            if let Some(files) = data["files"].as_array() {
+                parts.extend(files.iter().map(|file| json!({
+                    "type": "file", "filename": file["filename"].as_str().or(file["name"].as_str()), "mime": file["mime"],
+                })));
+            }
+            parts
+        }
+        "assistant" => data["content"]
+            .as_array()
+            .filter(|parts| !parts.is_empty())
+            .cloned()
+            .unwrap_or_else(|| vec![json!({ "type": "assistant" })]),
+        "system" | "synthetic" | "skill" => {
+            vec![json!({ "type": "text", "text": data["text"], "synthetic": true })]
+        }
+        "compaction" => vec![json!({ "type": "compaction" })],
+        "shell" => {
+            let status = match (data["status"].as_str(), data["exit"].as_i64()) {
+                (Some("exited"), Some(0) | None) => "completed",
+                (Some("exited" | "timeout" | "killed"), _) => "error",
+                _ => "running",
+            };
+            let output = &data["output"]["output"];
+            let mut state = json!({
+                "status": status,
+                "input": { "command": data["command"] },
+                "output": output,
+            });
+            if status == "error" {
+                state["error"] = json!(format!(
+                    "{}{}{}",
+                    data["status"].as_str().unwrap_or_default(),
+                    data["exit"]
+                        .as_i64()
+                        .map(|code| format!(" ({code})"))
+                        .unwrap_or_default(),
+                    output
+                        .as_str()
+                        .filter(|text| !text.is_empty())
+                        .map(|text| format!("\n{text}"))
+                        .unwrap_or_default(),
+                ));
+            }
+            vec![
+                json!({ "type": "tool", "tool": "shell", "callID": data["shellID"], "state": state }),
+            ]
+        }
+        kind => vec![json!({ "type": kind })],
+    }
+}
+
+fn layouts(connection: &Connection, source: &Source) -> Result<Vec<Layout>, String> {
+    let mut statement = connection
+        .prepare("select name from sqlite_master where type = 'table'")
+        .map_err(|error| format!("无法检查 OpenCode 数据库结构：{error}"))?;
+    let tables = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(error_text)?
+        .collect::<Result<BTreeSet<_>, _>>()
+        .map_err(error_text)?;
+    let mut layouts = Vec::new();
+    if tables.contains("session") && tables.contains("message") && tables.contains("part") {
+        layouts.push(Layout::Legacy);
+    }
+    if source.kind != "kilo"
+        && tables.contains("session_v2")
+        && tables.contains("session_message")
+        && tables.contains("session_part")
+    {
+        layouts.push(Layout::Current);
+    }
+    // 安装后尚未使用的空库按来源暂无数据处理。
+    if layouts.is_empty() && !tables.is_empty() {
+        return Err("OpenCode 数据库缺少会话、消息或片段表，无法识别会话格式".into());
+    }
+    Ok(layouts)
 }
 
 fn model_provider(row: &SessionRow) -> Result<Option<String>, String> {
@@ -274,7 +465,10 @@ fn readable_json(value: &Value) -> String {
 }
 
 fn file_placeholder(part: &Value) -> String {
-    let name = part["filename"].as_str().unwrap_or("file");
+    let name = part["filename"]
+        .as_str()
+        .or(part["name"].as_str())
+        .unwrap_or("file");
     let mime = part["mime"].as_str().unwrap_or_default();
     if mime.starts_with("image/") {
         format!("[image: {name}]")
@@ -363,10 +557,32 @@ fn part_messages(message: &MessageRow, part: &PartRow, source_kind: &str) -> Vec
             let state = &part.data["state"];
             let status = state["status"].as_str().unwrap_or("unknown");
             let input = readable_json(&state["input"]);
+            let output = state["content"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| match item["type"].as_str() {
+                            Some("text") => item["text"].as_str().map(str::to_owned),
+                            Some("file") => Some(file_placeholder(item)),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_else(|| readable_json(&state["output"]));
             let result = if status == "error" {
-                state["error"].as_str().unwrap_or_default().to_string()
+                let error = state["error"]["message"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| readable_json(&state["error"]));
+                [error, output]
+                    .into_iter()
+                    .filter(|value| !value.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
             } else {
-                readable_json(&state["output"])
+                output
             };
             let text = match (input.trim().is_empty(), result.trim().is_empty()) {
                 (false, false) => format!("[input]\n{input}\n\n[output]\n{result}"),
@@ -378,6 +594,7 @@ fn part_messages(message: &MessageRow, part: &PartRow, source_kind: &str) -> Vec
             value["tool_name"] = Value::String(
                 part.data["tool"]
                     .as_str()
+                    .or_else(|| part.data["name"].as_str())
                     .unwrap_or("unknown_tool")
                     .to_string(),
             );
@@ -389,7 +606,10 @@ fn part_messages(message: &MessageRow, part: &PartRow, source_kind: &str) -> Vec
                 }
                 .into(),
             );
-            if let Some(call_id) = part.data["callID"].as_str() {
+            if let Some(call_id) = part.data["callID"]
+                .as_str()
+                .or_else(|| part.data["id"].as_str())
+            {
                 value["tool_call_id"] = Value::String(call_id.to_string());
             }
             if status == "error" {
@@ -420,32 +640,45 @@ fn initial_state(path: &Path, row: &SessionRow, source: &Source) -> Result<Parse
 }
 
 /// OpenCode/Kilo 的 assistant 消息带本次 API 调用的 tokens（单次响应增量，
-/// 非 session 累计），按 message_id 去重后归属 modelID；reasoning 已含在
-/// output 里，不重复计入。
+/// 非 session 累计），按 message_id 去重。旧表的 output 已包含推理量，
+/// v2 则按上游总量定义把两个字段相加。
 fn record_message_usage(
     state: &mut ParseState,
     message: &MessageRow,
     message_id: &str,
     timestamp: &str,
+    layout: Layout,
 ) {
     if message.data["role"].as_str() != Some("assistant") {
         return;
     }
     let tokens = &message.data["tokens"];
+    let mut output = tokens["output"].as_u64().unwrap_or(0);
+    if layout == Layout::Current {
+        output = output.saturating_add(tokens["reasoning"].as_u64().unwrap_or(0));
+    }
     let usage = TokenUsage {
         input: tokens["input"].as_u64().unwrap_or(0),
-        output: tokens["output"].as_u64().unwrap_or(0),
+        output,
         cache_read: tokens["cache"]["read"].as_u64().unwrap_or(0),
         cache_write: tokens["cache"]["write"].as_u64().unwrap_or(0),
     };
     if usage.sum() == 0 || !state.counted_response_ids.insert(message_id.to_string()) {
         return;
     }
-    let model = message.data["modelID"].as_str().unwrap_or_default();
+    let model = message.data["modelID"]
+        .as_str()
+        .or_else(|| message.data["model"]["id"].as_str())
+        .unwrap_or_default();
     state.record_usage(timestamp, usage, model);
 }
 
-fn accept_part(state: &mut ParseState, message: &MessageRow, part: &PartRow) -> Vec<Value> {
+fn accept_part(
+    state: &mut ParseState,
+    message: &MessageRow,
+    part: &PartRow,
+    layout: Layout,
+) -> Vec<Value> {
     if state.provider == "unknown"
         && let Some(provider) = message_provider(&message.data)
     {
@@ -457,6 +690,7 @@ fn accept_part(state: &mut ParseState, message: &MessageRow, part: &PartRow) -> 
         message,
         &part.message_id,
         &message_timestamp(message, part),
+        layout,
     );
     part_messages(message, part, &state.originator)
         .into_iter()
@@ -507,7 +741,7 @@ fn source_stamp(path: &Path) -> Option<String> {
 
 /// 整源缓存的键路径。
 pub(super) fn cache_key(source: &Source) -> PathBuf {
-    database_path(&source.root)
+    source.root.clone()
 }
 
 /// 仅读缓存，指纹未命中返回 None。热启动路径使用：绝不触发全量解析。
@@ -547,56 +781,60 @@ pub(super) fn parse_source(source: &Source, cache: &IndexCache) -> Result<Parsed
 }
 
 fn parse_source_uncached(source: &Source) -> Result<ParsedSource, String> {
-    let path = database_path(&source.root);
-    let connection = open_database(&path)?;
-    // 空库(常见于安装后尚未使用)直接按无数据处理,不作为格式错误上报。
-    if database_is_empty(&connection)? {
-        return Ok(ParsedSource {
-            sessions: Vec::new(),
-            active_paths: BTreeSet::from([path.to_string_lossy().into_owned()]),
-        });
-    }
-    validate_projector_tables(&connection)?;
-    let rows = load_sessions(&connection)?;
+    let path = &source.root;
+    let connection = open_database(path)?;
+    let connection = connection.unchecked_transaction().map_err(error_text)?;
+    let layouts = layouts(&connection, source)?;
     let mut accumulators = BTreeMap::new();
-    for row in rows {
-        let state = initial_state(&path, &row, source)?;
-        accumulators.insert(
-            row.id.clone(),
-            SessionAccumulator {
-                row,
-                state,
-                content_hash: Sha256::new(),
-            },
-        );
-    }
-    visit_parts(&connection, None, |message, part| {
-        if message.session_id != part.session_id {
-            return Ok(());
-        }
-        if let Some(accumulator) = accumulators.get_mut(&part.session_id) {
-            // 摘要扫描已读取全部分片，顺便记录内容指纹，覆盖原地编辑和删除。
-            accumulator.content_hash.update(
-                json!([
-                    message.time_created,
-                    message.data,
-                    part.id,
-                    part.message_id,
-                    part.time_created,
-                    part.data
-                ])
-                .to_string()
-                .as_bytes(),
+    for &layout in layouts.iter().rev() {
+        for row in load_sessions(&connection, layout)? {
+            if accumulators.contains_key(&row.id) {
+                continue;
+            }
+            let state = initial_state(path, &row, source)?;
+            accumulators.insert(
+                row.id.clone(),
+                SessionAccumulator {
+                    row,
+                    layout,
+                    state,
+                    content_hash: Sha256::new(),
+                },
             );
-            accept_part(&mut accumulator.state, &message, &part);
         }
-        Ok(())
-    })?;
+    }
+    let has_current = layouts.contains(&Layout::Current);
+    for layout in layouts {
+        visit_parts(&connection, layout, None, has_current, |message, part| {
+            if message.session_id != part.session_id {
+                return Ok(());
+            }
+            if let Some(accumulator) = accumulators.get_mut(&part.session_id)
+                && accumulator.layout == layout
+            {
+                // 摘要扫描已读取全部分片，顺便记录内容指纹，覆盖原地编辑和删除。
+                accumulator.content_hash.update(
+                    json!([
+                        message.time_created,
+                        message.data,
+                        part.id,
+                        part.message_id,
+                        part.time_created,
+                        part.data
+                    ])
+                    .to_string()
+                    .as_bytes(),
+                );
+                accept_part(&mut accumulator.state, &message, &part, layout);
+            }
+            Ok(())
+        })?;
+    }
     let sessions = accumulators
         .into_values()
         .map(|accumulator| {
             let (summary, search_text) =
-                finish_summary(&accumulator.state, &accumulator.row, &path, source);
+                finish_summary(&accumulator.state, &accumulator.row, path, source);
             let session_id = accumulator.row.id;
             ParsedSession {
                 summary,
@@ -605,6 +843,7 @@ fn parse_source_uncached(source: &Source) -> Result<ParsedSource, String> {
                 detail_locator: DetailLocator {
                     database_path: path.clone(),
                     session_id,
+                    layout: accumulator.layout,
                     content_fingerprint: accumulator
                         .content_hash
                         .finalize()
@@ -649,34 +888,40 @@ pub(super) fn visit_detail(
     visitor: &mut dyn FnMut(&Value),
 ) -> Result<Value, String> {
     let connection = open_database(&locator.database_path)?;
-    validate_projector_tables(&connection)?;
-    let row = load_session(&connection, &locator.session_id)?;
+    let connection = connection.unchecked_transaction().map_err(error_text)?;
+    let row = load_session(&connection, locator.layout, &locator.session_id)?;
     let mut state = initial_state(&locator.database_path, &row, source)?;
     let mut messages = HeadTail::new(DETAIL_MESSAGE_LIMIT);
     let mut events = HeadTail::new(DETAIL_EVENT_LIMIT);
-    visit_parts(&connection, Some(&locator.session_id), |message, part| {
-        for mut value in accept_part(&mut state, &message, &part) {
-            attach_message_key(
-                &mut value,
-                json!({
-                    "source_kind": source.kind,
-                    "session_id": locator.session_id,
-                    "message_id": part.message_id,
-                    "part_id": part.id,
-                }),
-            );
-            visitor(&value);
-            truncate_message(&mut value);
-            messages.push(value);
-        }
-        events.push(json!({
-            "line_number": Value::Null,
-            "timestamp": message_timestamp(&message, &part),
-            "type": part.data["type"].as_str().unwrap_or("unknown"),
-            "payload": raw_payload(&message, &part),
-        }));
-        Ok(())
-    })?;
+    visit_parts(
+        &connection,
+        locator.layout,
+        Some(&locator.session_id),
+        false,
+        |message, part| {
+            for mut value in accept_part(&mut state, &message, &part, locator.layout) {
+                attach_message_key(
+                    &mut value,
+                    json!({
+                        "source_kind": source.kind,
+                        "session_id": locator.session_id,
+                        "message_id": part.message_id,
+                        "part_id": part.id,
+                    }),
+                );
+                visitor(&value);
+                truncate_message(&mut value);
+                messages.push(value);
+            }
+            events.push(json!({
+                "line_number": Value::Null,
+                "timestamp": message_timestamp(&message, &part),
+                "type": part.data["type"].as_str().unwrap_or("unknown"),
+                "payload": raw_payload(&message, &part),
+            }));
+            Ok(())
+        },
+    )?;
     let (mut message_values, omitted_messages, total_messages) = messages.finish(json!({
         "role": "system",
         "text": "",
@@ -728,8 +973,113 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
-    use super::{cached_source, parse_detail, parse_source};
+    use super::{cached_source, parse_detail, parse_source, parse_source_uncached, visit_detail};
     use crate::sessions::{Source, SourceFormat};
+
+    #[test]
+    fn v2按消息和片段顺序回放且保留仅旧版会话() {
+        let (_directory, source) = fixture();
+        let connection = Connection::open(&source.root).unwrap();
+        connection.execute_batch(
+            "create table session_v2 as select * from session where 0;
+             create table session_message (id text primary key, session_id text, type text, seq integer,
+                 time_created integer, time_updated integer, data text);
+             create table session_part (message_id text, session_id text, ordinal integer, type text,
+                 call_id text, time_created integer, time_updated integer, data text,
+                 primary key(message_id, ordinal));
+             insert into session_v2 values ('ses_main', null, '/new', null, null, null, 1760514473000, 1760514490000);
+             update session set model = '{' where id = 'ses_main';
+             update message set data = '{' where session_id = 'ses_main';"
+        ).unwrap();
+        for (id, kind, seq, data) in [
+            (
+                "msg_z",
+                "user",
+                1,
+                json!({"text":"合成新版提问", "files":[{"name":"图.png","mime":"image/png","uri":"media:synthetic"}]}),
+            ),
+            (
+                "msg_a",
+                "assistant",
+                2,
+                json!({"model":{"id":"gpt-5","providerID":"openai"},"tokens":{"input":20,"output":5,"reasoning":3,"cache":{"read":4,"write":0}},"content":[{"type":"text","text":"合成内嵌尾部"}]}),
+            ),
+            (
+                "msg_shell",
+                "shell",
+                3,
+                json!({"command":"pwd","shellID":"sh_1","status":"exited","exit":1,"output":{"output":"合成结果"}}),
+            ),
+            (
+                "msg_only_usage",
+                "assistant",
+                4,
+                json!({"model":{"id":"gpt-5","providerID":"openai"},"tokens":{"input":2,"output":1,"reasoning":1,"cache":{"read":0,"write":0}},"content":[]}),
+            ),
+        ] {
+            connection.execute(
+                "insert into session_message values (?1, 'ses_main', ?2, ?3, 1760514473000, 1760514473000, ?4)",
+                params![id, kind, seq, data.to_string()],
+            ).unwrap();
+        }
+        for (ordinal, kind, call_id, data) in [
+            (
+                1,
+                "tool",
+                Some("call_1"),
+                json!({"name":"read","state":{"status":"completed","input":{"path":"test.txt"},"content":[{"type":"text","text":"读取结果"},{"type":"file","name":"输出.txt","mime":"text/plain","uri":"media:synthetic"}]}}),
+            ),
+            (0, "text", None, json!({"text":"合成新版回答"})),
+        ] {
+            connection.execute(
+                "insert into session_part values ('msg_a', 'ses_main', ?1, ?2, ?3, 1760514473000, 1760514473000, ?4)",
+                params![ordinal, kind, call_id, data.to_string()],
+            ).unwrap();
+        }
+        let parsed = parse_source_uncached(&source).unwrap();
+        assert!(
+            parsed
+                .sessions
+                .iter()
+                .any(|session| session.summary["id"] == "ses_child")
+        );
+        let main = parsed
+            .sessions
+            .iter()
+            .find(|session| session.summary["id"] == "ses_main")
+            .unwrap();
+        assert_eq!(main.summary["cwd"], "/new");
+        assert_eq!(main.summary["model_provider"], "openai");
+        assert_eq!(main.summary["input_tokens"], 22);
+        assert_eq!(main.summary["output_tokens"], 10);
+        assert!(main.search_text.contains("合成新版提问"));
+        assert!(main.search_text.contains("读取结果"));
+        assert!(main.search_text.contains("合成内嵌尾部"));
+        let mut exported = Vec::new();
+        let detail = visit_detail(&source, &main.detail_locator, &mut |message| {
+            exported.push(message.clone())
+        })
+        .unwrap();
+        assert_eq!(detail["summary"]["output_tokens"], 10);
+        assert_eq!(exported.len(), 6);
+        assert_eq!(exported[0]["text"], "合成新版提问");
+        assert_eq!(exported[1]["text"], "[image: 图.png]");
+        assert_eq!(exported[2]["text"], "合成新版回答");
+        assert_eq!(exported[3]["tool_call_id"], "call_1");
+        assert!(
+            exported[3]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[file: 输出.txt]")
+        );
+        assert_eq!(exported[4]["text"], "合成内嵌尾部");
+        assert_eq!(exported[5]["is_error"], true);
+        assert!(exported[5]["text"].as_str().unwrap().contains("合成结果"));
+        connection
+            .execute_batch("drop table session; drop table message; drop table part;")
+            .unwrap();
+        assert_eq!(parse_source_uncached(&source).unwrap().sessions.len(), 1);
+    }
 
     fn fixture() -> (tempfile::TempDir, Source) {
         let directory = tempdir().unwrap();
@@ -1081,7 +1431,7 @@ mod tests {
             Ok(_) => panic!("旧格式不应被识别为最新 OpenCode 数据库"),
             Err(error) => error,
         };
-        assert!(error.contains("缺少最新正式版所需的 session 表"));
+        assert!(error.contains("缺少会话、消息或片段表"));
     }
 
     #[test]

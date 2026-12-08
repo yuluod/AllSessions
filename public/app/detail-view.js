@@ -160,6 +160,10 @@ export function renderDetailTags(summary) {
       text: summary.detail_truncated ? t("partialDetail") : "",
       cls: "tag-hidden",
     },
+    {
+      text: summary.codex_history_incomplete ? t("codexHistoryIncomplete") : "",
+      cls: "tag-hidden",
+    },
   ];
 
   tags.forEach(({ text, cls, icon, sourceKind }) => {

@@ -31,8 +31,14 @@ use serde_json::{Value, json};
 use super::{
     DETAIL_EVENT_LIMIT, DETAIL_MESSAGE_LIMIT, HeadTail, ParseState, SEARCH_TEXT_LIMIT, Source,
     append_limited, attach_message_key, compact_title, error_text, extract_text, message_value,
-    summary_search_text, truncate_message,
+    mixed_stamp, summary_search_text, truncate_message,
 };
+
+pub(super) fn cache_stamp(path: &Path) -> (i64, i64) {
+    let mut paths = vec![path.to_path_buf()];
+    paths.extend(workspace_metadata_path(path));
+    mixed_stamp(&paths)
+}
 
 fn collect_session_dir(dir: &Path, paths: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -100,18 +106,17 @@ pub(super) fn matches_path(root: &Path, path: &Path) -> bool {
     )
 }
 
-/// `.jsonl` 追加日志取代同 id 的 `.json` 平铺文件；返回可能被遮蔽的旧路径。
-pub(super) fn shadowed_flat_path(path: &Path) -> Option<PathBuf> {
-    (path.extension().and_then(|v| v.to_str()) == Some("jsonl"))
-        .then(|| path.with_extension("json"))
+/// chatSessions/<id>.json 的上级目录里的 workspace.json 给出工作区 URI。
+fn workspace_metadata_path(sessions_file: &Path) -> Option<PathBuf> {
+    let dir = sessions_file.parent()?.parent()?;
+    Some(dir.join("workspace.json"))
 }
 
-/// chatSessions/<id>.json 的上级目录里的 workspace.json 给出工作区 URI。
 fn workspace_folder(sessions_file: &Path) -> String {
-    let Some(dir) = sessions_file.parent().and_then(|p| p.parent()) else {
+    let Some(path) = workspace_metadata_path(sessions_file) else {
         return String::new();
     };
-    let Ok(text) = std::fs::read_to_string(dir.join("workspace.json")) else {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return String::new();
     };
     let Ok(doc) = serde_json::from_str::<Value>(&text) else {
@@ -791,9 +796,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{
-        discover_files, matches_path, parse_detail, parse_summary, shadowed_flat_path, uri_to_path,
-    };
+    use super::{discover_files, matches_path, parse_detail, parse_summary, uri_to_path};
     use crate::sessions::{Source, SourceFormat};
 
     fn source(root: &Path) -> Source {
@@ -1043,8 +1046,6 @@ mod tests {
         assert_eq!(found, vec![log.clone()]);
         assert!(matches_path(user_dir, &log));
         assert!(!matches_path(user_dir, &flat));
-        assert_eq!(shadowed_flat_path(&log), Some(flat.clone()));
-        assert_eq!(shadowed_flat_path(&flat), None);
     }
 
     #[test]

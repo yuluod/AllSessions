@@ -4,7 +4,8 @@
 
 - 桌面版：`acp-messages/` 下每会话一个消息库，`state.vscdb` 提供标题/目录/时间索引；CLI：`sessions.db` 聚合库，消息树按当前活动分支重建，废弃分支不展示。
 - 无有效消息的库（云端占位、未发送草稿）与 CLI 隐藏会话被排除；任一消息库、索引库或 `sessions.db` 变化后整源刷新。
+- Devin CLI 3000.16.16 提供 `devin --resume <slug>`。CLI 库中的会话和带 `acp/devin-cli/<slug>` 标识的桌面镜像启用终端恢复。恢复依赖本机 CLI 仍可查到该 slug。
 
 ## 不支持
 
-云端（devin-cloud）会话无本地数据、不支持恢复；CLI 子代理链节点不单列为会话；不支持永久删除原始数据。终端恢复按 `devin --resume <会话 ID>` 启动（CLI 会话的 ID 即 CLI 库中的 slug）。格式不兼容时记入来源诊断，不当作成功结果。
+云端（devin-cloud）会话没有本地数据。桌面原生会话在 Devin 界面内恢复。CLI 子代理链节点随主会话展示，原始数据保持只读。格式不兼容时记入来源诊断。

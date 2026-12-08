@@ -7,7 +7,7 @@
 ## 边界
 
 - 恢复会话使用 `omp --resume <id>`（依据上游 CLI Args 定义；未在真实安装上验证）。`--resume` 不带参数时打开 omp 的交互选择器，AllSessions 不使用该形态。
-- XDG 迁移布局（`$XDG_DATA_HOME/omp/...`）与命名 profile（`~/.omp/profiles/<name>/agent/sessions`）未自动发现；使用这些布局时请在设置中显式添加对应目录。
+- 自动发现 `~/.omp/profiles/<name>/agent/sessions`。`PI_CONFIG_DIR` 可指定 home 下的 Oh My Pi 配置目录名。在 Linux 与 macOS 上同时检查 `$XDG_DATA_HOME/omp/sessions` 和 `$XDG_DATA_HOME/omp/profiles/<name>/sessions`。`PI_CODING_AGENT_DIR` 指向 `.omp`、`PI_CONFIG_DIR` 所指定的配置目录之下，或目录中有 OMP 的 `agent.db` 时，会自动归入 Oh My Pi。其他自定义的 Oh My Pi 目录可用 `OMP_AGENT_DIR` 明确指定。恢复命名 profile 中的会话时，终端需对应上游 profile。
 
 ## 兼容性注意事项
 

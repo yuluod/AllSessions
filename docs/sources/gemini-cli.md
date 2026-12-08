@@ -1,6 +1,6 @@
 # Gemini CLI 来源说明
 
-接入 Gemini CLI 本地会话日志。默认根目录 `~/.gemini`；`GEMINI_SESSIONS_DIR`（路径列表）或设置中的来源目录可覆盖。
+接入 Gemini CLI 本地会话日志。默认读取 `~/.gemini`，设置 `GEMINI_CLI_HOME` 时读取该目录下的 `.gemini`。macOS 还会检查同一 home 下的 `.cache/.gemini`，用于发现 seatbelt 沙箱内保存的会话。设置中的来源目录与 `GEMINI_SESSIONS_DIR`（路径列表）优先。
 
 两类数据来源，同一会话以 `chats/` 为准：
 

@@ -8,4 +8,4 @@
   - **索引库元数据与历史回退**：只读打开 `conversation_summaries.db`（WAL 模式）。新版会话复用其中的标题、工作区 URI（解码 `file://` 为本地路径）、时间戳与 `parent_conversation_id` / `nesting_depth`（识别子代理并支持父子会话关联）；没有 `transcript*.jsonl` 的历史会话从 `conversations_fts` 分块还原基础问答正文，无 FTS 表时（如部分 CLI 库）若有 `preview` 则保留摘要消息。
 - 加密的 `conversations/*.pb` 与内部二进制 `conversations/<id>.db` 不参与解析；既无转录又无 FTS 正文与预览的空占位会话不进入列表。
 - 文件监听覆盖 `conversation_summaries.db`（及 `-wal`，刻意排除 `-shm` 避免只读连接触发自我刷新）与 `brain/<id>/.system_generated/logs/transcript*.jsonl`，变更后触发刷新并通知前端；扫描与读取均不跟随符号链接。
-- 支持收藏、标签、备注、本地归档/移除、搜索、用量统计（新版转录）、导出与终端恢复（`agy --resume <conversation_id>`）；当前不提供永久删除原始数据，也暂不解析图片附件。
+- 支持收藏、标签、备注、本地归档/移除、搜索、用量统计（新版转录）、导出与终端恢复。Antigravity CLI 1.5.25 将 `--resume` 列为 `--conversation` 的别名，恢复命令为 `agy --resume <conversation_id>`。当前不提供永久删除原始数据，也暂不解析图片附件。

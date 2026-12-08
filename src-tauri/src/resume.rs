@@ -8,7 +8,7 @@ use std::process::Command;
 
 use crate::error::ApiError;
 
-/// 与前端 `resumeCommandForKind` 保持一致的恢复命令模板。
+/// 与前端 `resumeCommandForSession` 保持一致的恢复命令模板。
 fn resume_template(kind: &str) -> Option<&'static str> {
     Some(match kind {
         "claude_code" => "claude --resume",
@@ -31,13 +31,21 @@ fn resume_template(kind: &str) -> Option<&'static str> {
     })
 }
 
-fn resume_command(kind: &str, id: &str) -> Option<String> {
-    Some(format!("{} {id}", resume_template(kind)?))
+fn resume_target(summary: &Value) -> Result<(&'static str, &str), &'static str> {
+    let kind = summary["source_kind"].as_str().unwrap_or_default();
+    let id = summary["id"].as_str().unwrap_or_default();
+    if !is_safe_session_id(id) {
+        return Err("会话 ID 包含无法安全传递的字符");
+    }
+    let template = resume_template(kind)
+        .filter(|_| kind != "devin" || summary["resume_supported"] == true)
+        .ok_or("该会话不支持终端恢复")?;
+    Ok((template, id))
 }
 
-/// 该来源是否支持在终端恢复会话；托盘菜单用它决定「恢复会话」项可用性。
-pub(crate) fn resume_supported(kind: &str) -> bool {
-    resume_template(kind).is_some()
+/// 托盘菜单和终端入口用同一条件判断会话是否可恢复。
+pub(crate) fn session_resume_supported(summary: &Value) -> bool {
+    resume_target(summary).is_ok()
 }
 
 /// POSIX shell 单引号转义：' → '\''。
@@ -56,6 +64,7 @@ fn cmd_quote(value: &str) -> String {
 /// 会话 ID 只允许安全字符，避免它在各平台终端里被二次解释。
 fn is_safe_session_id(id: &str) -> bool {
     !id.is_empty()
+        && !id.starts_with('-')
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'))
@@ -163,15 +172,9 @@ fn terminal_option_values() -> &'static [(&'static str, &'static str)] {
 /// "custom" 使用 `custom` 指定的应用名称或可执行文件路径。
 /// 返回实际下发的命令文本，供前端展示。
 pub fn resume_session(summary: &Value, terminal: &str, custom: &str) -> Result<Value, ApiError> {
-    let kind = summary["source_kind"].as_str().unwrap_or_default();
-    let id = summary["id"].as_str().unwrap_or_default();
+    let (template, id) = resume_target(summary).map_err(ApiError::invalid)?;
+    let command = format!("{template} {id}");
     let cwd = summary["cwd"].as_str().unwrap_or_default();
-
-    if !is_safe_session_id(id) {
-        return Err(ApiError::invalid("会话 ID 包含无法安全传递的字符"));
-    }
-    let command =
-        resume_command(kind, id).ok_or_else(|| ApiError::invalid("该来源不支持恢复会话"))?;
 
     if terminal == "custom" && custom.trim().is_empty() {
         return Err(ApiError::invalid("请先在设置中填写自定义终端"));
@@ -442,51 +445,24 @@ mod tests {
 
     #[test]
     fn 各来源的恢复命令与前端一致() {
-        assert_eq!(
-            resume_command("grok", "abc"),
-            Some("grok --resume abc".into())
-        );
-        assert_eq!(
-            resume_command("opencode", "ses_abc"),
-            Some("opencode --session ses_abc".to_string())
-        );
-        assert_eq!(
-            resume_command("pi", "abc"),
-            Some("pi --session abc".to_string())
-        );
-        assert_eq!(
-            resume_command("omp", "abc"),
-            Some("omp --resume abc".to_string())
-        );
-        assert_eq!(
-            resume_command("claude_code", "abc"),
-            Some("claude --resume abc".to_string())
-        );
-        assert_eq!(
-            resume_command("codex", "abc"),
-            Some("codex resume abc".to_string())
-        );
-        assert_eq!(
-            resume_command("codex_archived", "abc"),
-            Some("codex resume abc".to_string())
-        );
-        assert_eq!(
-            resume_command("zcode", "abc"),
-            Some("zcode --resume abc".to_string())
-        );
-        assert_eq!(
-            resume_command("hermes", "abc"),
-            Some("hermes --resume abc".into())
-        );
-        assert_eq!(
-            resume_command("devin", "trusted-judo"),
-            Some("devin --resume trusted-judo".into())
-        );
-        assert_eq!(
-            resume_command("antigravity", "conv-123"),
-            Some("agy --resume conv-123".into())
-        );
-        assert_eq!(resume_command("unknown", "abc"), None);
+        for (kind, id, template) in [
+            ("grok", "abc", "grok --resume"),
+            ("opencode", "ses_abc", "opencode --session"),
+            ("pi", "abc", "pi --session"),
+            ("omp", "abc", "omp --resume"),
+            ("claude_code", "abc", "claude --resume"),
+            ("codex", "abc", "codex resume"),
+            ("codex_archived", "abc", "codex resume"),
+            ("zcode", "abc", "zcode --resume"),
+            ("hermes", "abc", "hermes --resume"),
+            ("devin", "trusted-judo", "devin --resume"),
+            ("antigravity", "conv-123", "agy --resume"),
+        ] {
+            let summary = json!({"source_kind":kind,"id":id,"resume_supported":true});
+            assert_eq!(resume_target(&summary), Ok((template, id)), "{kind}");
+        }
+        let unknown = json!({"source_kind":"unknown","id":"abc"});
+        assert_eq!(resume_target(&unknown), Err("该会话不支持终端恢复"));
     }
 
     #[test]
@@ -507,7 +483,12 @@ mod tests {
             "hermes",
             "antigravity",
         ] {
-            assert!(resume_supported(kind), "{kind} 应支持恢复");
+            assert!(
+                session_resume_supported(
+                    &json!({"source_kind":kind,"id":"example-session","resume_supported":true})
+                ),
+                "{kind} 应支持恢复"
+            );
         }
         for kind in [
             "cursor",
@@ -516,8 +497,16 @@ mod tests {
             "deepseek",
             "claude_cowork",
         ] {
-            assert!(!resume_supported(kind), "{kind} 不应支持恢复");
+            assert!(
+                !session_resume_supported(
+                    &json!({"source_kind":kind,"id":"example-session","resume_supported":true})
+                ),
+                "{kind} 不应支持恢复"
+            );
         }
+        let desktop = json!({"source_kind":"devin","id":"11111111-1111-4111-8111-111111111111","resume_supported":false});
+        assert!(!session_resume_supported(&desktop));
+        assert!(resume_session(&desktop, "auto", "").is_err());
     }
 
     #[test]

@@ -28,7 +28,8 @@ use serde_json::Value;
 /// 版本 16：Devin 摘要补充事件计数，旧缓存的事件数为 0 需重建。
 /// 版本 17：重建 Claude 标题和 Codex 工具事件摘要。
 /// 版本 18：更新 Codex 回退、OpenCode 新库、Hermes 历史和 VS Code 副本的摘要。
-const CACHE_VERSION: i32 = 18;
+/// 版本 19：重建 Devin 会话摘要以补齐终端恢复标记。
+const CACHE_VERSION: i32 = 19;
 
 pub struct IndexCache {
     /// Arc 共享的全文索引：搜索在会话锁之外克隆句柄执行查询。

@@ -401,10 +401,7 @@ fn session_state(
     let mut state = ParseState::new(path);
     state.id = uuid.to_string();
     // 桌面端镜像的 CLI 会话统一用 slug 作 id，与 CLI 库中的记录去重。
-    if let Some(slug) = index["info"]["sessionId"]
-        .as_str()
-        .and_then(|value| value.strip_prefix("acp/devin-cli/"))
-    {
+    if let Some(slug) = mirrored_cli_slug(index) {
         state.id = slug.to_string();
     }
     state.originator = "devin".into();
@@ -425,6 +422,13 @@ fn session_state(
     state
 }
 
+fn mirrored_cli_slug(index: &Value) -> Option<&str> {
+    index["info"]["sessionId"]
+        .as_str()?
+        .strip_prefix("acp/devin-cli/")
+        .filter(|slug| !slug.is_empty())
+}
+
 fn finish_summary(
     state: &ParseState,
     path: &Path,
@@ -443,6 +447,7 @@ fn finish_summary(
         summary["title"] = Value::String(title);
     }
     summary["source_read_only"] = Value::Bool(true);
+    summary["resume_supported"] = Value::Bool(mirrored_cli_slug(index).is_some());
     let mut search_text = summary_search_text(&summary);
     append_limited(&mut search_text, &[&state.search_text], SEARCH_TEXT_LIMIT);
     (summary, search_text)
@@ -1068,6 +1073,7 @@ fn cli_summary(
         summary["title"] = Value::String(row.title.clone());
     }
     summary["source_read_only"] = Value::Bool(true);
+    summary["resume_supported"] = Value::Bool(true);
     let mut search_text = summary_search_text(&summary);
     append_limited(&mut search_text, &[&state.search_text], SEARCH_TEXT_LIMIT);
     (summary, search_text)
@@ -1645,6 +1651,7 @@ mod tests {
         let session = &parsed.sessions[0];
         // 桌面端镜像的 CLI 会话统一用 slug 作 id，便于与 CLI 库去重。
         assert_eq!(session.summary["id"], "trusted-judo");
+        assert!(crate::resume::session_resume_supported(&session.summary));
         // 索引元数据优先：title/cwd/时间来自 state.vscdb。
         assert_eq!(session.summary["title"], "会话标题");
         assert_eq!(session.summary["cwd"], "/work/project");
@@ -1929,6 +1936,7 @@ mod tests {
         assert_eq!(parsed.sessions.len(), 1);
         let session = &parsed.sessions[0];
         assert_eq!(session.summary["title"], "CLI 标题");
+        assert!(crate::resume::session_resume_supported(&session.summary));
         assert_eq!(session.summary["cwd"], "/work/cli");
         assert_eq!(session.summary["model_provider"], "swe-2-max");
         assert_eq!(session.summary["originator"], "devin");

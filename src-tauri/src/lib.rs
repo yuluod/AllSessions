@@ -188,10 +188,7 @@ fn build_session_submenus(
             None::<&str>,
         )?;
         // 不支持恢复的来源保留禁用项，比隐藏更能说明「此来源不可恢复」。
-        let resumable = summary["source_kind"]
-            .as_str()
-            .map(resume::resume_supported)
-            .unwrap_or_default();
+        let resumable = resume::session_resume_supported(summary);
         let resume_item = MenuItem::with_id(
             app,
             format!("{TRAY_SESSION_RESUME_PREFIX}{key}"),

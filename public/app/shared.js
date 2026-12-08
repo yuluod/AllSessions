@@ -408,7 +408,16 @@ export function sourceKindValue(summary) {
   return summary?.source_kind || "unknown";
 }
 
-export function resumeCommandForKind(kind, sessionId) {
+export function resumeCommandForSession(summary) {
+  const kind = sourceKindValue(summary);
+  const sessionId = summary?.id;
+  if (
+    !sessionId ||
+    sessionId.startsWith("-") ||
+    !/^[a-z0-9_.:/-]+$/i.test(sessionId)
+  ) {
+    return null;
+  }
   switch (kind) {
     case "claude_code":
       return `claude --resume ${sessionId}`;
@@ -430,7 +439,9 @@ export function resumeCommandForKind(kind, sessionId) {
     case "zcode":
       return `zcode --resume ${sessionId}`;
     case "devin":
-      return `devin --resume ${sessionId}`;
+      return summary.resume_supported === true
+        ? `devin --resume ${sessionId}`
+        : null;
     case "copilot":
       return `copilot --resume ${sessionId}`;
     case "hermes":

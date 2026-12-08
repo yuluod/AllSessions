@@ -20,7 +20,7 @@ import {
   elements,
   fetchJson,
   hiddenReasonLabel,
-  resumeCommandForKind,
+  resumeCommandForSession,
   sessionWorkspace,
   showError,
   sourceKindValue,
@@ -79,9 +79,7 @@ export function syncSessionWorkspaceControls(summary) {
     elements.revealProjectBtn.disabled = !summary.cwd;
   }
   if (elements.resumeSessionBtn) {
-    elements.resumeSessionBtn.disabled =
-      !summary.id ||
-      !resumeCommandForKind(sourceKindValue(summary), summary.id);
+    elements.resumeSessionBtn.disabled = !resumeCommandForSession(summary);
   }
 }
 
@@ -190,8 +188,7 @@ export function renderDetailTags(summary) {
 
   if (summary.id) {
     const shortId = summary.id.length > 8 ? summary.id.slice(0, 8) : summary.id;
-    const kind = sourceKindValue(summary);
-    const resumeCmd = resumeCommandForKind(kind, summary.id);
+    const resumeCmd = resumeCommandForSession(summary);
     const idTag = document.createElement("button");
     idTag.type = "button";
     idTag.className = "detail-tag tag-session-id";

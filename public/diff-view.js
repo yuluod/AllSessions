@@ -185,7 +185,7 @@ function fileEditCounts(fileEdit) {
   );
 }
 
-export function fileEditBadge(fileEdit) {
+function fileEditBadge(fileEdit) {
   const badge = document.createElement("span");
   badge.className = "diff-counts";
   const { added, removed } = fileEditCounts(fileEdit);

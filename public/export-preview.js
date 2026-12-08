@@ -21,7 +21,7 @@ const CREDENTIAL_LOCATION_LIMIT = 50;
 const PAGE_SIZE = 16_384;
 let previewActive = false;
 
-export function credentialLocations(content) {
+function credentialLocations(content) {
   const locations = [];
   let line = 0;
   let total = 0;
@@ -53,7 +53,7 @@ export function credentialLocations(content) {
   return { locations, total };
 }
 
-export function previewRange(content, page) {
+function previewRange(content, page) {
   // 同一对换行字符或 UTF-16 代理项保留在同一页。
   const boundary = (offset) => {
     const code = content.charCodeAt(offset);

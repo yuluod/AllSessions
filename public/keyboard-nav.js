@@ -4,7 +4,7 @@
 export const EDITABLE_SHORTCUT_SELECTOR =
   "input, textarea, select, [contenteditable='true']";
 
-export const VIEW_SHORTCUTS = { 1: "list", 2: "stats", 3: "tools" };
+const VIEW_SHORTCUTS = { 1: "list", 2: "stats", 3: "tools" };
 
 /** 侧边栏 Tab 的方向键导航；不相关按键返回 null。 */
 export function resolveTabIndex(key, currentIndex, length) {

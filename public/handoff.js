@@ -7,7 +7,7 @@ export const HANDOFF_LIMITS = {
 };
 
 const encoder = new TextEncoder();
-export function utf8Length(text) {
+function utf8Length(text) {
   return encoder.encode(String(text ?? "")).length;
 }
 

@@ -113,7 +113,7 @@ export async function revealCurrentPath(kind) {
 }
 const TAG_ICONS = { calendar: "calendar-blank", hash: "hash" };
 
-export function createTagIcon(icon) {
+function createTagIcon(icon) {
   return createIcon(TAG_ICONS[icon] || icon, { size: 12 });
 }
 
@@ -400,7 +400,7 @@ export function syncRoleFilterButtons() {
     });
 }
 
-export function setRawEventCardCollapsed(card, toggleButton, collapsed) {
+function setRawEventCardCollapsed(card, toggleButton, collapsed) {
   card.classList.toggle("collapsed", collapsed);
   toggleButton.setAttribute("aria-expanded", collapsed ? "false" : "true");
   const label = collapsed ? t("expandRawEvent") : t("collapseRawEvent");

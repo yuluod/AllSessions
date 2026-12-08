@@ -10,7 +10,7 @@ import {
 } from "./shared.js";
 import { activeFilterEntries } from "./filters.js";
 
-export function renderSourceRail() {
+function renderSourceRail() {
   // 来源计数与项目计数同口径：只含当前显示开关下可见的会话，
   // 项目筛选不再改变来源栏的数字与提示。
   const sourceCounts = state.facets?.source_counts || null;

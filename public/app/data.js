@@ -220,7 +220,7 @@ function mountDetailRetryAction() {
 
 // 会话仍被选中且源文件在刷新后有新内容时重载详情，保持滚动位置。
 // search_context 是定位局部视图，不自动重载；removed 会话内容仍可读。
-export async function refreshOpenDetailIfChanged() {
+async function refreshOpenDetailIfChanged() {
   const detail = state.currentDetail;
   const key = detail?.summary?._key;
   if (!key || detail.search_context || state.selectedSessionKey !== key) {

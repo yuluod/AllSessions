@@ -16,39 +16,6 @@ import { loadSessions, refreshWorkspace } from "./data.js";
 import { renderWorkspaceStatus } from "./status.js";
 import { createIcon } from "./icons.js";
 
-export function currentFilterValue() {
-  return {
-    ...state.filters,
-    q: state.searchQuery,
-    exact_tool: state.searchExactTool,
-    command: state.searchCommand,
-    show_archived: state.showArchived,
-    show_codex_archived: state.showCodexArchived,
-    show_hidden: state.showHidden,
-    show_removed: state.showRemoved,
-    favorite: state.favoriteOnly,
-  };
-}
-
-export function applyFilterValue(filter = {}) {
-  state.filters = {
-    provider: filter.provider || "",
-    source_kind: filter.source_kind || "",
-    date: filter.date || "",
-    activity_from: filter.activity_from || "",
-    activity_to: filter.activity_to || "",
-    cwd: filter.cwd || "",
-    tag: filter.tag || "",
-  };
-  state.searchQuery = filter.q || "";
-  state.searchExactTool = filter.exact_tool || "";
-  state.searchCommand = filter.command || "";
-  state.showArchived = filter.show_archived === true;
-  state.showCodexArchived = filter.show_codex_archived === true;
-  state.showHidden = filter.show_hidden === true;
-  state.showRemoved = filter.show_removed === true;
-  state.favoriteOnly = filter.favorite === true;
-}
 // ── URL 状态同步 ──────────────────────────────────────────────────────────────
 export function syncUrl() {
   const params = new URLSearchParams();
@@ -122,7 +89,7 @@ export async function setSourceKindFilter(sourceKind) {
   await refreshWorkspace(["query", "stats"]);
 }
 
-export async function setCwdFilter(cwd) {
+async function setCwdFilter(cwd) {
   state.filters.cwd = cwd;
   syncFilterControls();
   syncUrl();
@@ -148,7 +115,7 @@ function sourceFilterLabel(sourceKind) {
   );
 }
 
-export function renderProjectNav() {
+function renderProjectNav() {
   if (!elements.projectList) return;
 
   const sourceKind = state.filters.source_kind;
@@ -421,7 +388,7 @@ export function buildSearchUrl({ cursor } = {}) {
   if (cursor) params.set("cursor", cursor);
   return `/api/search?${params.toString()}`;
 }
-export async function clearFilterChip(type) {
+async function clearFilterChip(type) {
   if (type === "activityRange") {
     state.filters.activity_from = "";
     state.filters.activity_to = "";

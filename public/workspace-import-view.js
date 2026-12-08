@@ -67,7 +67,7 @@ export async function importWorkspaceFile(
   });
 }
 
-export function reviewWorkspaceConflicts(conflicts) {
+function reviewWorkspaceConflicts(conflicts) {
   const dialog = document.querySelector("#workspace-conflicts-dialog");
   const form = dialog.querySelector("form");
   const fields = dialog.querySelector(".delete-dialog-body");
@@ -123,7 +123,7 @@ export function reviewWorkspaceConflicts(conflicts) {
   });
 }
 
-export function reviewWorkspaceMatches(preview) {
+function reviewWorkspaceMatches(preview) {
   const dialog = document.querySelector("#workspace-matches-dialog");
   const form = dialog.querySelector("form");
   const skipped = dialog.querySelector("textarea");

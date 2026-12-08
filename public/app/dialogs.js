@@ -140,7 +140,7 @@ export function openDeleteDialog({ kind, message = null }) {
   elements.deleteSoftBtn.focus();
 }
 
-export function refreshDeletionViews() {
+function refreshDeletionViews() {
   renderSessionList();
   if (!state.currentDetail) return;
   renderDetailTags(state.currentDetail.summary);
@@ -164,11 +164,7 @@ function undoAction(redo) {
 
 // 「从 AllSessions 移除」是可逆标记：成功后 toast 直接给撤销入口，
 // 不必先学会「显示已移除内容」这条恢复路径。
-export async function applySessionRemoval(
-  sessionKey,
-  removed,
-  offerUndo = true
-) {
+async function applySessionRemoval(sessionKey, removed, offerUndo = true) {
   await updateSessionWorkspace(sessionKey, { removed });
   if (
     removed &&
@@ -190,7 +186,7 @@ export async function applySessionRemoval(
   );
 }
 
-export async function applyMessageRemoval(
+async function applyMessageRemoval(
   sessionKey,
   messageKey,
   removed,

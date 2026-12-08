@@ -137,13 +137,13 @@ export function updateSessionCount() {
 let renderedSessionCount = 0;
 let lastRenderedGroupKey = "";
 
-export function shouldGroupSessions() {
+function shouldGroupSessions() {
   return isSearchActive()
     ? state.searchSort === "recent"
     : state.sessionSort !== "last_write";
 }
 
-export function sessionGroupCounts(sessions) {
+function sessionGroupCounts(sessions) {
   const counts = new Map();
   sessions.forEach((session) => {
     const key = formatDateGroup(sessionTimestamp(session)).key;
@@ -152,7 +152,7 @@ export function sessionGroupCounts(sessions) {
   return counts;
 }
 
-export function appendSessionBatch(sessions, counts) {
+function appendSessionBatch(sessions, counts) {
   sessions.forEach((session) => {
     const group = formatDateGroup(sessionTimestamp(session));
     if (shouldGroupSessions() && group.key !== lastRenderedGroupKey) {
@@ -198,7 +198,7 @@ export function renderSessionListFooter() {
 
 // roving tabindex：listbox 只保留一个 Tab 停靠点，优先落在当前选中项，
 // 未选中时落到首项；j/k 移动选择时焦点与停靠点一起迁移。
-export function syncSessionRovingTabindex() {
+function syncSessionRovingTabindex() {
   const items = elements.sessionList?.querySelectorAll(".session-item");
   if (!items?.length) return;
   let active = elements.sessionList.querySelector(
@@ -246,7 +246,7 @@ export function appendLoadedSessions(added) {
   renderSessionListFooter();
 }
 
-export function appendSessionGroupHeader(label, count) {
+function appendSessionGroupHeader(label, count) {
   const header = document.createElement("div");
   header.className = "session-group-header";
   header.setAttribute("role", "presentation");
@@ -260,7 +260,7 @@ export function appendSessionGroupHeader(label, count) {
   elements.sessionList.append(header);
 }
 
-export function appendSessionItems(sessions) {
+function appendSessionItems(sessions) {
   sessions.forEach((session) => {
     const workspace = sessionWorkspace(session);
     const archived = workspace.archived === true;
@@ -488,7 +488,7 @@ export function selectSession(
   }
 }
 
-export function renderLoadMoreButton() {
+function renderLoadMoreButton() {
   const pagination = elements.sessionListPagination;
   if (!pagination) return;
   pagination.replaceChildren();

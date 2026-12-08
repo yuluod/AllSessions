@@ -6,7 +6,7 @@ const SOURCE_KIND_GROUPS = {
   copilot: ["copilot", "vscode_copilot"],
 };
 
-export function sourceKindGroup(sourceKind) {
+function sourceKindGroup(sourceKind) {
   return SOURCE_KIND_GROUPS[sourceKind] || [sourceKind];
 }
 

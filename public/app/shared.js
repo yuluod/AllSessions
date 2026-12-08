@@ -113,7 +113,7 @@ export function sessionWorkspace(sessionOrKey) {
     typeof sessionOrKey === "string" ? sessionOrKey : sessionOrKey?._key;
   return state.workspace.sessions?.[key] || sessionOrKey?.workspace || {};
 }
-export function isCodexArchivedSession(session) {
+function isCodexArchivedSession(session) {
   return session?.archived === true && session.archive_source === "codex";
 }
 export function scrollToWorkspaceSection(element) {
@@ -126,7 +126,7 @@ export function scrollToWorkspaceSection(element) {
     block: "start",
   });
 }
-export function isHiddenSession(session) {
+function isHiddenSession(session) {
   return session?.hidden === true;
 }
 
@@ -495,7 +495,7 @@ function buildDismissButton(onDismiss) {
   return button;
 }
 
-export const showToast = createToastController({
+const showToast = createToastController({
   document,
   dismissLabel: () => t("dismissNotice"),
   createDismissIcon: () => createIcon("x", { size: 12 }),

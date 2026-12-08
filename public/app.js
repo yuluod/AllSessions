@@ -159,7 +159,7 @@ function syncTrayLanguage() {
     .catch((error) => console.error("更新托盘语言失败", error));
 }
 
-export function rerenderLocalizedContent() {
+function rerenderLocalizedContent() {
   syncSchemeToggle();
   syncRailToggle();
   syncSessionRoot();

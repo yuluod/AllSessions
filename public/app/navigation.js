@@ -1,4 +1,4 @@
-// 视图导航与键盘操作:工作区切换、返回首页、列表键盘导航与手动刷新。
+// 视图导航与键盘操作:工作区切换、列表键盘导航与手动刷新。
 import { t } from "../i18n.js";
 import { closeFocusedDialog } from "../ui-components.js";
 import {
@@ -8,7 +8,6 @@ import {
 import {
   MOBILE_LAYOUT_QUERY,
   announce,
-  detailRequestGate,
   elements,
   fetchJson,
   scrollToWorkspaceSection,
@@ -23,7 +22,7 @@ import {
   syncSessionSortControl,
   syncUrl,
 } from "./filters.js";
-import { closeInspectorDrawer, setPropsPlaceholder } from "./detail-view.js";
+import { closeInspectorDrawer } from "./detail-view.js";
 import {
   loadFacets,
   loadSessions,
@@ -31,35 +30,9 @@ import {
   renderCurrentStats,
   loadStatsSessions,
   loadWorkspaceDiagnostics,
-  refreshWorkspace,
 } from "./data.js";
 import { selectSession } from "./session-list.js";
 import { renderWorkspaceStatus } from "./status.js";
-import { handoffController } from "./controllers.js";
-
-export async function returnHome() {
-  // 返回首页会卸载当前详情，同样先过交接草稿检查。
-  if (
-    handoffController &&
-    !(await handoffController.confirmLeave({ key: null }))
-  ) {
-    return;
-  }
-  detailRequestGate.cancel();
-  resetFilterState();
-  state.selectedSessionKey = null;
-  state.currentDetail = null;
-  state.activeTab = "conversation";
-  state.detailQuery = "";
-  state.roleFilter = "";
-  setPropsPlaceholder(t("selectSession"));
-  closeInspectorDrawer();
-  syncFilterControls();
-  syncUrl();
-  await activateWorkspaceView("list");
-  await refreshWorkspace(["query", "stats"]);
-  window.scrollTo({ top: 0, behavior: "auto" });
-}
 
 export async function openActivitySearch(kind, value) {
   state.searchQuery = "";
@@ -142,7 +115,7 @@ export function isEditableShortcutTarget(target) {
   return Boolean(target.closest(EDITABLE_SHORTCUT_SELECTOR));
 }
 
-export function sessionKeyboardItems() {
+function sessionKeyboardItems() {
   return Array.from(elements.sessionList.querySelectorAll(".session-item"));
 }
 
@@ -200,7 +173,7 @@ export function openFocusedSession() {
 
 // 托盘「最近会话」入口：目标会话按默认可见口径取数，当前筛选可能把它挡在
 // 列表外，此时先回到默认列表再选中，避免“打开了却不在列表中”。
-export async function openSessionFromTray(key) {
+async function openSessionFromTray(key) {
   if (!key) return;
   if (state.activeView !== "list") {
     await activateWorkspaceView("list");
@@ -219,7 +192,7 @@ export async function openSessionFromTray(key) {
 
 // 托盘「恢复会话」：恢复直接走 sessionKey 后端路由，不等详情加载完；
 // 同时照常选中并展示会话，终端启动行为与错误提示同界面内按钮一致。
-export async function resumeSessionFromTray(key) {
+async function resumeSessionFromTray(key) {
   if (!key) return;
   void openSessionFromTray(key).catch((error) => {
     console.error(error);

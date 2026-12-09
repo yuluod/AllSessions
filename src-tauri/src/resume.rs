@@ -19,6 +19,7 @@ fn resume_template(kind: &str) -> Option<&'static str> {
         // Oh My Pi 的 CLI 为 omp；`--resume <id>` 恢复指定会话（上游 Args 定义）。
         "omp" => "omp --resume",
         "kimi" => "kimi --resume",
+        "minimax_code" => "mcode --session",
         "opencode" => "opencode --session",
         "zcode" => "zcode --resume",
         // Devin CLI 的会话 id 即 `devin --resume <slug>` 所需的标识。
@@ -455,6 +456,7 @@ mod tests {
             ("codex_archived", "abc", "codex resume"),
             ("zcode", "abc", "zcode --resume"),
             ("hermes", "abc", "hermes --resume"),
+            ("minimax_code", "abc", "mcode --session"),
             ("devin", "trusted-judo", "devin --resume"),
             ("antigravity", "conv-123", "agy --resume"),
         ] {
@@ -481,6 +483,7 @@ mod tests {
             "devin",
             "copilot",
             "hermes",
+            "minimax_code",
             "antigravity",
         ] {
             assert!(

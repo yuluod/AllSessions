@@ -12,6 +12,7 @@ AllSessions 按来源声明发现本地记录。若上游格式没有公开契�
 - [Oh My Pi](./sources/oh-my-pi.md)
 - [Grok Build](./sources/grok-build.md)
 - [Kimi Code CLI](./sources/kimi-code-cli.md)
+- [MiniMax Code](./sources/minimax-code.md)
 - [OpenCode](./sources/opencode.md)
 - [Kilo](./sources/kilo.md)
 - [ZCode](./sources/zcode.md)

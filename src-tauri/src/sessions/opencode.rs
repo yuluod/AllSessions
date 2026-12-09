@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -10,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::helpers::sqlite_source_stamp as source_stamp;
 use super::usage::TokenUsage;
 use super::{
     DETAIL_EVENT_LIMIT, DETAIL_MESSAGE_LIMIT, HeadTail, ParseState, SEARCH_TEXT_LIMIT, Source,
@@ -712,31 +712,6 @@ fn finish_summary(
     let mut search_text = summary_search_text(&summary);
     append_limited(&mut search_text, &[&state.search_text], SEARCH_TEXT_LIMIT);
     (summary, search_text)
-}
-
-/// 库文件指纹（size + mtime，含 -wal 边车）。WAL 模式下源应用提交只追加
-/// -wal 而不改主库，不看边车会让缓存命中过期内容；DB 未变时整个来源
-/// 直接复用上次解析结果，跳过 part/message 全表重读与逐行 JSON 反序列化。
-fn source_stamp(path: &Path) -> Option<String> {
-    let metadata = fs::metadata(path).ok()?;
-    let modified = metadata
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    let mut stamp = format!("{}:{}", metadata.len(), modified.as_nanos());
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push("-wal");
-    if let Ok(wal) = fs::metadata(&wal) {
-        let modified = wal
-            .modified()
-            .ok()
-            .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|value| value.as_nanos())
-            .unwrap_or(0);
-        stamp.push_str(&format!(":wal:{}:{}", wal.len(), modified));
-    }
-    Some(stamp)
 }
 
 /// 整源缓存的键路径。

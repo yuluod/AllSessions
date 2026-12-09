@@ -137,7 +137,10 @@ pub(crate) fn matches_filters(summary: &Value, query: &HashMap<String, String>) 
             return false;
         }
     }
-    if summary["archived"] == true && !bool_query(query, "show_codex_archived") {
+    if summary["archived"] == true
+        && summary["archive_source"] == "codex"
+        && !bool_query(query, "show_codex_archived")
+    {
         return false;
     }
     if summary["workspace"]["archived"] == true && !bool_query(query, "show_archived") {
@@ -288,6 +291,27 @@ pub(crate) fn mixed_stamp(paths: &[std::path::PathBuf]) -> (i64, i64) {
         }
     }
     (size, modified)
+}
+
+/// WAL 模式下提交可能只修改边车，缓存指纹需覆盖主库和 WAL。
+pub(super) fn sqlite_source_stamp(path: &std::path::Path) -> Option<String> {
+    use std::{fs, time::UNIX_EPOCH};
+
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    let mut stamp = format!("{}:{}", metadata.len(), modified.as_nanos());
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    if let Ok(wal) = fs::metadata(&wal) {
+        let modified = wal
+            .modified()
+            .ok()
+            .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        stamp.push_str(&format!(":wal:{}:{}", wal.len(), modified));
+    }
+    Some(stamp)
 }
 
 pub(crate) fn scan_timestamp() -> String {

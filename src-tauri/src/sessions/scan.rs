@@ -16,8 +16,8 @@ use super::roots::{
 };
 use super::{
     DetailLocator, ScanDiagnostics, SessionStore, SourceFormat, StoredSession, antigravity,
-    codex_history, copilot, cursor, devin, gemini, grok, hermes, jetbrains_air, kimi, opencode,
-    vscode_copilot, zcode,
+    codex_history, copilot, cursor, devin, gemini, grok, hermes, jetbrains_air, kimi, minimax_code,
+    opencode, vscode_copilot, zcode,
 };
 
 fn insert_file_record(
@@ -328,6 +328,49 @@ impl SessionStore {
                 }
                 continue;
             }
+            if source.format == SourceFormat::MiniMaxCode {
+                match source.root.try_exists() {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(error) => {
+                        diagnostics.record_error(
+                            &diagnostic_kind,
+                            &source.root,
+                            &error_text(error),
+                        );
+                        continue;
+                    }
+                }
+                diagnostics.discover(&diagnostic_kind, &source.root);
+                active_paths.insert(path_identity(&source.root));
+                match minimax_code::parse_source(source, &self.index_cache) {
+                    Ok(parsed) => {
+                        for (id, error) in parsed.errors {
+                            diagnostics.record_session_error(
+                                &diagnostic_kind,
+                                &source.root,
+                                &id,
+                                &error,
+                            );
+                        }
+                        for session in parsed.sessions {
+                            let key = session.summary["_key"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
+                            next.entry(key).or_insert_with(|| StoredSession {
+                                search_text: session.search_text,
+                                summary: session.summary,
+                                source: source.clone(),
+                                path: source.root.clone(),
+                                detail_locator: Some(DetailLocator::MiniMaxCode(session.locator)),
+                            });
+                        }
+                    }
+                    Err(error) => diagnostics.record_error(&diagnostic_kind, &source.root, &error),
+                }
+                continue;
+            }
             if matches!(source.format, SourceFormat::Antigravity) {
                 if !source.root.exists() {
                     continue;
@@ -528,6 +571,7 @@ impl SessionStore {
                 SourceFormat::Cursor => Some(cursor::cache_key(source)),
                 SourceFormat::Devin => Some(devin::cache_key(source)),
                 SourceFormat::Hermes => Some(hermes::cache_key(source)),
+                SourceFormat::MiniMaxCode => Some(source.root.clone()),
                 SourceFormat::Antigravity => Some(antigravity::cache_key(source)),
                 _ => None,
             };
@@ -578,7 +622,7 @@ impl SessionStore {
                     antigravity::matches_path(&source.root, path)
                 } else if matches!(
                     source.format,
-                    SourceFormat::OpenCode | SourceFormat::Kilo | SourceFormat::ZCode
+                    SourceFormat::OpenCode | SourceFormat::Kilo | SourceFormat::ZCode | SourceFormat::MiniMaxCode
                 ) {
                     opencode_event_matches(&source.root, path)
                 } else {
@@ -595,6 +639,7 @@ impl SessionStore {
                         | SourceFormat::Cursor
                         | SourceFormat::Devin
                         | SourceFormat::Hermes
+                        | SourceFormat::MiniMaxCode
                         | SourceFormat::Antigravity
                 ) || matches!(source.format, SourceFormat::Codex)
                     && (codex_rollout_counterpart(path).is_some_and(|other| other.is_file())
@@ -656,6 +701,7 @@ impl SessionStore {
                             | SourceFormat::Cursor
                             | SourceFormat::Devin
                             | SourceFormat::Hermes
+                            | SourceFormat::MiniMaxCode
                             | SourceFormat::Antigravity
                             | SourceFormat::VsCodeCopilot
                     ) && path.starts_with(&source.root)
@@ -935,6 +981,20 @@ impl SessionStore {
                             .collect()
                     })
                 }
+                SourceFormat::MiniMaxCode => minimax_code::cached_source(source, &self.index_cache)
+                    .map(|sessions| {
+                        sessions
+                            .into_iter()
+                            .map(|session| {
+                                (
+                                    session.summary,
+                                    session.search_text,
+                                    source.root.clone(),
+                                    DetailLocator::MiniMaxCode(session.locator),
+                                )
+                            })
+                            .collect()
+                    }),
                 SourceFormat::Antigravity => antigravity::cached_source(source, &self.index_cache)
                     .map(|parsed| {
                         parsed
@@ -1033,6 +1093,7 @@ impl SessionStore {
                 Some(DetailLocator::Cursor(locator)) => Some(&locator.content_fingerprint),
                 Some(DetailLocator::Devin(locator)) => Some(&locator.content_fingerprint),
                 Some(DetailLocator::Hermes(locator)) => Some(&locator.content_fingerprint),
+                Some(DetailLocator::MiniMaxCode(locator)) => Some(&locator.content_fingerprint),
                 Some(DetailLocator::Antigravity(locator)) => Some(&locator.content_fingerprint),
                 _ => None,
             };
@@ -1122,6 +1183,9 @@ impl SessionStore {
                         }
                         Some(DetailLocator::Hermes(locator)) => {
                             hermes::visit_detail(&record.source, locator, visitor)
+                        }
+                        Some(DetailLocator::MiniMaxCode(locator)) => {
+                            minimax_code::visit_detail(&record.source, locator, visitor)
                         }
                         Some(DetailLocator::Antigravity(locator)) => {
                             antigravity::visit_detail(&record.source, locator, visitor)

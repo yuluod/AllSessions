@@ -10,7 +10,7 @@ use walkdir::WalkDir;
 
 use super::{
     Source, SourceFormat, antigravity, claude_cowork, copilot, cursor, deepseek, devin, gemini,
-    grok, hermes, jetbrains_air, kimi, vscode_copilot, workbuddy,
+    grok, hermes, jetbrains_air, kimi, minimax_code, vscode_copilot, workbuddy,
 };
 
 pub(crate) struct RootLists {
@@ -31,6 +31,7 @@ pub(crate) struct RootLists {
     pub devin: Vec<PathBuf>,
     pub copilot: Vec<PathBuf>,
     pub hermes: Vec<PathBuf>,
+    pub minimax_code: Vec<PathBuf>,
     pub vscode_copilot: Vec<PathBuf>,
     pub deepseek: Vec<PathBuf>,
     pub jetbrains_air: Vec<PathBuf>,
@@ -362,6 +363,34 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
     if hermes_origin == "default" && env::var_os("HERMES_HOME").is_some() {
         hermes_origin = "env";
     }
+    let minimax_data_dir = ["MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .map(|value| match value.into_string() {
+            Ok(value) => PathBuf::from(value.trim()),
+            Err(value) => PathBuf::from(value),
+        })
+        .find(|path| !path.as_os_str().is_empty())
+        .map(expand_tilde);
+    let minimax_profile = env::var("MINIMAX_PROFILE")
+        .ok()
+        .filter(|profile| minimax_code::valid_profile(profile));
+    let minimax_default = minimax_profile
+        .as_deref()
+        .filter(|profile| *profile != "default")
+        .map_or_else(
+            || home.join(".minimax"),
+            |profile| home.join(format!(".minimax-{profile}")),
+        );
+    let (minimax_code, minimax_origin) = resolve_kind(
+        config.get("minimax_code"),
+        &["MINIMAX_CODE_SESSIONS_DIR"],
+        vec![minimax_data_dir.clone().unwrap_or(minimax_default)],
+    );
+    let minimax_origin = inherited_origin(
+        minimax_origin,
+        minimax_data_dir.is_some() || minimax_profile.is_some(),
+    );
     let vscode_user_dirs = ["Code", "Code - Insiders"]
         .iter()
         .map(|app| {
@@ -431,6 +460,7 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
         "devin": { "roots": devin.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": devin_origin },
         "copilot": { "roots": copilot.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": copilot_origin },
         "hermes": { "roots": hermes.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": hermes_origin },
+        "minimax_code": { "roots": minimax_code.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": minimax_origin },
         "vscode_copilot": { "roots": vscode_copilot.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": vscode_copilot_origin },
         "deepseek": { "roots": deepseek.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": deepseek_origin },
         "jetbrains_air": { "roots": jetbrains_air.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": jetbrains_air_origin },
@@ -455,6 +485,7 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
             devin,
             copilot,
             hermes,
+            minimax_code,
             vscode_copilot,
             deepseek,
             jetbrains_air,
@@ -592,6 +623,7 @@ pub(crate) fn describe_protected_sources(config: &crate::config::SourceRoots) ->
         "devin": describe_protected_source_roots(config.devin.as_deref().unwrap_or_default(), &inherited.devin),
         "copilot": describe_protected_source_roots(config.copilot.as_deref().unwrap_or_default(), &inherited.copilot),
         "hermes": describe_protected_source_roots(config.hermes.as_deref().unwrap_or_default(), &inherited.hermes),
+        "minimax_code": describe_protected_source_roots(config.minimax_code.as_deref().unwrap_or_default(), &inherited.minimax_code),
         "vscode_copilot": describe_protected_source_roots(config.vscode_copilot.as_deref().unwrap_or_default(), &inherited.vscode_copilot),
         "deepseek": describe_protected_source_roots(config.deepseek.as_deref().unwrap_or_default(), &inherited.deepseek),
         "jetbrains_air": describe_protected_source_roots(config.jetbrains_air.as_deref().unwrap_or_default(), &inherited.jetbrains_air),
@@ -690,6 +722,13 @@ pub(crate) fn configured_sources(config: &crate::config::SourceRoots) -> Vec<Sou
         display_name: "Hermes Agent",
         root: root.clone(),
         format: SourceFormat::Hermes,
+        archived: false,
+    }));
+    sources.extend(lists.minimax_code.iter().map(|root| Source {
+        kind: "minimax_code",
+        display_name: "MiniMax Code",
+        root: minimax_code::database_path(root),
+        format: SourceFormat::MiniMaxCode,
         archived: false,
     }));
     sources.extend(lists.vscode_copilot.iter().map(|root| Source {
@@ -938,6 +977,7 @@ pub(crate) fn discover_files(source: &Source) -> Vec<PathBuf> {
             | SourceFormat::ZCode
             | SourceFormat::Devin
             | SourceFormat::Hermes
+            | SourceFormat::MiniMaxCode
             | SourceFormat::Antigravity
     ) {
         return source
@@ -1011,7 +1051,10 @@ pub(crate) fn source_matches_path(source: &Source, path: &Path) -> bool {
     }
     if matches!(
         source.format,
-        SourceFormat::OpenCode | SourceFormat::Kilo | SourceFormat::ZCode
+        SourceFormat::OpenCode
+            | SourceFormat::Kilo
+            | SourceFormat::ZCode
+            | SourceFormat::MiniMaxCode
     ) {
         return opencode_event_matches(&source.root, path);
     }

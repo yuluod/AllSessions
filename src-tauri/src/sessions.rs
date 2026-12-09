@@ -23,6 +23,7 @@ mod helpers;
 mod hermes;
 mod jetbrains_air;
 mod kimi;
+mod minimax_code;
 mod mutation;
 mod opencode;
 mod parse;
@@ -118,6 +119,7 @@ pub(crate) enum SourceFormat {
     Devin,
     Copilot,
     Hermes,
+    MiniMaxCode,
     VsCodeCopilot,
     DeepSeek,
     /// JetBrains Air（IDE 内 ACP 线程）；事件日志回放，只读。
@@ -137,6 +139,7 @@ pub(crate) enum DetailLocator {
     Cursor(cursor::DetailLocator),
     Devin(devin::DetailLocator),
     Hermes(hermes::DetailLocator),
+    MiniMaxCode(minimax_code::DetailLocator),
     Antigravity(antigravity::DetailLocator),
 }
 
@@ -312,6 +315,7 @@ impl SessionStore {
             "devin",
             "copilot",
             "hermes",
+            "minimax_code",
             "vscode_copilot",
             "deepseek",
             "jetbrains_air",
@@ -356,6 +360,7 @@ impl SessionStore {
             ("devin", lists.devin.as_slice()),
             ("copilot", lists.copilot.as_slice()),
             ("hermes", lists.hermes.as_slice()),
+            ("minimax_code", lists.minimax_code.as_slice()),
             ("vscode_copilot", lists.vscode_copilot.as_slice()),
             ("deepseek", lists.deepseek.as_slice()),
             ("jetbrains_air", lists.jetbrains_air.as_slice()),

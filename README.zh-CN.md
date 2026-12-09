@@ -29,7 +29,7 @@
 
 </div>
 
-AllSessions 将 **Codex、Claude Code、Claude Cowork、Gemini CLI、Antigravity、Grok Build、Pi、Oh My Pi、Kimi Code CLI、OpenCode、Kilo、ZCode、Cursor、Devin、GitHub Copilot、Hermes Agent、VS Code Copilot Chat、DeepSeek Harness、JetBrains Air 和 WorkBuddy** 的本地会话集中到一个桌面应用中。
+AllSessions 将 **Codex、Claude Code、Claude Cowork、Gemini CLI、Antigravity、Grok Build、Pi、Oh My Pi、Kimi Code CLI、MiniMax Code、OpenCode、Kilo、ZCode、Cursor、Devin、GitHub Copilot、Hermes Agent、VS Code Copilot Chat、DeepSeek Harness、JetBrains Air 和 WorkBuddy** 的本地会话集中到一个桌面应用中。
 
 无需在不同工具和目录之间来回查找历史记录，你可以在一个界面中浏览会话、全文搜索、查看工具调用、整理收藏与标签、统计使用情况，并按需导出会话。
 
@@ -129,6 +129,7 @@ AllSessions 基于 Tauri 2 构建。会话发现、解析、搜索、缓存、�
 | **Devin**                | 系统配置目录下的 `Devin/User` 与 `~/.local/share/devin/cli`                     | 桌面版 `acp-messages`/`state.vscdb` 与 CLI `sessions.db`；浏览、搜索、统计、导出、本地移除、CLI 会话恢复；来源只读；[边界说明](./docs/sources/devin.md)                                                                                                                                                                      |
 | **GitHub Copilot**       | `~/.copilot/session-state`                                                      | 每会话 `events.jsonl` 与相邻 `workspace.yaml` 元数据；消息、Thinking、工具、原始事件、搜索、实时刷新、恢复；来源只读                                                                                                                                                                                                         |
 | **Hermes Agent**         | macOS/Linux `~/.hermes`、Windows `%LOCALAPPDATA%\hermes`                        | SQLite `state.db`（含 `profiles/<name>` 命名库）；消息、Thinking、工具、压缩历史、撤回过滤、子代理排除、原始事件、搜索、WAL 实时刷新、恢复；来源只读                                                                                                                                                                         |
+| **MiniMax Code**         | `~/.minimax/v2/sqlite/runtime-state.sqlite`                                     | 原生 `mcode` V2 会话、正文、思考、工具调用和结果、搜索、导出、WAL 刷新和终端恢复。来源只读。[兼容边界](./docs/sources/minimax-code.md)                                                                                                                                                                                       |
 | **VS Code Copilot Chat** | 系统配置目录下的 `Code/User` 与 `Code - Insiders/User`                          | 面板会话（`workspaceStorage`/`globalStorage` 下平铺 `.json` 与 1.109 起 `.jsonl` 追加日志）；消息、Thinking、工具、文件编辑、自定义标题、搜索、实时刷新、迁移副本去重；排除空占位会话；来源只读                                                                                                                              |
 | **DeepSeek Harness**     | `~/.dsh/sessions`                                                               | 每会话 `session[.vN].jsonl[.zstd]` 多帧事件日志，每个目录只读最新一代；消息、Thinking、工具、标题、Token 用量、原始事件、搜索、实时刷新；排除空占位会话；来源只读；[边界说明](./docs/sources/deepseek-harness.md)                                                                                                            |
 | **JetBrains Air**        | 系统本地数据目录与缓存目录下的 `JetBrains/<产品版本>/acp`                       | 每线程 `events.jsonl` 与 `summary.json`/`attachments/`；ACP 事件回放：消息、Thinking、工具、标题、逐轮 Token 用量、原始事件、图片附件、搜索、实时刷新；排除空线程；来源只读；[边界说明](./docs/sources/jetbrains-air.md)                                                                                                     |
@@ -239,6 +240,10 @@ AllSessions/config.json
 | `COPILOT_SESSIONS_DIR`         | GitHub Copilot 会话根目录（路径列表）       | `~/.copilot/session-state`                                |
 | `HERMES_SESSIONS_DIR`          | Hermes Agent 数据根目录（路径列表）         | `%LOCALAPPDATA%\hermes`（Windows）或 `~/.hermes`          |
 | `HERMES_HOME`                  | Hermes 官方数据根目录（单路径）             | 同上                                                      |
+| `MINIMAX_CODE_SESSIONS_DIR`    | MiniMax Code 会话根（路径列表）             | `~/.minimax`                                              |
+| `MINIMAX_DATA_DIR`             | MiniMax Code 数据目录（单路径）             | `~/.minimax`                                              |
+| `MAVIS_DATA_DIR`               | `MINIMAX_DATA_DIR` 的回退值                 | 未设置                                                    |
+| `MINIMAX_PROFILE`              | MiniMax Code profile                        | `default`                                                 |
 | `VSCODE_COPILOT_SESSIONS_DIR`  | VS Code Copilot Chat 数据根目录（路径列表） | 系统配置目录下的 `Code/User` 与 `Code - Insiders/User`    |
 | `DSH_SESSIONS_DIR`             | DeepSeek Harness 数据根目录（路径列表）     | `$DSH_HOME` 或 `~/.dsh`                                   |
 | `DSH_HOME`                     | DeepSeek Harness 官方数据根目录（单路径）   | `~/.dsh`                                                  |
@@ -297,7 +302,7 @@ AllSessions 处理的是本地 AI 会话数据，其中可能包含：
 
 Codex Provider 维护工具同样只有在用户主动启用维护模式并确认执行后才会修改 Codex 数据。
 
-Claude Cowork、Grok Build、Pi、Oh My Pi、Kimi Code CLI、OpenCode、Kilo、ZCode、Cursor、Devin、GitHub Copilot、Hermes Agent、VS Code Copilot Chat、DeepSeek Harness、JetBrains Air、WorkBuddy 和 Antigravity 当前保持只读。它们的会话可以从 AllSessions 中本地移除，但删除原始记录需要在对应 Agent 中完成。
+Claude Cowork、Grok Build、Pi、Oh My Pi、Kimi Code CLI、MiniMax Code、OpenCode、Kilo、ZCode、Cursor、Devin、GitHub Copilot、Hermes Agent、VS Code Copilot Chat、DeepSeek Harness、JetBrains Air、WorkBuddy 和 Antigravity 当前保持只读。它们的会话可以从 AllSessions 中本地移除，但删除原始记录需要在对应 Agent 中完成。
 
 自定义名称、收藏、标签、备注、常用筛选以及本地归档 / 移除状态属于 AllSessions 自身的用户数据，独立保存在 `workspace.sqlite` 中。它们不会修改 Agent 的原始记录，也不会随着可重建的索引缓存一起清除。
 

@@ -1,6 +1,172 @@
 use std::io::Write;
 
 #[test]
+fn minimax_code会话从展示库进入列表搜索详情和导出() {
+    let directory = tempdir().unwrap();
+    let database = super::minimax_code::database_path(directory.path());
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute_batch(
+        "pragma journal_mode = wal;
+         pragma wal_autocheckpoint = 0;
+         create table local_runtime_sessions (
+            session_id text primary key, workspace_dir text, title text, created_at_ms integer,
+            updated_at_ms integer not null, archived integer not null default 0,
+            extra_data_json text not null default '{}', columnar_version integer not null default 3,
+            visibility text not null default 'visible', parent_session_id text,
+            session_kind text not null default 'conversation'
+         );
+         create table local_runtime_message_rows (
+            id integer primary key autoincrement, session_id text not null, msg_id text not null,
+            role text, source text, source_context_json text, created_at_ms integer not null,
+            data_json text not null, unique(session_id, msg_id)
+         );
+         insert into local_runtime_sessions
+            (session_id, workspace_dir, title, created_at_ms, updated_at_ms, archived, extra_data_json)
+         values ('sample', '/example/project', '迁移检查', 1760514473000, 1760514480000, 1,
+                 '{\"effectiveModel\":\"minimax/MiniMax-M2\"}');
+         insert into local_runtime_sessions (session_id, updated_at_ms, visibility)
+         values ('hidden', 1760514473000, 'hidden'), ('empty', 1760514473000, 'visible');
+         insert into local_runtime_sessions (session_id, updated_at_ms, parent_session_id)
+         values ('child', 1760514473000, 'sample');",
+    )
+    .unwrap();
+    let insert_message = |session: &str, payload: Value| {
+        db.execute(
+            "insert into local_runtime_message_rows
+             (session_id, msg_id, role, created_at_ms, data_json) values (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                session,
+                payload["msg_id"].as_str().unwrap(),
+                payload["role"].as_str().unwrap(),
+                1_760_514_473_000_i64,
+                payload.to_string(),
+            ],
+        )
+        .unwrap();
+    };
+    insert_message(
+        "sample",
+        json!({"msg_id":"u1","role":"user","msg_content":"检查项目"}),
+    );
+    insert_message(
+        "sample",
+        json!({
+            "msg_id":"a1","role":"assistant","msgContent":"sample-answer","thinking_content":"核对输入",
+            "tool_calls":[{
+                "tool_name":"read_file","tool_call_id":"call-1","tool_call_status":3,
+                "tool_call_args":"{\"path\":\"notes.md\"}","tool_call_result_data":"sample-tool-error"
+            }]
+        }),
+    );
+    insert_message(
+        "sample",
+        json!({"msg_id":"u2","role":"user","msg_content":"rewind-only-needle"}),
+    );
+    insert_message(
+        "sample",
+        json!({"msg_id":"queued","role":"user","kind":"undelivered_user","msg_content":"undelivered-message-needle"}),
+    );
+    for session in ["hidden", "child"] {
+        insert_message(
+            session,
+            json!({"msg_id":"u1","role":"user","msg_content":"private-child-needle"}),
+        );
+    }
+
+    let mut config = codex_roots_config(&[]);
+    config.minimax_code = Some(vec![directory.path().to_string_lossy().into_owned()]);
+    let cache_path = directory.path().join("allsessions-cache.sqlite");
+    let build_store = || SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: config.clone(),
+        index_cache: crate::cache::IndexCache::open_at(&cache_path),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    let mut store = build_store();
+    let key = "minimax_code:sample";
+    let workspace = crate::workspace::WorkspaceSnapshot::default();
+    let search = |store: &SessionStore, query: &str| {
+        store
+            .search(&HashMap::from([("q".into(), query.into())]), &workspace)
+            .unwrap()["total"]
+            .clone()
+    };
+    store.refresh().unwrap();
+    assert_eq!(store.summaries.len(), 1);
+    let summary = &store.summaries[0];
+    assert_eq!(summary["_key"], key);
+    assert_eq!(summary["title"], "迁移检查");
+    assert_eq!(summary["cwd"], "/example/project");
+    assert_eq!(summary["model_provider"], "minimax");
+    assert_eq!(summary["archived"], true);
+    assert_eq!(summary["source_read_only"], true);
+    assert!(crate::resume::session_resume_supported(summary));
+    assert_eq!(search(&store, "sample-answer"), 1);
+    assert_eq!(search(&store, "private-child-needle"), 0);
+    assert_eq!(search(&store, "undelivered-message-needle"), 0);
+    assert_eq!(search(&store, "rewind-only-needle"), 1);
+
+    let detail = store.detail(key).unwrap();
+    let messages = detail["conversation_messages"].as_array().unwrap();
+    assert_eq!(messages[1]["source_subtype"], "thinking");
+    assert_eq!(messages[3]["tool_call_id"], "call-1");
+    assert_eq!(messages[4]["text"], "sample-tool-error");
+    assert_eq!(messages[4]["is_error"], true);
+    assert_eq!(detail["raw_events"][1]["payload"]["msg_id"], "a1");
+    let message_key = messages[0]["_message_key"].as_str().unwrap();
+    assert_eq!(
+        store
+            .delete_session_with_backup(key, |_, _, _| panic!("只读来源不应开始备份"))
+            .unwrap_err()
+            .code,
+        crate::error::ApiError::READ_ONLY_SOURCE,
+    );
+    assert_eq!(
+        store
+            .delete_message(key, message_key, None)
+            .unwrap_err()
+            .code,
+        crate::error::ApiError::READ_ONLY_SOURCE,
+    );
+    let export = store.prepare_export(key).unwrap().read(&workspace).unwrap();
+    assert_eq!(
+        export["conversation_messages"],
+        detail["conversation_messages"]
+    );
+
+    let mut warmed = build_store();
+    warmed.warm_from_cache();
+    assert_eq!(warmed.summaries[0]["_key"], key);
+    assert!(warmed.detail(key).is_ok());
+
+    db.execute(
+        "delete from local_runtime_message_rows where msg_id = 'u2'",
+        [],
+    )
+    .unwrap();
+    insert_message(
+        "sample",
+        json!({"msg_id":"u3","role":"user","msg_content":"rewind-replacement-needle"}),
+    );
+    let wal = database.with_extension("sqlite-wal");
+    assert!(wal.is_file());
+    assert!(store.refresh_paths(&BTreeSet::from([wal])).unwrap());
+    assert_eq!(search(&store, "rewind-only-needle"), 0);
+    assert_eq!(search(&store, "rewind-replacement-needle"), 1);
+    let detail = store.detail(key).unwrap();
+    let messages = detail["conversation_messages"].as_array().unwrap();
+    assert_eq!(messages[0]["_message_key"], message_key);
+    assert_eq!(
+        messages.last().unwrap()["text"],
+        "rewind-replacement-needle"
+    );
+}
+
+#[test]
 fn hermes显示压缩历史并去重且过滤撤回行() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("state.db");
@@ -815,6 +981,7 @@ fn codex_roots_config(roots: &[PathBuf]) -> crate::config::SourceRoots {
         devin: Some(Vec::new()),
         copilot: Some(Vec::new()),
         hermes: Some(Vec::new()),
+        minimax_code: Some(Vec::new()),
         vscode_copilot: Some(Vec::new()),
         deepseek: Some(Vec::new()),
         jetbrains_air: Some(Vec::new()),
@@ -2080,7 +2247,8 @@ fn 工作台筛选默认隐藏归档移除并支持收藏标签() {
 #[test]
 fn 来源筛选按来源栏分组匹配归档与_copilot_chat() {
     let codex = json!({ "source_kind": "codex", "archived": false });
-    let archived = json!({ "source_kind": "codex_archived", "archived": true });
+    let archived =
+        json!({ "source_kind": "codex_archived", "archived": true, "archive_source": "codex" });
     let copilot = json!({ "source_kind": "copilot" });
     let vscode = json!({ "source_kind": "vscode_copilot" });
     let claude = json!({ "source_kind": "claude_code" });
@@ -2105,7 +2273,7 @@ fn 统计按_agent_归并归档和兼容来源() {
     let store = SessionStore {
         summaries: vec![
             json!({ "source_kind": "codex", "archived": false, "message_count": 8, "tool_count": 3, "input_tokens": 100, "output_tokens": 20, "cached_input_tokens": 50, "tool_counts": { "bash": 2, "read": 1 }, "command_counts": { "adb": 2 } }),
-            json!({ "source_kind": "codex_archived", "archived": true, "message_count": 5, "tool_count": 2, "input_tokens": 30, "output_tokens": 5, "cached_input_tokens": 0 }),
+            json!({ "source_kind": "codex_archived", "archived": true, "archive_source": "codex", "message_count": 5, "tool_count": 2, "input_tokens": 30, "output_tokens": 5, "cached_input_tokens": 0 }),
             json!({ "source_kind": "claude_code", "archived": false, "message_count": 4, "tool_count": 1 }),
             json!({ "source_kind": "opencode", "archived": false, "message_count": 7, "tool_count": 4, "input_tokens": 10, "output_tokens": 0, "cached_input_tokens": 0 }),
         ],
@@ -2196,7 +2364,7 @@ fn 最近会话沿用默认可见口径并限制条数() {
         summaries: vec![
             json!({ "_key": "first" }),
             json!({ "_key": "hidden", "hidden": true }),
-            json!({ "_key": "archived", "archived": true }),
+            json!({ "_key": "archived", "archived": true, "archive_source": "codex" }),
             json!({ "_key": "second" }),
             json!({ "_key": "third" }),
         ],
@@ -2371,6 +2539,7 @@ fn refresh_records_source_errors_without_blocking_valid_sessions() {
             devin: Some(Vec::new()),
             copilot: Some(Vec::new()),
             hermes: Some(Vec::new()),
+            minimax_code: Some(Vec::new()),
             vscode_copilot: Some(Vec::new()),
             deepseek: Some(Vec::new()),
             jetbrains_air: Some(Vec::new()),
@@ -2641,6 +2810,7 @@ fn 增量刷新单文件失败不丢弃同批其他变更() {
             devin: Some(Vec::new()),
             copilot: Some(Vec::new()),
             hermes: Some(Vec::new()),
+            minimax_code: Some(Vec::new()),
             vscode_copilot: Some(Vec::new()),
             deepseek: Some(Vec::new()),
             jetbrains_air: Some(Vec::new()),
@@ -2707,6 +2877,7 @@ fn 缺失的_opencode_数据库属于不可用而不是扫描错误() {
             devin: Some(Vec::new()),
             copilot: Some(Vec::new()),
             hermes: Some(Vec::new()),
+            minimax_code: Some(Vec::new()),
             vscode_copilot: Some(Vec::new()),
             deepseek: Some(Vec::new()),
             jetbrains_air: Some(Vec::new()),
@@ -2776,6 +2947,7 @@ fn refresh_paths_rebuilds_claude_priority_after_layout_change() {
             devin: Some(Vec::new()),
             copilot: Some(Vec::new()),
             hermes: Some(Vec::new()),
+            minimax_code: Some(Vec::new()),
             vscode_copilot: Some(Vec::new()),
             deepseek: Some(Vec::new()),
             jetbrains_air: Some(Vec::new()),
@@ -3936,6 +4108,7 @@ fn claude_modern_and_legacy_sessions_are_scanned_together() {
             devin: Some(Vec::new()),
             copilot: Some(Vec::new()),
             hermes: Some(Vec::new()),
+            minimax_code: Some(Vec::new()),
             vscode_copilot: Some(Vec::new()),
             deepseek: Some(Vec::new()),
             jetbrains_air: Some(Vec::new()),
@@ -4354,7 +4527,7 @@ fn 项目计数随显示开关变化() {
         summaries: vec![
             json!({ "source_kind": "codex", "cwd": "/work/a", "last_timestamp": "2026-10-01T00:00:00Z" }),
             json!({ "source_kind": "codex", "cwd": "/work/a", "hidden": true, "hidden_reason": "subagent", "last_timestamp": "2026-10-02T00:00:00Z" }),
-            json!({ "source_kind": "codex_archived", "cwd": "/work/a", "archived": true, "last_timestamp": "2026-10-03T00:00:00Z" }),
+            json!({ "source_kind": "codex_archived", "cwd": "/work/a", "archived": true, "archive_source": "codex", "last_timestamp": "2026-10-03T00:00:00Z" }),
             json!({ "source_kind": "claude_code", "cwd": "/work/b", "last_timestamp": "2026-10-04T00:00:00Z" }),
         ],
         records: HashMap::new(),

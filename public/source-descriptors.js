@@ -137,6 +137,14 @@ export const SOURCE_DESCRIPTORS = [
     colorToken: "--src-hermes",
   },
   {
+    key: "minimax_code",
+    agent: "minimax_code",
+    label: "MiniMax Code",
+    railAgent: "minimax_code",
+    kinds: ["minimax_code"],
+    colorToken: "--text",
+  },
+  {
     key: "vscode_copilot",
     agent: "copilot",
     label: "VS Code Copilot Chat",

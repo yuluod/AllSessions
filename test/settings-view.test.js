@@ -31,11 +31,12 @@ test("来源概览按 Agent 去重并统计当前检测结果", () => {
         codex_archived: { enabled: true, available_roots: 1 },
         claude: { enabled: true, available_roots: 0 },
         opencode: { enabled: true, available_roots: 1 },
+        minimax_code: { enabled: true, available_roots: 1 },
       },
     },
   });
 
-  assert.deepEqual(result, { supported: 18, detected: 2 });
+  assert.deepEqual(result, { supported: 19, detected: 3 });
 });
 
 const {
@@ -91,6 +92,7 @@ test("设置页来源卡片按索引数据动态排序，同档保持静态顺�
       "devin",
       "copilot",
       "hermes",
+      "minimax_code",
       "vscode_copilot",
       "jetbrains_air",
       "workbuddy",

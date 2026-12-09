@@ -4071,6 +4071,12 @@ body.is-resizing {
   mask-image: url("../assets/agents/hermesagent.svg");
 }
 
+.source-tree__item[data-source-agent="minimax_code"] .source-tree__dot,
+.settings-source-card[data-source-agent="minimax_code"] .source-tree__dot {
+  mask-image: url("../assets/agents/minimax-code.svg");
+  color: var(--text);
+}
+
 .source-tree__item[data-source-agent="grok"] .source-tree__dot,
 .settings-source-card[data-source-agent="grok"] .source-tree__dot {
   mask-image: url("../assets/agents/grok.svg");

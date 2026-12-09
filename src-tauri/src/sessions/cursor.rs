@@ -1125,6 +1125,7 @@ mod tests {
                 devin: Some(vec![]),
                 copilot: Some(vec![]),
                 hermes: Some(vec![]),
+                minimax_code: Some(vec![]),
                 vscode_copilot: Some(vec![]),
                 deepseek: Some(vec![]),
                 jetbrains_air: Some(vec![]),

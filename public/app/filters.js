@@ -6,13 +6,16 @@ import {
   PAGE_LIMIT,
   hasSearchOptions,
   isSearchActive,
+  MOBILE_LAYOUT_QUERY,
   PROJECT_PREVIEW_LIMIT,
   elements,
+  scrollToWorkspaceSection,
   showError,
   sourceKindLabel,
   state,
 } from "./shared.js";
 import { loadSessions, refreshWorkspace } from "./data.js";
+import { activateWorkspaceView } from "./navigation.js";
 import { renderWorkspaceStatus } from "./status.js";
 import { createIcon } from "./icons.js";
 
@@ -82,18 +85,31 @@ export function restoreFromUrl() {
   state.selectedSessionKey = params.get("session") || null;
 }
 export async function setSourceKindFilter(sourceKind) {
-  if (state.filters.source_kind === sourceKind) return;
-  state.filters.source_kind = sourceKind;
-  syncFilterControls();
-  syncUrl();
-  await refreshWorkspace(["query", "stats"]);
+  await setSidebarFilter("source_kind", sourceKind);
 }
 
 async function setCwdFilter(cwd) {
-  state.filters.cwd = cwd;
-  syncFilterControls();
-  syncUrl();
-  await refreshWorkspace(["query", "stats"]);
+  await setSidebarFilter("cwd", cwd, { refreshUnchanged: true });
+}
+
+async function setSidebarFilter(key, value, { refreshUnchanged = false } = {}) {
+  const refreshQuery = refreshUnchanged || state.filters[key] !== value;
+  if (refreshQuery) {
+    state.filters[key] = value;
+    syncFilterControls();
+    syncUrl();
+  }
+  if (state.activeView === "tools") {
+    await activateWorkspaceView("list", { refreshQuery });
+    if (
+      state.activeView === "list" &&
+      window.matchMedia(MOBILE_LAYOUT_QUERY).matches
+    ) {
+      scrollToWorkspaceSection(document.querySelector(".session-pane"));
+    }
+  } else if (refreshQuery) {
+    await refreshWorkspace(["query", "stats"]);
+  }
 }
 
 export async function setActivityRange({ start = "", end = "" }) {

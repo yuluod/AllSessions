@@ -213,6 +213,7 @@ export const elements = {
   conversationDescToggle: document.querySelector("#conversation-desc-toggle"),
   messageNavInlineList: document.querySelector("#message-nav-inline-list"),
   sourceRailList: document.querySelector("#source-rail-list"),
+  sourceRailHint: document.querySelector("#source-rail-hint"),
   messageOutline: document.querySelector("#message-outline"),
   messageOutlineList: document.querySelector("#message-outline-list"),
   messageOutlineToggle: document.querySelector("#message-outline-toggle"),

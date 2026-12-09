@@ -105,6 +105,66 @@ function node() {
   };
 }
 
+test("工具页点击来源或项目返回会话列表，统计页按来源筛选", async () => {
+  const cases = [
+    { view: "tools", kind: "jetbrains_air", next: "list", requests: ["query"] },
+    { view: "tools", kind: "codex", next: "list", requests: ["background"] },
+    { view: "tools", cwd: "/fixture", next: "list", requests: ["query"] },
+    {
+      view: "stats",
+      kind: "jetbrains_air",
+      next: "stats",
+      requests: ["query"],
+    },
+    { view: "list", kind: "codex", next: "list", requests: [] },
+  ];
+  for (const { view, kind, cwd, next, requests } of cases) {
+    const state = {
+      activeView: view,
+      sessionsDirty: true,
+      filters: { source_kind: "codex", cwd: "" },
+    };
+    const seen = [];
+    const globals = {
+      document: {
+        body: { dataset: { view } },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      },
+      window: { matchMedia: () => ({ matches: false }) },
+      MOBILE_LAYOUT_QUERY: "(max-width: 760px)",
+      history: { replaceState() {} },
+      URLSearchParams,
+      elements: {},
+      state,
+      renderActiveFilters() {},
+      renderWorkspaceStatus() {},
+      syncSessionSortControl() {},
+      refreshWorkspace(scopes) {
+        assert.equal(state.activeView, next);
+        assert.equal(scopes.join(","), "query,stats");
+        assert.equal(state.filters.source_kind, kind || "codex");
+        assert.equal(state.filters.cwd, cwd || "");
+        seen.push("query");
+      },
+      loadSessions({ background }) {
+        assert.equal(background, true);
+        seen.push("background");
+      },
+    };
+    const navigation = await loadModule("app/navigation.js", globals);
+    const filters = await loadModule("app/filters.js", {
+      ...globals,
+      activateWorkspaceView: navigation.activateWorkspaceView,
+    });
+    if (cwd) await filters.setCwdFilter(cwd);
+    else await filters.setSourceKindFilter(kind);
+    assert.equal(state.activeView, next);
+    assert.equal(globals.document.body.dataset.view, next);
+    assert.deepEqual(seen, requests);
+  }
+});
+
 test("后台刷新隐藏视图只标记失效，前台查询立即取消旧请求", async () => {
   const state = {
     activeView: "tools",

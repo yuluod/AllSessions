@@ -30,6 +30,7 @@ import {
   renderCurrentStats,
   loadStatsSessions,
   loadWorkspaceDiagnostics,
+  refreshWorkspace,
 } from "./data.js";
 import { selectSession } from "./session-list.js";
 import { renderWorkspaceStatus } from "./status.js";
@@ -62,7 +63,10 @@ export async function openReviewSession(key) {
   selectSession(key);
 }
 
-export async function activateWorkspaceView(panel) {
+export async function activateWorkspaceView(
+  panel,
+  { refreshQuery = false } = {}
+) {
   state.activeView = panel;
   syncSessionSortControl();
   // 复用同一组筛选控件，统计页也明确展示当前条件，避免隐藏筛选影响结果。
@@ -100,7 +104,9 @@ export async function activateWorkspaceView(panel) {
   codexRollbackDashboard?.classList.add("hidden");
   renderActiveFilters();
   renderWorkspaceStatus();
-  if (isList && state.sessionsDirty) await loadSessions({ background: true });
+  if (isList && refreshQuery) await refreshWorkspace(["query", "stats"]);
+  else if (isList && state.sessionsDirty)
+    await loadSessions({ background: true });
   if (panel === "stats") {
     if (state.statsDirty || !state.stats) void loadStats();
     else {

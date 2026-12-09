@@ -48,7 +48,12 @@ test("侧栏可收起为图标条并保留展开入口", async () => {
     css,
     /\.page-shell\.rail-collapsed \.pane-resizer\[data-pane-resizer="rail"\]\s*\{\s*display: none/
   );
-  // 标签视觉隐藏而非删除，保住按钮的可访问名称。
+  // 隐藏标签以按钮为定位基准，避免长来源列表撑高整个页面。
+  assert.match(
+    css,
+    /\.rail-collapsed \.source-tree__item\s*\{[^}]*position:\s*relative;/
+  );
+  // 标签视觉隐藏后仍提供按钮的可访问名称。
   assert.match(
     css,
     /\.rail-collapsed \.source-tree__item > span:nth-child\(2\)\s*\{[^}]*clip-path: inset\(50%\)/
@@ -751,7 +756,7 @@ test("页面提供项目导航入口并复用 cwd 筛选", async () => {
   assert.match(css, /\.project-more\s*\{[^}]*margin: 8px 10px 0/);
   assert.doesNotMatch(css, /max-height: 184px/);
   assert.match(source, /async function setCwdFilter\(cwd\)/);
-  assert.match(source, /state\.filters\.cwd = cwd/);
+  assert.match(source, /setSidebarFilter\("cwd", cwd,/);
   assert.match(source, /showAllProjects/);
   assert.match(source, /showMoreProjects/);
   assert.match(css, /\.project-nav\b/);

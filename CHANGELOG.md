@@ -2,6 +2,23 @@
 
 本文件记录 AllSessions 各版本面向用户的主要变化。
 
+## [0.5.0] - 2026-12-10
+
+### 新增
+
+- MCP 试版可让本机 Agent 搜索 AllSessions 已收录的会话，按引用读取命中消息及其上下文。桌面服务复用现有索引，默认检索所有项目最近 7 天的记录，可改为最近 30 天或自定义日期。返回的标题、搜索片段和正文经过脱敏。
+- 侧边栏新增「MCP」页面，可启动服务，在 Agent 支持的全局或项目范围内勾选添加、取消勾选移除，也可批量操作。共用配置的 Agent 会显示提示。支持 Streamable HTTP 和 stdio 桥接，接入方式见 [MCP 使用说明](https://github.com/yuluod/AllSessions/blob/v0.5.0/docs/mcp-prototype.zh-CN.md)。
+- 补齐 Antigravity、MiniMax Code、Gemini CLI、Grok Build、OpenCode 和 Copilot 等来源的图片附件预览。
+
+### 优化
+
+- 切换会话时保留当前详情，在顶部用细进度线提示加载，完成后替换为新会话。
+- Gemini CLI 和 Grok Build 多张图片共用同一会话版本的附件定位，减少重复解析。
+
+### 修复
+
+- 修复切换页面后侧栏分隔线无法拖动以及当前入口高亮错位的问题。
+
 ## [0.4.8] - 2026-12-09
 
 ### 新增

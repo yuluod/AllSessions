@@ -195,15 +195,18 @@ impl SearchIndex {
         parse: impl FnOnce(&mut dyn FnMut(&Value)) -> Result<(), String>,
     ) -> Result<bool, RefreshError> {
         let db = self.lock().map_err(RefreshError::Database)?;
-        let old: Option<String> = db
-            .query_row(
-                "select fingerprint from search_sessions_v1 where key=?1",
-                [key],
-                |r| r.get(0),
-            )
+        let old: Option<(String, bool)> = db
+            .prepare_cached("select fingerprint, exists(select 1 from search_short_ready_v1 where session_key=?1) from search_sessions_v1 where key=?1")
+            .map_err(|e| RefreshError::Database(e.to_string()))?
+            .query_row([key], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
             .map_err(|e| RefreshError::Database(e.to_string()))?;
-        if old.as_deref() == Some(fingerprint) {
+        if let Some((old, short_ready)) = old
+            && old == fingerprint
+        {
+            if short_ready {
+                return Ok(false);
+            }
             // 旧缓存直接补齐短词索引，不再次解析来源文件。
             let tx = db
                 .unchecked_transaction()
@@ -329,7 +332,7 @@ impl SearchIndex {
 
     #[cfg(test)]
     fn hydrate_hit(&self, hit: &mut Value) -> Result<(), String> {
-        self.read_snapshot(|snapshot| snapshot.hydrate_hit(hit))
+        self.read_snapshot(|snapshot| snapshot.hydrate_hit(hit, plain_snippet))
     }
 }
 
@@ -582,23 +585,28 @@ impl SearchSnapshot<'_> {
         Ok(hits)
     }
 
-    pub fn hydrate_hit(&self, hit: &mut Value) -> Result<(), String> {
+    pub fn hydrate_hit(
+        &self,
+        hit: &mut Value,
+        format_snippet: impl Fn(&str, &str) -> (String, Option<usize>),
+    ) -> Result<(), String> {
         let Some(id) = hit.get("_rowid").and_then(Value::as_i64) else {
             return Ok(());
         };
-        let db = self.0;
-        let payload: String = db
-            .query_row(
-                "select payload from search_messages_v1 where id=?1",
-                [id],
-                |r| r.get(0),
-            )
+        let payload: String = self
+            .0
+            .prepare_cached("select payload from search_messages_v1 where id=?1")
+            .and_then(|mut stmt| stmt.query_row([id], |r| r.get(0)))
             .map_err(|e| e.to_string())?;
         let message: Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
-        hit["snippet"] = json!(snippet(
+        let (snippet, match_offset) = format_snippet(
             message["text"].as_str().unwrap_or_default(),
-            hit["term"].as_str().unwrap_or_default()
-        ));
+            hit["term"].as_str().unwrap_or_default(),
+        );
+        hit["snippet"] = json!(snippet);
+        if let Some(offset) = match_offset {
+            hit["_match_offset"] = json!(offset);
+        }
         hit.as_object_mut().unwrap().remove("_rowid");
         Ok(())
     }
@@ -607,7 +615,35 @@ impl SearchSnapshot<'_> {
 impl SearchIndex {
     pub fn context(&self, key: &str, ordinal: i64, query: &str) -> Result<Vec<Value>, String> {
         let db = self.lock()?;
-        let mut stmt = db.prepare("select payload,ordinal from search_messages_v1 where session_key=?1 and ordinal between ?2 and ?3 order by ordinal").map_err(|e|e.to_string())?;
+        SearchSnapshot(&db).context(key, ordinal, Some(query))
+    }
+
+    #[cfg(feature = "mcp-prototype")]
+    pub(crate) fn context_for_revision(
+        &self,
+        key: &str,
+        ordinal: i64,
+        revision: &str,
+    ) -> Result<Option<Vec<Value>>, String> {
+        self.read_snapshot(|snapshot| {
+            if snapshot.revision(key)?.as_deref() != Some(revision) {
+                return Ok(None);
+            }
+            snapshot.context(key, ordinal, None).map(Some)
+        })
+    }
+}
+
+impl SearchSnapshot<'_> {
+    pub(crate) fn revision(&self, key: &str) -> Result<Option<String>, String> {
+        self.0
+            .prepare_cached("select fingerprint from search_sessions_v1 where key=?1")
+            .and_then(|mut stmt| stmt.query_row([key], |row| row.get(0)).optional())
+            .map_err(|error| error.to_string())
+    }
+
+    fn context(&self, key: &str, ordinal: i64, query: Option<&str>) -> Result<Vec<Value>, String> {
+        let mut stmt = self.0.prepare_cached("select payload,ordinal from search_messages_v1 where session_key=?1 and ordinal between ?2 and ?3 order by ordinal").map_err(|e|e.to_string())?;
         let rows = stmt
             .query_map(
                 params![key, ordinal.saturating_sub(2), ordinal.saturating_add(2)],
@@ -618,7 +654,8 @@ impl SearchIndex {
             let (payload, index) = row.map_err(|e| e.to_string())?;
             let mut value: Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
             value["search_ordinal"] = json!(index);
-            if let Some(text) = value["text"].as_str()
+            if let Some(query) = query
+                && let Some(text) = value["text"].as_str()
                 && text.chars().count() > 64_000
             {
                 value["text"] = json!(text_window(text, query, 64_000));
@@ -642,27 +679,47 @@ pub fn snippet(text: &str, query: &str) -> String {
     text_window(text, query, 180)
 }
 
+pub(crate) fn plain_snippet(text: &str, query: &str) -> (String, Option<usize>) {
+    (snippet(text, query), None)
+}
+
 fn text_window(text: &str, query: &str, limit: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let needle = query.to_lowercase();
-    let mut lowered = String::new();
-    let mut original = Vec::new();
-    for (index, ch) in chars.iter().enumerate() {
-        for lower in ch.to_lowercase() {
-            let start = lowered.len();
-            lowered.push(lower);
-            original.resize(lowered.len(), index);
-            debug_assert!(lowered.len() > start);
+    text_window_at(text, match_offset(text, query), 45, limit)
+}
+
+pub(crate) fn match_offset(text: &str, query: &str) -> usize {
+    if query.is_empty() {
+        return 0;
+    }
+    let Some(offset) = text.to_lowercase().find(&query.to_lowercase()) else {
+        return 0;
+    };
+    let mut lower_end = 0;
+    for (index, ch) in text.char_indices() {
+        lower_end += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if offset < lower_end {
+            return index;
         }
     }
-    let offset = lowered.find(&needle).map(|i| original[i]).unwrap_or(0);
-    let start = offset.saturating_sub(45);
-    let end = (start + limit).min(chars.len());
+    0
+}
+
+pub(crate) fn text_window_at(text: &str, offset: usize, leading: usize, limit: usize) -> String {
+    let start = text[..offset]
+        .char_indices()
+        .rev()
+        .take(leading)
+        .last()
+        .map_or(if leading == 0 { offset } else { 0 }, |(index, _)| index);
+    let end = text[start..]
+        .char_indices()
+        .nth(limit)
+        .map_or(text.len(), |(index, _)| start + index);
     format!(
         "{}{}{}",
         if start > 0 { "…" } else { "" },
-        chars[start..end].iter().collect::<String>(),
-        if end < chars.len() { "…" } else { "" }
+        &text[start..end],
+        if end < text.len() { "…" } else { "" }
     )
 }
 
@@ -910,7 +967,7 @@ mod tests {
                     })
                     .unwrap();
                 let hit = &mut hits.get_mut("s").unwrap()[0];
-                snapshot.hydrate_hit(hit)?;
+                snapshot.hydrate_hit(hit, plain_snippet)?;
                 assert_eq!(hit["snippet"], "old match");
                 Ok(())
             })

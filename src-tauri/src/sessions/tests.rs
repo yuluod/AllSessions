@@ -1016,7 +1016,7 @@ fn deepseek_roots_config(roots: &[PathBuf]) -> crate::config::SourceRoots {
     config
 }
 
-fn codex_roots_config(roots: &[PathBuf]) -> crate::config::SourceRoots {
+pub(crate) fn codex_roots_config(roots: &[PathBuf]) -> crate::config::SourceRoots {
     crate::config::SourceRoots {
         codex: Some(
             roots

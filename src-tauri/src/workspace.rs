@@ -206,20 +206,51 @@ impl WorkspaceStore {
     }
 
     pub fn snapshot(&self) -> Result<WorkspaceSnapshot, String> {
-        Self::read_snapshot(&self.connection, &self.path)
+        Self::read_snapshot(&self.connection, &self.path, true)
     }
 
-    fn read_snapshot(connection: &Connection, path: &Path) -> Result<WorkspaceSnapshot, String> {
+    #[cfg(feature = "mcp-prototype")]
+    pub(crate) fn snapshot_read_only() -> Result<WorkspaceSnapshot, String> {
+        let path = workspace_path().ok_or_else(|| "无法确定工作台数据目录".to_string())?;
+        Self::snapshot_read_only_at(&path)
+    }
+
+    #[cfg(feature = "mcp-prototype")]
+    fn snapshot_read_only_at(path: &Path) -> Result<WorkspaceSnapshot, String> {
+        if !path.try_exists().map_err(error_text)? {
+            return Ok(WorkspaceSnapshot::default());
+        }
+        let mut connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(error_text)?;
+        connection
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(error_text)?;
+        let transaction = connection.transaction().map_err(error_text)?;
+        let has_display_name = has_column(&transaction, "session_workspace", "display_name")?;
+        Self::read_snapshot(&transaction, path, has_display_name)
+    }
+
+    fn read_snapshot(
+        connection: &Connection,
+        path: &Path,
+        has_display_name: bool,
+    ) -> Result<WorkspaceSnapshot, String> {
         let mut snapshot = WorkspaceSnapshot {
             storage_path: Some(path.to_path_buf()),
             ..WorkspaceSnapshot::default()
         };
         {
+            let display_name = if has_display_name {
+                "display_name"
+            } else {
+                "''"
+            };
             let mut statement = connection
-                .prepare(
-                    "select session_key, archived, removed, favorite, note, display_name
-                     from session_workspace",
-                )
+                .prepare(&format!(
+                    "select session_key, archived, removed, favorite, note, {display_name}
+                     from session_workspace"
+                ))
                 .map_err(error_text)?;
             let rows = statement
                 .query_map([], |row| {
@@ -582,14 +613,7 @@ fn insert_session_tags(
 }
 
 fn ensure_column(connection: &Connection, table: &str, column: &str) -> Result<(), String> {
-    let mut statement = connection
-        .prepare(&format!("pragma table_info({table})"))
-        .map_err(error_text)?;
-    let exists = statement
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(error_text)?
-        .any(|name| name.as_deref() == Ok(column));
-    if !exists {
+    if !has_column(connection, table, column)? {
         connection
             .execute(
                 &format!("alter table {table} add column {column} text not null default ''"),
@@ -598,6 +622,16 @@ fn ensure_column(connection: &Connection, table: &str, column: &str) -> Result<(
             .map_err(error_text)?;
     }
     Ok(())
+}
+
+fn has_column(connection: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    connection
+        .query_row(
+            "select exists(select 1 from pragma_table_info(?1) where name = ?2)",
+            params![table, column],
+            |row| row.get(0),
+        )
+        .map_err(error_text)
 }
 
 fn migrate_session_flag(
@@ -855,6 +889,36 @@ mod tests {
         let snapshot = store.snapshot().unwrap();
         assert_eq!(snapshot.sessions["codex:old"].note, "旧备注");
         assert_eq!(snapshot.sessions["codex:old"].display_name, "");
+    }
+
+    #[cfg(feature = "mcp-prototype")]
+    #[test]
+    fn 只读快照读取旧工作台而不补列() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("workspace.sqlite");
+        let mut store = WorkspaceStore::open_at(&path).unwrap();
+        store.update_session(&json!({
+            "sessionKey": "codex:old", "display_name": "旧标题", "archived": true, "note": "旧备注"
+        })).unwrap();
+        store
+            .update_message(&json!({
+                "sessionKey": "codex:old", "messageKey": "m1", "removed": true
+            }))
+            .unwrap();
+        store
+            .connection
+            .execute("alter table session_workspace drop column display_name", [])
+            .unwrap();
+
+        let snapshot = WorkspaceStore::snapshot_read_only_at(&path).unwrap();
+        let session = &snapshot.sessions["codex:old"];
+        assert_eq!(session.display_name, "");
+        assert_eq!(session.note, "旧备注");
+        assert!(session.archived);
+        assert!(snapshot.message_removed("codex:old", "m1"));
+        assert!(
+            !super::has_column(&store.connection, "session_workspace", "display_name").unwrap()
+        );
     }
 
     #[test]

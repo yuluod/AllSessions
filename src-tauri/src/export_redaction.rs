@@ -23,7 +23,7 @@ impl ExportRedaction {
         Ok(config)
     }
 
-    fn compile(&self) -> Result<Vec<Regex>, String> {
+    pub(crate) fn compile(&self) -> Result<Vec<Regex>, String> {
         if self.patterns.len() > MAX_RULES {
             return Err(format!("最多可设置 {MAX_RULES} 条脱敏规则"));
         }

@@ -68,6 +68,27 @@ fn inherited_home(key: &str) -> Option<PathBuf> {
         .map(expand_tilde)
 }
 
+pub(crate) fn minimax_data_home(home: &Path) -> (PathBuf, bool) {
+    let data_dir = ["MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .map(|value| match value.into_string() {
+            Ok(value) => PathBuf::from(value.trim()),
+            Err(value) => PathBuf::from(value),
+        })
+        .find(|path| !path.as_os_str().is_empty())
+        .map(expand_tilde);
+    let profile = env::var("MINIMAX_PROFILE")
+        .ok()
+        .filter(|profile| minimax_code::valid_profile(profile));
+    let overridden = data_dir.is_some() || profile.is_some();
+    let path = data_dir.unwrap_or_else(|| match profile.as_deref() {
+        Some(profile) if profile != "default" => home.join(format!(".minimax-{profile}")),
+        _ => home.join(".minimax"),
+    });
+    (path, overridden)
+}
+
 fn inherited_origin(origin: &'static str, overridden: bool) -> &'static str {
     if origin == "default" && overridden {
         "env"
@@ -363,34 +384,13 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
     if hermes_origin == "default" && env::var_os("HERMES_HOME").is_some() {
         hermes_origin = "env";
     }
-    let minimax_data_dir = ["MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"]
-        .into_iter()
-        .filter_map(env::var_os)
-        .map(|value| match value.into_string() {
-            Ok(value) => PathBuf::from(value.trim()),
-            Err(value) => PathBuf::from(value),
-        })
-        .find(|path| !path.as_os_str().is_empty())
-        .map(expand_tilde);
-    let minimax_profile = env::var("MINIMAX_PROFILE")
-        .ok()
-        .filter(|profile| minimax_code::valid_profile(profile));
-    let minimax_default = minimax_profile
-        .as_deref()
-        .filter(|profile| *profile != "default")
-        .map_or_else(
-            || home.join(".minimax"),
-            |profile| home.join(format!(".minimax-{profile}")),
-        );
+    let (minimax_data_dir, has_minimax_override) = minimax_data_home(&home);
     let (minimax_code, minimax_origin) = resolve_kind(
         config.get("minimax_code"),
         &["MINIMAX_CODE_SESSIONS_DIR"],
-        vec![minimax_data_dir.clone().unwrap_or(minimax_default)],
+        vec![minimax_data_dir],
     );
-    let minimax_origin = inherited_origin(
-        minimax_origin,
-        minimax_data_dir.is_some() || minimax_profile.is_some(),
-    );
+    let minimax_origin = inherited_origin(minimax_origin, has_minimax_override);
     let vscode_user_dirs = ["Code", "Code - Insiders"]
         .iter()
         .map(|app| {

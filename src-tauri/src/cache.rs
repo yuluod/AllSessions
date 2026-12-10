@@ -44,6 +44,17 @@ pub struct CachedSummary {
 }
 
 impl IndexCache {
+    #[cfg(feature = "mcp-prototype")]
+    pub(crate) fn open_isolated(path: &Path) -> Result<Self, String> {
+        let connection = open_database_with_legacy(path, &[])?;
+        let search = Arc::new(crate::search::SearchIndex::open(Some(path))?);
+        Ok(Self {
+            connection: Some(connection),
+            path: Some(path.to_path_buf()),
+            search,
+        })
+    }
+
     #[cfg(test)]
     pub fn disabled() -> Self {
         Self {

@@ -4,6 +4,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+#[cfg(feature = "mcp-prototype")]
+use super::helpers::matches_filters;
 use super::helpers::{bool_query, paginate, scan_timestamp, timestamp_of};
 use super::parse::parse_detail;
 use super::{
@@ -147,6 +149,30 @@ impl SessionStore {
         Ok(
             json!({"summary":record.summary,"conversation_messages":messages,"raw_events":[],"search_context":true,"search_target":ordinal,"truncation":{"truncated":true,"messages":{"omitted":0},"raw_events":{"omitted":0}}}),
         )
+    }
+
+    #[cfg(feature = "mcp-prototype")]
+    pub(crate) fn visible_summary(
+        &self,
+        key: &str,
+        workspace: &crate::workspace::WorkspaceSnapshot,
+        query: &HashMap<String, String>,
+    ) -> Option<Value> {
+        let mut summary = self.records.get(key)?.summary.clone();
+        workspace.decorate_summary(&mut summary);
+        matches_filters(&summary, query).then_some(summary)
+    }
+
+    #[cfg(feature = "mcp-prototype")]
+    pub(crate) fn search_context_for_revision(
+        &self,
+        key: &str,
+        ordinal: i64,
+        revision: &str,
+    ) -> Result<Option<Vec<Value>>, String> {
+        self.index_cache
+            .search
+            .context_for_revision(key, ordinal, revision)
     }
 
     pub fn prepare_detail(&mut self, key: &str) -> Result<DetailRead, crate::error::ApiError> {
@@ -433,6 +459,16 @@ impl SearchPlan {
         query: &HashMap<String, String>,
         workspace: &crate::workspace::WorkspaceSnapshot,
     ) -> Result<Value, String> {
+        self.search_with_snippets(query, workspace, false, crate::search::plain_snippet)
+    }
+
+    pub(crate) fn search_with_snippets(
+        self,
+        query: &HashMap<String, String>,
+        workspace: &crate::workspace::WorkspaceSnapshot,
+        include_revision: bool,
+        format_snippet: impl Fn(&str, &str) -> (String, Option<usize>),
+    ) -> Result<Value, String> {
         let index = std::sync::Arc::clone(&self.index);
         index.read_snapshot(|snapshot| {
         let needle = query
@@ -475,7 +511,9 @@ impl SearchPlan {
             .filter_map(|summary| summary["_key"].as_str().map(String::from))
             .collect();
         let filters = crate::search::SearchFilters::from_query(query);
-        let mut indexed = if let Some(pattern) = &pattern {
+        let mut indexed = if keys.is_empty() {
+            Default::default()
+        } else if let Some(pattern) = &pattern {
             snapshot.query_regex(pattern, &filters, |key, message| {
                 keys.contains(key)
                     && (bool_query(query, "show_removed") || !workspace.message_removed(key, message))
@@ -559,9 +597,13 @@ impl SearchPlan {
         );
         if let Some(sessions) = page["sessions"].as_array_mut() {
             for summary in sessions {
+                if include_revision {
+                    let key = summary["_key"].as_str().ok_or("会话缺少标识")?;
+                    summary["_search_revision"] = json!(snapshot.revision(key)?);
+                }
                 if let Some(hits) = summary["search_hits"].as_array_mut() {
                     for hit in hits {
-                        snapshot.hydrate_hit(hit)?;
+                        snapshot.hydrate_hit(hit, &format_snippet)?;
                     }
                 }
                 summary["search_snippet"] = summary["search_hits"][0]["snippet"].clone();

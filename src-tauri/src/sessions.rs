@@ -42,6 +42,8 @@ mod zcode;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "mcp-prototype"))]
+pub(crate) use tests::codex_roots_config;
 
 // 子模块条目经此再导出,保持适配器、后端与测试中 `super::条目` / `crate::sessions::条目`
 // 的既有引用路径不变;兄弟子模块之间直接从定义模块导入,不经此枢纽。
@@ -70,6 +72,8 @@ pub(crate) use parse::{
 };
 #[cfg(test)]
 pub(crate) use parse::{generic_conversation_message, parse_detail, parse_summary};
+#[cfg(feature = "mcp-prototype")]
+pub(crate) use roots::minimax_data_home;
 #[cfg(test)]
 pub(crate) use roots::{
     configured_sources, describe_protected_source_roots, existing_watch_root,

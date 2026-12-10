@@ -115,6 +115,10 @@ impl SessionStore {
     }
 
     pub fn refresh_metadata(&mut self) -> Result<(), String> {
+        self.refresh_metadata_for_project(None)
+    }
+
+    fn refresh_metadata_for_project(&mut self, project: Option<&Path>) -> Result<(), String> {
         // 来源目录可能在启动后才被创建（例如首次运行 Codex/Claude/Gemini），
         // 每次刷新都按当前配置重新解析，而不是沿用启动时的快照。
         self.resolve_sources();
@@ -581,10 +585,29 @@ impl SessionStore {
             }
         }
         self.index_cache.prune_sources(&active_sources);
+        if let Some(project) = project {
+            let mut scoped_paths = HashMap::new();
+            next.retain(|_, record| {
+                let Some(cwd) = record.summary["cwd"].as_str() else {
+                    return false;
+                };
+                *scoped_paths.entry(cwd.to_owned()).or_insert_with(|| {
+                    let cwd = Path::new(cwd);
+                    cwd == project
+                        || (cwd.is_absolute()
+                            && fs::canonicalize(cwd).is_ok_and(|path| path == project))
+                })
+            });
+        }
         self.records = next;
         self.scan_diagnostics = diagnostics;
         self.rebuild_summary_list();
         Ok(())
+    }
+
+    #[cfg(feature = "mcp-prototype")]
+    pub(crate) fn refresh_project_metadata(&mut self, project: &Path) -> Result<(), String> {
+        self.refresh_metadata_for_project(Some(project))
     }
 
     pub fn refresh_paths(&mut self, paths: &BTreeSet<PathBuf>) -> Result<bool, String> {

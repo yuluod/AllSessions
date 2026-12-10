@@ -81,6 +81,7 @@ AllSessions 的桌面安装包包含以下 Rust 第三方依赖。此清单由
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 |
 | core-graphics | 0.25.0 | MIT OR Apache-2.0 |
 | core-graphics-types | 0.2.0 | MIT OR Apache-2.0 |
+| countme | 3.0.1 | MIT OR Apache-2.0 |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 |
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 |
 | crc32fast | 1.5.3 | MIT OR Apache-2.0 |
@@ -180,6 +181,7 @@ AllSessions 的桌面安装包包含以下 Rust 第三方依赖。此清单由
 | gtk-sys | 0.18.2 | MIT |
 | gtk3-macros | 0.18.2 | MIT |
 | hashbrown | 0.12.3 | MIT OR Apache-2.0 |
+| hashbrown | 0.14.5 | MIT OR Apache-2.0 |
 | hashbrown | 0.17.1 | MIT OR Apache-2.0 |
 | hashlink | 0.12.2 | MIT OR Apache-2.0 |
 | heck | 0.4.1 | MIT OR Apache-2.0 |
@@ -193,6 +195,7 @@ AllSessions 的桌面安装包包含以下 Rust 第三方依赖。此清单由
 | http-body | 1.1.0 | MIT |
 | http-body-util | 0.1.5 | MIT |
 | httparse | 1.10.1 | MIT OR Apache-2.0 |
+| httpdate | 1.0.3 | MIT OR Apache-2.0 |
 | hybrid-array | 0.4.15 | MIT OR Apache-2.0 |
 | hyper | 1.12.0 | MIT |
 | hyper-rustls | 0.27.10 | Apache-2.0 OR ISC OR MIT |
@@ -374,6 +377,7 @@ AllSessions 的桌面安装包包含以下 Rust 第三方依赖。此清单由
 | reqwest | 0.13.5 | MIT OR Apache-2.0 |
 | rfd | 0.17.2 | MIT |
 | ring | 0.17.14 | Apache-2.0 AND ISC |
+| rowan | 0.16.1 | MIT OR Apache-2.0 |
 | rsqlite-vfs | 0.2.0 | MIT |
 | rusqlite | 0.42.0 | MIT |
 | rust-embed | 8.14.0 | MIT |
@@ -472,6 +476,7 @@ AllSessions 的桌面安装包包含以下 Rust 第三方依赖。此清单由
 | tauri-winres | 0.3.7 | MIT |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 |
 | tendril | 0.5.1 | MIT OR Apache-2.0 |
+| text-size | 1.1.1 | MIT OR Apache-2.0 |
 | thiserror | 1.0.69 | MIT OR Apache-2.0 |
 | thiserror | 2.0.21 | MIT OR Apache-2.0 |
 | thiserror-impl | 1.0.69 | MIT OR Apache-2.0 |
@@ -591,6 +596,7 @@ AllSessions 的桌面安装包包含以下 Rust 第三方依赖。此清单由
 | x11-dl | 2.21.0 | MIT |
 | x25519-dalek | 2.0.1 | BSD-3-Clause |
 | xattr | 1.7.0 | MIT OR Apache-2.0 |
+| yaml-edit | 0.3.6 | Apache-2.0 |
 | yoke | 0.8.4 | Unicode-3.0 |
 | yoke-derive | 0.8.4 | Unicode-3.0 |
 | zbus | 5.19.0 | MIT |

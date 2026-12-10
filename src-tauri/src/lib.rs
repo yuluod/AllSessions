@@ -7,6 +7,9 @@ mod error;
 mod export_redaction;
 mod external_link;
 mod maintenance;
+#[cfg(feature = "mcp-prototype")]
+#[doc(hidden)]
+pub mod mcp_prototype;
 mod platform;
 mod resume;
 mod search;
@@ -399,6 +402,8 @@ pub fn run() {
         .setup(|app| {
             let backend = BackendState::load().map_err(|error| format!("加载会话失败：{error}"))?;
             app.manage(backend);
+            #[cfg(feature = "mcp-prototype")]
+            app.manage(mcp_prototype::desktop::DesktopMcp::default());
             create_tray(app)?;
             app.manage(watcher::start(app.handle()));
             app.state::<BackendState>().spawn_initial_scan(app.handle());

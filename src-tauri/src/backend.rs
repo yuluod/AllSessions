@@ -121,6 +121,19 @@ impl BackendState {
         self.workspace.lock().map_err(lock_error)?.snapshot()
     }
 
+    #[cfg(feature = "mcp-prototype")]
+    pub(crate) fn mcp_tools(
+        &self,
+        range: crate::mcp_prototype::ActivityRange,
+    ) -> crate::mcp_prototype::SessionTools {
+        crate::mcp_prototype::SessionTools::desktop(
+            self.store.clone(),
+            range,
+            self.config.clone(),
+            self.index_progress.clone(),
+        )
+    }
+
     fn backup_encryption(&self) -> Result<bool, String> {
         Ok(self
             .config
@@ -452,6 +465,17 @@ fn route_request(
     };
 
     match (method.as_str(), path) {
+        #[cfg(feature = "mcp-prototype")]
+        (
+            _,
+            "/api/mcp"
+            | "/api/mcp/start"
+            | "/api/mcp/stop"
+            | "/api/mcp/config"
+            | "/api/mcp/config/batch",
+        ) => app
+            .state::<crate::mcp_prototype::desktop::DesktopMcp>()
+            .request(&method, path, &request.body, &state),
         ("GET", "/api/settings/export-redaction") => {
             let config = state.config.lock().map_err(lock_error)?;
             Ok(json!(config.export_redaction))

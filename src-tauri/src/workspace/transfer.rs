@@ -372,7 +372,7 @@ impl WorkspaceStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(error_text)?;
-        let snapshot = Self::read_snapshot(&transaction, &self.path)?;
+        let snapshot = Self::read_snapshot(&transaction, &self.path, true)?;
         let plan = transfer.plan(&snapshot, target_session, replacements)?;
         if token != plan.token {
             return Err("导入预览已变化，请重新选择文件并确认".into());

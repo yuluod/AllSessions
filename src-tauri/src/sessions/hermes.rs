@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::attachment::{self, MAX_IMAGE_BYTES};
 use super::{
     DETAIL_EVENT_LIMIT, DETAIL_MESSAGE_LIMIT, HeadTail, ParseState, SEARCH_TEXT_LIMIT, Source,
     append_limited, attach_message_key, error_text, message_value, summary_search_text,
@@ -647,33 +648,43 @@ fn tool_call_values(
     values
 }
 
+fn decoded_content(content: &str) -> Option<Value> {
+    serde_json::from_str(content.strip_prefix("\x00json:")?).ok()
+}
+
 /// 一条 messages 行转成会话消息；tool_names 用于 tool_call_id → 工具名回填。
 fn hermes_messages(row: &MessageRow, tool_names: &mut HashMap<String, String>) -> Vec<Value> {
     let timestamp = iso_timestamp(row.timestamp);
     let mut messages = Vec::new();
+    let decoded = decoded_content(&row.content).map(|content| json!({"content":content}));
+    let text = match &decoded {
+        Some(record) => {
+            std::borrow::Cow::Owned(super::extract_text(&record["content"]).unwrap_or_default())
+        }
+        None => std::borrow::Cow::Borrowed(row.content.as_str()),
+    };
+    let with_images = |mut message: Value| {
+        if let Some(record) = &decoded
+            && let Some(images) = super::image_attachments(&record["content"], &[json!("content")])
+        {
+            message["attachments"] = images;
+            attachment::bind_record(&mut message, &json!({"row_id": row.id}), record);
+        }
+        message
+    };
     match row.role.as_str() {
         "system" | "developer" => {
-            if !row.content.trim().is_empty() {
-                messages.push(message_value(
-                    &row.role,
-                    &row.content,
-                    &timestamp,
-                    "hermes",
-                    "context",
-                    true,
-                ));
+            if !text.trim().is_empty() {
+                messages.push(with_images(message_value(
+                    &row.role, &text, &timestamp, "hermes", "context", true,
+                )));
             }
         }
         "user" => {
-            if !row.content.trim().is_empty() {
-                messages.push(message_value(
-                    "user",
-                    &row.content,
-                    &timestamp,
-                    "hermes",
-                    "text",
-                    false,
-                ));
+            if !text.trim().is_empty() {
+                messages.push(with_images(message_value(
+                    "user", &text, &timestamp, "hermes", "text", false,
+                )));
             }
         }
         "assistant" => {
@@ -687,25 +698,25 @@ fn hermes_messages(row: &MessageRow, tool_names: &mut HashMap<String, String>) -
                     true,
                 ));
             }
-            let reply = if row.content.trim().is_empty() {
-                codex_reply_text(&row.codex_message_items)
+            let reply = if text.trim().is_empty() {
+                std::borrow::Cow::Owned(codex_reply_text(&row.codex_message_items))
             } else {
-                row.content.clone()
+                text
             };
             if !reply.trim().is_empty() {
-                messages.push(message_value(
+                messages.push(with_images(message_value(
                     "assistant",
                     &reply,
                     &timestamp,
                     "hermes",
                     "text",
                     false,
-                ));
+                )));
             }
             messages.extend(tool_call_values(&row.tool_calls, &timestamp, tool_names));
         }
         "tool" => {
-            if row.content.trim().is_empty() {
+            if text.trim().is_empty() {
                 return messages;
             }
             let name = if row.tool_call_id.is_empty() && !row.tool_name.is_empty() {
@@ -716,20 +727,14 @@ fn hermes_messages(row: &MessageRow, tool_names: &mut HashMap<String, String>) -
                     .cloned()
                     .unwrap_or_else(|| "tool_result".to_string())
             };
-            let mut value = message_value(
-                "tool",
-                &row.content,
-                &timestamp,
-                "hermes",
-                "tool_result",
-                false,
-            );
+            let mut value =
+                message_value("tool", &text, &timestamp, "hermes", "tool_result", false);
             value["tool_kind"] = Value::String("tool_result".into());
             value["tool_name"] = Value::String(name);
             if !row.tool_call_id.is_empty() {
                 value["tool_call_id"] = Value::String(row.tool_call_id.clone());
             }
-            messages.push(value);
+            messages.push(with_images(value));
         }
         _ => {}
     }
@@ -1017,6 +1022,24 @@ fn raw_payload(row: &MessageRow) -> Value {
 
 pub(super) fn parse_detail(source: &Source, locator: &DetailLocator) -> Result<Value, String> {
     visit_detail(source, locator, &mut |_| {})
+}
+
+pub(super) fn read_attachment(locator: &DetailLocator, request: &Value) -> Result<Value, String> {
+    let id = request["row_id"]
+        .as_i64()
+        .ok_or(attachment::INVALID_LOCATOR)?;
+    let connection = open_database(&locator.database_path)?;
+    let columns = existing_columns(&connection, "messages");
+    let row = load_messages(&connection, &columns, &locator.session_id)?
+        .into_iter()
+        .find(|row| row.id == id)
+        .ok_or(attachment::STALE_LOCATOR)?;
+    let record =
+        json!({"content": decoded_content(&row.content).ok_or(attachment::STALE_LOCATOR)?});
+    attachment::image_value_from_block(
+        attachment::located_block(&record, request)?,
+        MAX_IMAGE_BYTES,
+    )
 }
 
 pub(super) fn visit_detail(

@@ -4,11 +4,12 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, OpenFlags, Row};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::attachment::{self, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_BYTES};
 use super::helpers::sqlite_source_stamp as source_stamp;
 use super::usage::TokenUsage;
 use super::{
@@ -155,14 +156,16 @@ fn load_session(
 fn visit_parts(
     connection: &Connection,
     layout: Layout,
-    session_id: Option<&str>,
+    scope: Option<(&str, Option<&str>)>,
     exclude_migrated: bool,
     mut visitor: impl FnMut(MessageRow, PartRow) -> Result<(), String>,
 ) -> Result<(), String> {
     if layout == Layout::Current {
-        return visit_current_parts(connection, session_id, visitor);
+        return visit_current_parts(connection, scope, visitor);
     }
-    let filter = if session_id.is_some() {
+    let filter = if matches!(scope, Some((_, Some(_)))) {
+        "where p.session_id = ?1 and p.message_id = ?2"
+    } else if scope.is_some() {
         "where p.session_id = ?1"
     } else if exclude_migrated {
         "where not exists (select 1 from session_v2 s where s.id = p.session_id)"
@@ -177,8 +180,9 @@ fn visit_parts(
              {filter} order by p.session_id, m.time_created, m.id, p.id"
         ))
         .map_err(|error| format!("OpenCode 数据库不是受支持的最新格式：{error}"))?;
-    let mut rows = match session_id {
-        Some(value) => statement.query([value]),
+    let mut rows = match scope {
+        Some((session, Some(message))) => statement.query([session, message]),
+        Some((session, None)) => statement.query([session]),
         None => statement.query([]),
     }
     .map_err(|error| format!("无法查询 OpenCode 消息片段：{error}"))?;
@@ -231,10 +235,12 @@ fn visit_parts(
 
 fn visit_current_parts(
     connection: &Connection,
-    session_id: Option<&str>,
+    scope: Option<(&str, Option<&str>)>,
     mut visitor: impl FnMut(MessageRow, PartRow) -> Result<(), String>,
 ) -> Result<(), String> {
-    let filter = if session_id.is_some() {
+    let filter = if matches!(scope, Some((_, Some(_)))) {
+        "where m.session_id = ?1 and m.id = ?2"
+    } else if scope.is_some() {
         "where m.session_id = ?1"
     } else {
         ""
@@ -248,8 +254,9 @@ fn visit_current_parts(
          {filter} order by m.session_id, m.seq, p.ordinal"
         ))
         .map_err(|error| format!("无法读取 OpenCode v2 消息结构：{error}"))?;
-    let mut rows = match session_id {
-        Some(id) => statement.query([id]),
+    let mut rows = match scope {
+        Some((session, Some(message))) => statement.query([session, message]),
+        Some((session, None)) => statement.query([session]),
         None => statement.query([]),
     }
     .map_err(error_text)?;
@@ -357,6 +364,7 @@ fn standalone_parts(data: &Value) -> Vec<Value> {
             if let Some(files) = data["files"].as_array() {
                 parts.extend(files.iter().map(|file| json!({
                     "type": "file", "filename": file["filename"].as_str().or(file["name"].as_str()), "mime": file["mime"],
+                    "uri": file["uri"], "url": file["url"], "data": file["data"],
                 })));
             }
             parts
@@ -479,6 +487,53 @@ fn file_placeholder(part: &Value) -> String {
     } else {
         format!("[file: {name}]")
     }
+}
+
+fn image_uri(file: &Value) -> Option<&str> {
+    [&file["uri"], &file["url"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|uri| attachment::is_image_data_url(uri) || uri.starts_with("media:"))
+}
+
+fn image_file(file: &Value) -> bool {
+    (file["type"].is_null() || file["type"] == "file")
+        && (image_uri(file).is_some_and(attachment::is_image_data_url)
+            || attachment::is_image_mime(&file["mime"])
+                && (file["data"].is_string() || image_uri(file).is_some()))
+}
+
+fn image_paths(data: &Value) -> impl Iterator<Item = Value> + '_ {
+    (data["type"] == "file" && image_file(data))
+        .then(|| json!(["file"]))
+        .into_iter()
+        .chain(["content", "attachments"].into_iter().flat_map(move |key| {
+            data["state"][key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(move |(_, file)| data["type"] == "tool" && image_file(file))
+                .map(move |(index, _)| json!(["file", "state", key, index]))
+        }))
+        .take(MAX_IMAGE_ATTACHMENTS)
+}
+
+fn add_images(message: &mut Value, part: &PartRow) {
+    let mut paths = image_paths(&part.data).peekable();
+    if paths.peek().is_none() {
+        return;
+    }
+    let record = json!({"file": part.data});
+    message["attachments"] = paths
+        .map(|path| json!({"kind":"image","locator":{"path":path}}))
+        .collect::<Vec<_>>()
+        .into();
+    attachment::bind_record(
+        message,
+        &json!({"message_id":part.message_id, "part_id":part.id}),
+        &record,
+    );
 }
 
 fn part_messages(message: &MessageRow, part: &PartRow, source_kind: &str) -> Vec<Value> {
@@ -857,6 +912,62 @@ pub(super) fn parse_detail(source: &Source, locator: &DetailLocator) -> Result<V
     visit_detail(source, locator, &mut |_| {})
 }
 
+pub(super) fn read_attachment(locator: &DetailLocator, request: &Value) -> Result<Value, String> {
+    let message_id = request["message_id"]
+        .as_str()
+        .ok_or(attachment::INVALID_LOCATOR)?;
+    let part_id = request["part_id"]
+        .as_str()
+        .ok_or(attachment::INVALID_LOCATOR)?;
+    let connection = open_database(&locator.database_path)?;
+    let transaction = connection.unchecked_transaction().map_err(error_text)?;
+    load_session(&transaction, locator.layout, &locator.session_id)?;
+    let mut found = None;
+    visit_parts(
+        &transaction,
+        locator.layout,
+        Some((&locator.session_id, Some(message_id))),
+        false,
+        |message, part| {
+            if part.id == part_id
+                && message.session_id == locator.session_id
+                && image_paths(&part.data).any(|path| path == request["path"])
+            {
+                found = Some(part.data);
+            }
+            Ok(())
+        },
+    )?;
+    let record = json!({"file": found.ok_or(attachment::STALE_LOCATOR)?});
+    let file = attachment::located_block(&record, request)?;
+    if let Some(uri) = image_uri(file) {
+        if attachment::is_image_data_url(uri) {
+            return attachment::image_value_from_data(uri, None, MAX_IMAGE_BYTES);
+        }
+        let hash = uri
+            .strip_prefix("media:")
+            .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or(attachment::INVALID_LOCATOR)?;
+        let bytes: Vec<u8> = transaction
+            .query_row(
+                "select b.data from blob b join blob_ref r on r.hash = b.hash
+             where r.session_id = ?1 and r.message_id = ?2 and b.hash = ?3
+               and b.bytes = length(b.data) and b.bytes between 1 and ?4",
+                rusqlite::params![locator.session_id, message_id, hash, MAX_IMAGE_BYTES as i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(error_text)?
+            .ok_or("图片已不存在、引用已失效或体积超过 8 MiB")?;
+        return attachment::image_value_from_bytes(&bytes, MAX_IMAGE_BYTES, None);
+    }
+    attachment::image_value_from_data(
+        file["data"].as_str().ok_or(attachment::INVALID_LOCATOR)?,
+        file["mime"].as_str(),
+        MAX_IMAGE_BYTES,
+    )
+}
+
 pub(super) fn visit_detail(
     source: &Source,
     locator: &DetailLocator,
@@ -871,10 +982,11 @@ pub(super) fn visit_detail(
     visit_parts(
         &connection,
         locator.layout,
-        Some(&locator.session_id),
+        Some((&locator.session_id, None)),
         false,
         |message, part| {
             for mut value in accept_part(&mut state, &message, &part, locator.layout) {
+                add_images(&mut value, &part);
                 attach_message_key(
                     &mut value,
                     json!({
@@ -953,6 +1065,8 @@ mod tests {
 
     #[test]
     fn v2按消息和片段顺序回放且保留仅旧版会话() {
+        use crate::sessions::tests::{TEST_IMAGE, TEST_IMAGE_BYTES};
+        use sha2::{Digest, Sha256};
         let (_directory, source) = fixture();
         let connection = Connection::open(&source.root).unwrap();
         connection.execute_batch(
@@ -962,16 +1076,35 @@ mod tests {
              create table session_part (message_id text, session_id text, ordinal integer, type text,
                  call_id text, time_created integer, time_updated integer, data text,
                  primary key(message_id, ordinal));
+             create table blob (hash text primary key, mime text, bytes integer, data blob);
+             create table blob_ref (session_id text, message_id text, hash text,
+                 primary key(session_id, message_id, hash));
              insert into session_v2 values ('ses_main', null, '/new', null, null, null, 1760514473000, 1760514490000);
              update session set model = '{' where id = 'ses_main';
              update message set data = '{' where session_id = 'ses_main';"
         ).unwrap();
+        let hash: String = Sha256::digest(TEST_IMAGE_BYTES)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        connection
+            .execute(
+                "insert into blob values (?1, 'image/png', 8, ?2)",
+                params![hash, TEST_IMAGE_BYTES],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "insert into blob_ref values ('ses_main', 'msg_z', ?1)",
+                [&hash],
+            )
+            .unwrap();
         for (id, kind, seq, data) in [
             (
                 "msg_z",
                 "user",
                 1,
-                json!({"text":"合成新版提问", "files":[{"name":"图.png","mime":"image/png","uri":"media:synthetic"}]}),
+                json!({"text":"合成新版提问", "files":[{"name":"图.png","mime":"image/png","uri":format!("media:{hash}")}]}),
             ),
             (
                 "msg_a",
@@ -1002,7 +1135,7 @@ mod tests {
                 1,
                 "tool",
                 Some("call_1"),
-                json!({"name":"read","state":{"status":"completed","input":{"path":"test.txt"},"content":[{"type":"text","text":"读取结果"},{"type":"file","name":"输出.txt","mime":"text/plain","uri":"media:synthetic"}]}}),
+                json!({"name":"read","state":{"status":"completed","input":{"path":"test.txt"},"content":[{"type":"text","text":"读取结果"},{"type":"file","name":"输出.txt","mime":"text/plain","uri":"media:synthetic"}, {"type":"file","name":"截图.png","mime":"image/png","uri":TEST_IMAGE}]}}),
             ),
             (0, "text", None, json!({"text":"合成新版回答"})),
         ] {
@@ -1039,6 +1172,17 @@ mod tests {
         assert_eq!(exported.len(), 6);
         assert_eq!(exported[0]["text"], "合成新版提问");
         assert_eq!(exported[1]["text"], "[image: 图.png]");
+        let read = |request| super::read_attachment(&main.detail_locator, request);
+        let blob = &exported[1]["attachments"][0]["locator"];
+        assert_eq!(read(blob).unwrap()["data_url"], TEST_IMAGE);
+        assert_eq!(
+            read(&exported[3]["attachments"][0]["locator"]).unwrap()["data_url"],
+            TEST_IMAGE
+        );
+        connection
+            .execute("update blob_ref set session_id = 'ses_child'", [])
+            .unwrap();
+        assert!(read(blob).is_err());
         assert_eq!(exported[2]["text"], "合成新版回答");
         assert_eq!(exported[3]["tool_call_id"], "call_1");
         assert!(
@@ -1217,10 +1361,21 @@ mod tests {
 
     #[test]
     fn kilo_复用数据库解析但保持独立来源标识() {
+        use crate::sessions::tests::TEST_IMAGE;
         let (_directory, mut source) = fixture();
         source.kind = "kilo";
         source.display_name = "Kilo";
         source.format = SourceFormat::Kilo;
+        Connection::open(&source.root)
+            .unwrap()
+            .execute(
+                "insert into part values ('prt_08', 'msg_user', 'ses_main', 1787184001000, ?1)",
+                [
+                    json!({"type":"file","mime":"image/png","filename":"图.png","url":TEST_IMAGE})
+                        .to_string(),
+                ],
+            )
+            .unwrap();
         let parsed = parse_source(&source, &IndexCache::disabled()).unwrap();
         let main = parsed
             .sessions
@@ -1234,6 +1389,17 @@ mod tests {
         assert!(main.search_text.contains("请检查发布构建"));
         let detail = parse_detail(&source, &main.detail_locator).unwrap();
         assert_eq!(detail["summary"]["source_kind"], "kilo");
+        let file = detail["conversation_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["attachments"].is_array())
+            .unwrap();
+        assert_eq!(
+            super::read_attachment(&main.detail_locator, &file["attachments"][0]["locator"])
+                .unwrap()["data_url"],
+            TEST_IMAGE
+        );
         assert_eq!(
             detail["conversation_messages"][0]["source_type"],
             "kilo_part"

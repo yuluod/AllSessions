@@ -1,3 +1,4 @@
+use super::attachment::{self, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_BYTES};
 use super::{
     DETAIL_MESSAGE_LIMIT, HeadTail, ParseState, Source, StoredSession, attach_message_key,
     content_block_placeholder, extract_text, is_context_role, json_fingerprint, message_value,
@@ -181,9 +182,16 @@ fn visit(locator: &DetailLocator, visitor: &mut dyn FnMut(Value)) -> Result<(), 
                             );
                         }
                         Some("tool_result") => {
-                            let text = block["content"]
-                                .as_str()
-                                .map(str::to_owned)
+                            let images = super::image_attachments(
+                                &block["content"],
+                                &[
+                                    json!("message"),
+                                    json!("content"),
+                                    json!(part),
+                                    json!("content"),
+                                ],
+                            );
+                            let text = extract_text(&block["content"])
                                 .unwrap_or_else(|| block["content"].to_string());
                             emit_tool(
                                 locator,
@@ -196,7 +204,17 @@ fn visit(locator: &DetailLocator, visitor: &mut dyn FnMut(Value)) -> Result<(), 
                                     kind: "tool_result",
                                     is_error: block["is_error"].as_bool() == Some(true),
                                 },
-                                visitor,
+                                &mut |mut message| {
+                                    if let Some(images) = &images {
+                                        message["attachments"] = images.clone();
+                                        attachment::bind_record(
+                                            &mut message,
+                                            &json!({"line_number": line + 1}),
+                                            &row,
+                                        );
+                                    }
+                                    visitor(message);
+                                },
                             );
                         }
                         _ => {
@@ -211,7 +229,20 @@ fn visit(locator: &DetailLocator, visitor: &mut dyn FnMut(Value)) -> Result<(), 
                                         subtype: "media",
                                         synthetic: false,
                                     },
-                                    visitor,
+                                    &mut |mut message| {
+                                        if let Some(images) = super::image_attachments(
+                                            block,
+                                            &[json!("message"), json!("content"), json!(part)],
+                                        ) {
+                                            message["attachments"] = images;
+                                            attachment::bind_record(
+                                                &mut message,
+                                                &json!({"line_number": line + 1}),
+                                                &row,
+                                            );
+                                        }
+                                        visitor(message);
+                                    },
                                 );
                             }
                         }
@@ -276,17 +307,29 @@ fn bubble_message(
         .as_i64()
         .and_then(timestamp_from_millis)
         .unwrap_or_default();
+    let images = bubble_images(bubble);
+    let text = bubble["text"].as_str().unwrap_or_default();
     emit(
         locator,
         EmitMessage {
             id,
             role,
-            text: bubble["text"].as_str().unwrap_or_default(),
+            text: if text.is_empty() && !images.is_empty() {
+                "[image]"
+            } else {
+                text
+            },
             time: &timestamp,
             subtype: "text",
             synthetic: false,
         },
-        visitor,
+        &mut |mut message| {
+            if !images.is_empty() {
+                message["attachments"] = json!(images);
+                attachment::bind_record(&mut message, &json!({"bubble_id": id}), bubble);
+            }
+            visitor(message);
+        },
     );
     if let Some(text) = bubble["thinking"].as_str() {
         // thinking 与其余来源一致按上下文处理：不计入消息数，受「系统上下文」开关控制。
@@ -306,6 +349,85 @@ fn bubble_message(
     if bubble["toolFormerData"].is_object() {
         tool_former_messages(locator, id, &bubble["toolFormerData"], &timestamp, visitor);
     }
+}
+
+fn bubble_image_data(block: &Value) -> Option<(&str, Option<&str>)> {
+    if let Some(uri) = block
+        .as_str()
+        .or_else(|| block["url"].as_str())
+        .or_else(|| block["dataUrl"].as_str())
+        && attachment::is_image_data_url(uri)
+    {
+        return Some((uri, None));
+    }
+    let data = block["data"].as_str()?;
+    let mime = block["mimeType"]
+        .as_str()
+        .or_else(|| block["mime_type"].as_str());
+    Some((data, mime))
+}
+
+fn bubble_images(bubble: &Value) -> Vec<Value> {
+    ["images", "attachedImages"]
+        .into_iter()
+        .flat_map(|key| {
+            bubble[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, block)| bubble_image_data(block).is_some())
+                .map(move |(index, _)| json!({"kind":"image","locator":{"path":[key,index]}}))
+        })
+        .take(MAX_IMAGE_ATTACHMENTS)
+        .collect()
+}
+
+pub(super) fn read_attachment(locator: &DetailLocator, request: &Value) -> Result<Value, String> {
+    if locator.transcript {
+        let row = attachment::read_jsonl_record(&locator.path, request)?;
+        return attachment::image_value_from_block(
+            attachment::located_block(&row, request)?,
+            MAX_IMAGE_BYTES,
+        );
+    }
+    let id = request["bubble_id"]
+        .as_str()
+        .ok_or(attachment::INVALID_LOCATOR)?;
+    let db = database(&locator.path)?;
+    let tx = db.unchecked_transaction().map_err(super::error_text)?;
+    let metadata =
+        value(&tx, &format!("composerData:{}", locator.id))?.ok_or(attachment::STALE_LOCATOR)?;
+    let bubble = if let Some(headers) = metadata["fullConversationHeadersOnly"]
+        .as_array()
+        .filter(|items| !items.is_empty())
+    {
+        if !headers.iter().any(|header| header["bubbleId"] == id) {
+            return Err(attachment::STALE_LOCATOR.into());
+        }
+        value(&tx, &format!("bubbleId:{}:{id}", locator.id))?
+    } else {
+        metadata["conversation"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .find(|(index, bubble)| {
+                bubble["bubbleId"]
+                    .as_str()
+                    .map_or_else(|| index.to_string() == id, |value| value == id)
+            })
+            .map(|(_, bubble)| bubble.clone())
+    }
+    .ok_or(attachment::STALE_LOCATOR)?;
+    if !request["path"].as_array().is_some_and(|path| {
+        path.len() == 2 && matches!(path[0].as_str(), Some("images" | "attachedImages"))
+    }) {
+        return Err(attachment::INVALID_LOCATOR.into());
+    }
+    let block = attachment::located_block(&bubble, request)?;
+    let (data, mime) = bubble_image_data(block).ok_or(attachment::INVALID_LOCATOR)?;
+    attachment::image_value_from_data(data, mime, MAX_IMAGE_BYTES)
 }
 
 fn readable_text(value: &Value) -> String {
@@ -961,6 +1083,7 @@ mod tests {
 
     #[test]
     fn 旧消息与引用消息按顺序读取且原始库不变() {
+        use crate::sessions::tests::TEST_IMAGE;
         let directory = tempfile::tempdir().unwrap();
         let db = fixture(directory.path());
         put(
@@ -974,7 +1097,11 @@ mod tests {
             json!({"fullConversationHeadersOnly":[{"bubbleId":"b"},{"bubbleId":"a"}]}),
         );
         put(&db, "bubbleId:new:a", json!({"type":2,"text":"回答"}));
-        put(&db, "bubbleId:new:b", json!({"type":1,"text":"问题"}));
+        put(
+            &db,
+            "bubbleId:new:b",
+            json!({"type":1,"text":"问题","images":[TEST_IMAGE]}),
+        );
         db.execute(
             "insert into composerHeaders values('new',?1)",
             [
@@ -1000,6 +1127,11 @@ mod tests {
         };
         let detail = visit_detail(&record.source, locator, &mut |_| {}).unwrap();
         assert_eq!(detail["conversation_messages"][0]["text"], "问题");
+        let request = &detail["conversation_messages"][0]["attachments"][0]["locator"];
+        assert_eq!(
+            record.read_attachment(request).unwrap()["data_url"],
+            TEST_IMAGE
+        );
         assert_eq!(detail["conversation_messages"][1]["text"], "回答");
         assert!(
             detail["conversation_messages"][0]
@@ -1041,11 +1173,13 @@ mod tests {
 
     #[test]
     fn transcript解析消息工具并跳过状态事件() {
+        use crate::sessions::tests::TEST_IMAGE;
         let directory = tempfile::tempdir().unwrap();
         let folder = directory.path().join("project/agent-transcripts/session");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("session.jsonl"),format!("{}\n{}\n{}\n",
-            json!({"role":"user","message":{"content":[{"type":"text","text":"问题"}]}}),
+            json!({"role":"user","message":{"content":[{"type":"text","text":"问题"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}}),
             json!({"role":"assistant","message":{"content":[{"type":"tool_use","name":"Shell","input":{"command":"pwd"}}]}}),
             json!({"type":"status","status":"completed"})
         )).unwrap();
@@ -1053,9 +1187,21 @@ mod tests {
         assert!(parsed.errors.is_empty());
         assert_eq!(parsed.records.len(), 1);
         assert_eq!(parsed.records[0].summary["id"], "session");
-        assert_eq!(parsed.records[0].summary["message_count"], 2);
+        assert_eq!(parsed.records[0].summary["message_count"], 3);
         assert_eq!(parsed.records[0].summary["tool_count"], 1);
         assert_eq!(parsed.records[0].summary["cwd"], "");
+        let record = &parsed.records[0];
+        let super::super::DetailLocator::Cursor(locator) = record.detail_locator.as_ref().unwrap()
+        else {
+            panic!("Cursor 来源缺少详情定位");
+        };
+        let detail = visit_detail(&record.source, locator, &mut |_| {}).unwrap();
+        assert_eq!(
+            record
+                .read_attachment(&detail["conversation_messages"][1]["attachments"][0]["locator"])
+                .unwrap()["data_url"],
+            TEST_IMAGE
+        );
         assert!(matches_path(
             directory.path(),
             &folder.join("session.jsonl")

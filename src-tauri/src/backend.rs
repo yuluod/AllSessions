@@ -710,11 +710,12 @@ fn route_request(
                 .get("locator")
                 .filter(|value| value.is_object())
                 .ok_or_else(|| ApiError::invalid("缺少 locator"))?;
-            state
+            let record = state
                 .store
                 .lock()
                 .map_err(lock_error)?
-                .read_attachment(session_key, locator)
+                .attachment_record(session_key)?;
+            record.read_attachment(locator)
         }
         ("GET", "/api/index-status") => {
             Ok(state.index_progress.lock().map_err(lock_error)?.clone())

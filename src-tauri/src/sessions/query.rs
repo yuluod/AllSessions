@@ -1,5 +1,6 @@
 //! 会话查询:列表、搜索计划(锁外全文查询)、搜索上下文与详情读取。
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 use serde_json::{Value, json};
 
@@ -7,8 +8,8 @@ use super::helpers::{bool_query, paginate, scan_timestamp, timestamp_of};
 use super::parse::parse_detail;
 use super::{
     DetailLocator, EXPORT_MESSAGE_LIMIT, EXPORT_MESSAGE_OVERHEAD, EXPORT_TOTAL_LIMIT, SessionStore,
-    SourceFormat, antigravity, cursor, deepseek, devin, gemini, hermes, jetbrains_air,
-    minimax_code, opencode, workbuddy, zcode,
+    SourceFormat, StoredSession, antigravity, copilot, cursor, deepseek, devin, gemini, grok,
+    hermes, jetbrains_air, minimax_code, opencode, vscode_copilot, workbuddy, zcode,
 };
 
 impl SessionStore {
@@ -221,35 +222,69 @@ impl SessionStore {
         }
     }
 
-    /// 按详情里的定位信息回读单张内嵌图片；不重新解析整份会话。
+    /// 按详情里的定位信息回读单张图片。
+    #[cfg(test)]
     pub fn read_attachment(
         &self,
         key: &str,
         request: &Value,
     ) -> Result<Value, crate::error::ApiError> {
+        self.attachment_record(key)?.read_attachment(request)
+    }
+
+    pub(crate) fn attachment_record(
+        &self,
+        key: &str,
+    ) -> Result<StoredSession, crate::error::ApiError> {
         use crate::error::ApiError;
         let missing = || ApiError::new(ApiError::SESSION_NOT_FOUND, "会话不存在");
         let resolved = self.resolve_record_key(key).ok_or_else(missing)?;
-        let record = self.records.get(&resolved).ok_or_else(missing)?;
-        let result = match &record.detail_locator {
+        self.records.get(&resolved).cloned().ok_or_else(missing)
+    }
+}
+
+impl StoredSession {
+    pub(crate) fn read_attachment(&self, request: &Value) -> Result<Value, crate::error::ApiError> {
+        use crate::error::ApiError;
+        let result = match &self.detail_locator {
             Some(DetailLocator::ZCode(locator)) => zcode::read_attachment(locator, request),
             Some(DetailLocator::Devin(locator)) => devin::read_attachment(locator, request),
-            Some(DetailLocator::Codex(_)) => super::attachment::read_image(record, request),
-            Some(_) => Err("当前来源暂不支持图片预览".into()),
-            None if record.source.format == SourceFormat::DeepSeek => {
-                deepseek::read_attachment(&record.path, &record.source, request)
+            Some(DetailLocator::Antigravity(locator)) => {
+                antigravity::read_attachment(locator, request)
             }
-            None if record.source.format == SourceFormat::JetBrainsAir => {
-                jetbrains_air::read_attachment(&record.path, &record.source, request)
+            Some(DetailLocator::Codex(_)) => super::attachment::read_image(self, request),
+            Some(DetailLocator::Gemini(locator)) => gemini::read_attachment(locator, request),
+            Some(DetailLocator::OpenCode(locator)) => opencode::read_attachment(locator, request),
+            Some(DetailLocator::Cursor(locator)) => cursor::read_attachment(locator, request),
+            Some(DetailLocator::Hermes(locator)) => hermes::read_attachment(locator, request),
+            Some(DetailLocator::MiniMaxCode(locator)) => {
+                minimax_code::read_attachment(&self.source, locator, request)
             }
-            None if record.source.format == SourceFormat::WorkBuddy => {
-                workbuddy::read_attachment(&record.path, &record.source, request)
-            }
-            None => super::attachment::read_image(record, request),
+            None => match self.source.format {
+                SourceFormat::DeepSeek => {
+                    deepseek::read_attachment(&self.path, &self.source, request)
+                }
+                SourceFormat::JetBrainsAir => {
+                    jetbrains_air::read_attachment(&self.path, &self.source, request)
+                }
+                SourceFormat::WorkBuddy => {
+                    workbuddy::read_attachment(&self.path, &self.source, request)
+                }
+                SourceFormat::VsCodeCopilot => vscode_copilot::read_attachment(&self.path, request),
+                SourceFormat::Copilot => copilot::read_attachment(
+                    &self.path,
+                    Path::new(self.summary["cwd"].as_str().unwrap_or_default()),
+                    request,
+                ),
+                SourceFormat::Grok => grok::read_attachment(&self.path, &self.source, request),
+                _ => super::attachment::read_image(self, request),
+            },
         };
         result.map_err(|error| ApiError::new(ApiError::SESSION_READ_FAILED, error))
     }
+}
 
+impl SessionStore {
     /// 仅取摘要（不解析详情），供恢复会话这类只需要 id/cwd/source_kind 的操作使用。
     pub fn summary_for_key(&self, key: &str) -> Option<Value> {
         let resolved = self.resolve_record_key(key)?;

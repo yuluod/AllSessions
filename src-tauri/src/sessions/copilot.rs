@@ -7,6 +7,7 @@ use std::{
 
 use serde_json::{Value, json};
 
+use super::attachment::{self, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_BYTES};
 use super::{
     DETAIL_EVENT_LIMIT, DETAIL_MESSAGE_LIMIT, HeadTail, ParseState, SEARCH_TEXT_LIMIT, Source,
     append_limited, attach_message_key, compact_title, error_text, extract_text, message_value,
@@ -163,6 +164,23 @@ fn tool_call_message(name: &str, arguments: &Value, id: &str, timestamp: &str) -
 /// toolNames/seenCalls 用于把 tool.execution_start 与 assistant.message 的
 /// toolRequests 去重（两者描述同一次调用），并把 toolCallId 映射回工具名，
 /// 因为 tool.execution_complete 不携带工具名。
+fn image_attachment(value: &Value) -> bool {
+    match value["type"].as_str() {
+        Some("blob") => attachment::is_image_mime(&value["mimeType"]),
+        Some("file") => {
+            attachment::is_image_mime(&value["mimeType"])
+                || value["path"]
+                    .as_str()
+                    .is_some_and(attachment::has_image_extension)
+        }
+        _ => false,
+    }
+}
+
+fn tool_image(value: &Value) -> bool {
+    value["type"] == "image" && (value["data"].is_string() || value["assetId"].is_string())
+}
+
 fn record_messages(
     record: &Value,
     tool_names: &mut HashMap<String, String>,
@@ -173,10 +191,31 @@ fn record_messages(
     match record["type"].as_str().unwrap_or_default() {
         "user.message" => {
             let text = data["content"].as_str().unwrap_or_default();
-            (!text.trim().is_empty())
-                .then(|| message_value("user", text, timestamp, "event", "user.message", false))
-                .into_iter()
-                .collect()
+            let images: Vec<_> = data["attachments"].as_array().into_iter().flatten()
+                .enumerate()
+                .filter(|(_, value)| image_attachment(value))
+                .take(MAX_IMAGE_ATTACHMENTS)
+                .map(|(index, _)| json!({"kind":"image","locator":{"path":["data","attachments",index]}}))
+                .collect();
+            if text.trim().is_empty() && images.is_empty() {
+                return Vec::new();
+            }
+            let mut message = message_value(
+                "user",
+                if text.trim().is_empty() {
+                    "[image]"
+                } else {
+                    text
+                },
+                timestamp,
+                "event",
+                "user.message",
+                false,
+            );
+            if !images.is_empty() {
+                message["attachments"] = Value::Array(images);
+            }
+            vec![message]
         }
         "assistant.message" => {
             let mut messages = Vec::new();
@@ -242,13 +281,30 @@ fn record_messages(
                 .cloned()
                 .or_else(|| data["toolName"].as_str().map(str::to_string))
                 .unwrap_or_else(|| "tool_result".to_string());
+            let images = ["contents", "binaryResultsForLlm"].into_iter().find_map(|key| {
+                let items: Vec<_> = data["result"][key].as_array()?.iter().enumerate()
+                    .filter(|(_, value)| tool_image(value))
+                    .take(MAX_IMAGE_ATTACHMENTS)
+                    .map(|(index, _)| json!({"kind":"image","locator":{"path":["data","result",key,index]}}))
+                    .collect();
+                (!items.is_empty()).then_some(items)
+            });
             let text = extract_text(&data["result"])
                 .or_else(|| extract_text(&data["error"]))
+                .or_else(|| images.as_ref().map(|_| "[image]".into()))
                 .unwrap_or_else(|| match &data["result"] {
                     Value::Null => String::new(),
                     other => serde_json::to_string(other).unwrap_or_default(),
                 });
-            let mut value = message_value("tool", &text, timestamp, "event", "tool_result", false);
+            let text = if text.trim().is_empty() && images.is_some() {
+                "[image]"
+            } else {
+                &text
+            };
+            let mut value = message_value("tool", text, timestamp, "event", "tool_result", false);
+            if let Some(images) = images {
+                value["attachments"] = Value::Array(images);
+            }
             value["tool_name"] = Value::String(name);
             value["tool_kind"] = Value::String("tool_result".into());
             if !id.is_empty() {
@@ -368,6 +424,84 @@ pub(super) fn parse_detail(path: &Path, source: &Source) -> Result<Value, String
     visit_detail(path, source, &mut |_| {})
 }
 
+pub(super) fn read_attachment(path: &Path, cwd: &Path, request: &Value) -> Result<Value, String> {
+    let record = attachment::read_jsonl_record(path, request)?;
+    let segments = request["path"]
+        .as_array()
+        .ok_or(attachment::INVALID_LOCATOR)?;
+    let block = attachment::located_block(&record, request)?;
+    let user_image = record["type"] == "user.message"
+        && segments.len() == 3
+        && segments[..2] == [json!("data"), json!("attachments")]
+        && image_attachment(block);
+    let tool_result = record["type"] == "tool.execution_complete"
+        && segments.len() == 4
+        && segments[..2] == [json!("data"), json!("result")]
+        && matches!(
+            segments[2].as_str(),
+            Some("contents" | "binaryResultsForLlm")
+        )
+        && tool_image(block);
+    if !user_image && !tool_result {
+        return Err(attachment::INVALID_LOCATOR.into());
+    }
+    if let Some(asset_id) = block["assetId"].as_str() {
+        for (index, line) in super::parse::jsonl_lines(path)?.enumerate() {
+            if index % 64 == 0 {
+                crate::request_control::check()?;
+            }
+            if let Ok(record) = serde_json::from_str::<Value>(&line.map_err(error_text)?)
+                && record["type"] == "session.binary_asset"
+                && record["data"]["type"] == "image"
+                && record["data"]["assetId"] == asset_id
+            {
+                let data = &record["data"];
+                if data["byteLength"]
+                    .as_u64()
+                    .is_some_and(|size| size > MAX_IMAGE_BYTES as u64)
+                {
+                    return Err("图片体积超过 8 MiB 上限".into());
+                }
+                let image = attachment::image_value_from_data(
+                    data["data"].as_str().ok_or(attachment::INVALID_LOCATOR)?,
+                    data["mimeType"].as_str(),
+                    MAX_IMAGE_BYTES,
+                )?;
+                if [&data["byteLength"], &block["byteLength"]]
+                    .into_iter()
+                    .filter_map(Value::as_u64)
+                    .any(|size| image["bytes"].as_u64() != Some(size))
+                {
+                    return Err("图片资产与会话记录的字节数不一致".into());
+                }
+                return Ok(image);
+            }
+        }
+    }
+    if matches!(block["type"].as_str(), Some("blob" | "image"))
+        && let Some(data) = block["data"].as_str()
+    {
+        return attachment::image_value_from_data(
+            data,
+            block["mimeType"].as_str(),
+            MAX_IMAGE_BYTES,
+        );
+    }
+    if user_image && let Some(uri) = block["path"].as_str() {
+        return attachment::read_local_image(
+            uri,
+            &[
+                attachment::LocalImageRoot::Project(cwd),
+                attachment::LocalImageRoot::Storage(
+                    path.parent().ok_or(attachment::INVALID_LOCATOR)?,
+                ),
+            ],
+            MAX_IMAGE_BYTES,
+        );
+    }
+    Err("会话未保留该图片的数据".into())
+}
+
 pub(super) fn visit_detail(
     path: &Path,
     source: &Source,
@@ -395,6 +529,13 @@ pub(super) fn visit_detail(
                         .into_iter()
                         .enumerate()
                 {
+                    if message["attachments"].is_array() {
+                        super::attach_attachment_locator(
+                            &mut message,
+                            index + 1,
+                            &super::json_fingerprint(&record),
+                        );
+                    }
                     attach_message_key(
                         &mut message,
                         json!({

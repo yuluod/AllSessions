@@ -280,15 +280,19 @@ impl SessionStore {
     /// 打开索引缓存但不扫描会话；首次扫描由调用方在后台线程执行，
     /// 避免阻塞窗口创建。
     pub fn open(config: &crate::config::AppConfig) -> Result<Self, String> {
-        Ok(Self {
+        Ok(Self::with_index(config, IndexCache::open()?))
+    }
+
+    pub(crate) fn with_index(config: &crate::config::AppConfig, index_cache: IndexCache) -> Self {
+        Self {
             summaries: Vec::new(),
             records: HashMap::new(),
             sources: Vec::new(),
             sources_config: config.sources.clone(),
-            index_cache: IndexCache::open()?,
+            index_cache,
             detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
             scan_diagnostics: ScanDiagnostics::default(),
-        })
+        }
     }
     pub fn clear_index_cache(&mut self) {
         self.index_cache.clear();

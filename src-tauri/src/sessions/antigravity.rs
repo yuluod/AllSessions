@@ -31,8 +31,8 @@ use sha2::{Digest, Sha256};
 
 use super::{
     DETAIL_EVENT_LIMIT, DETAIL_MESSAGE_LIMIT, HeadTail, ParseState, SEARCH_TEXT_LIMIT, Source,
-    append_limited, attach_message_key, compact_title, error_text, message_value,
-    summary_search_text, truncate_message,
+    append_limited, attach_attachment_locator, attach_message_key, compact_title, error_text,
+    json_fingerprint, message_value, summary_search_text, truncate_message,
 };
 use crate::cache::IndexCache;
 
@@ -40,7 +40,7 @@ const SUMMARIES_DB: &str = "conversation_summaries.db";
 const TRANSCRIPT_FULL: &str = "transcript_full.jsonl";
 const TRANSCRIPT_COMPACT: &str = "transcript.jsonl";
 const RAW_PAYLOAD_LIMIT: usize = 10_000;
-const SOURCE_STAMP_VERSION: &str = "antigravity-v3";
+const SOURCE_STAMP_VERSION: &str = "antigravity-v5";
 /// 整源刷新单次扫描 `conversations_fts` 时的有界上限，避免异常巨库撑爆内存。
 const FTS_SCAN_TOTAL_CHUNKS_LIMIT: usize = 16_384;
 const FTS_SCAN_SESSION_CHUNKS_LIMIT: usize = 512;
@@ -602,15 +602,12 @@ fn discover_transcripts(root: &Path) -> BTreeMap<String, PathBuf> {
 }
 
 /// 提取 `<USER_REQUEST>...</USER_REQUEST>` 内的真实提问；
-/// 若包含系统注入标签但无 `<USER_REQUEST>`，返回 `None` 供调用方标为合成上下文。
+/// 若以系统注入标签开头且无 `<USER_REQUEST>`，返回错误供调用方标为合成上下文。
 fn extract_user_request(text: &str) -> Result<String, bool> {
     if let Some(start) = text.find("<USER_REQUEST>") {
         let body_start = start + "<USER_REQUEST>".len();
         if let Some(end_rel) = text[body_start..].find("</USER_REQUEST>") {
-            let extracted = text[body_start..body_start + end_rel].trim();
-            if !extracted.is_empty() {
-                return Ok(extracted.to_string());
-            }
+            return Ok(text[body_start..body_start + end_rel].trim().to_string());
         }
     }
     let trimmed = text.trim();
@@ -621,6 +618,43 @@ fn extract_user_request(text: &str) -> Result<String, bool> {
         return Err(true);
     }
     Ok(trimmed.to_string())
+}
+
+fn image_uri(media: &Value) -> Option<&str> {
+    media["mime_type"].as_str()?.strip_prefix("image/")?;
+    media["uri"].as_str().filter(|uri| !uri.is_empty())
+}
+
+fn image_path(uri: &str, session_dir: &Path) -> Result<PathBuf, String> {
+    let path = if uri.starts_with("file://") {
+        let decoded = percent_encoding::percent_decode_str(uri)
+            .decode_utf8()
+            .map_err(error_text)?;
+        if decoded.split(['/', '\\']).any(|part| part == "..") {
+            return Err("Antigravity 会话路径无效".into());
+        }
+        let url = url::Url::parse(uri).map_err(error_text)?;
+        if url.host_str().is_some() || url.query().is_some() || url.fragment().is_some() {
+            return Err("仅支持本地图片文件".into());
+        }
+        url.to_file_path().map_err(|_| "图片文件地址无效")?
+    } else {
+        PathBuf::from(uri)
+    };
+    if !path.is_absolute() {
+        return Err("仅支持本地图片文件".into());
+    }
+    let relative = path
+        .strip_prefix(session_dir)
+        .map_err(|_| "图片路径超出会话目录")?;
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err("Antigravity 会话路径无效".into());
+    }
+    Ok(path)
 }
 
 /// Antigravity 转录中的 `tool_calls[].args` 常将字符串参数再做一层 JSON 编码
@@ -729,6 +763,10 @@ fn parse_transcript(
     detail: bool,
 ) -> Result<(Value, String, Value), String> {
     validate_within_root(&source.root, path)?;
+    let session_dir = std::path::absolute(&source.root)
+        .map_err(error_text)?
+        .join("brain")
+        .join(conversation_id);
     let mut state = ParseState::new(path);
     state.id = conversation_id.to_string();
     state.provider = "google".into();
@@ -738,6 +776,7 @@ fn parse_transcript(
     let mut hash = Sha256::new();
     hash.update(
         json!([
+            SOURCE_STAMP_VERSION,
             conversation_id,
             meta.title,
             meta.cwd,
@@ -814,32 +853,56 @@ fn parse_transcript(
         match step_type {
             "USER_INPUT" => {
                 pending_tools.clear();
-                if let Some(raw) = record["content"].as_str()
-                    && !raw.trim().is_empty()
-                {
-                    match extract_user_request(raw) {
-                        Ok(text) if !text.is_empty() => {
-                            outgoing.push(message_value(
-                                "user",
-                                &text,
-                                &time,
-                                "USER_INPUT",
-                                "user_request",
-                                false,
-                            ));
-                        }
-                        Err(_) => {
-                            outgoing.push(message_value(
-                                "system",
-                                raw.trim(),
-                                &time,
-                                "USER_INPUT",
-                                "context",
-                                true,
-                            ));
-                        }
-                        _ => {}
+                let raw = record["content"].as_str().unwrap_or_default();
+                let text = match extract_user_request(raw) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        outgoing.push(message_value(
+                            "system",
+                            raw.trim(),
+                            &time,
+                            "USER_INPUT",
+                            "context",
+                            true,
+                        ));
+                        String::new()
                     }
+                };
+                let mut image_media = record["media"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter_map(|(index, media)| image_uri(media).map(|uri| (index, uri)))
+                    .peekable();
+                if !text.is_empty() || image_media.peek().is_some() {
+                    let mut images = image_media
+                        .filter_map(|(index, uri)| {
+                            image_path(uri, &session_dir).ok().map(|_| index)
+                        })
+                        .take(super::attachment::MAX_IMAGE_ATTACHMENTS)
+                        .peekable();
+                    let has_preview = images.peek().is_some();
+                    let text = if text.is_empty() && !has_preview {
+                        "[image]"
+                    } else {
+                        &text
+                    };
+                    let mut message =
+                        message_value("user", text, &time, "USER_INPUT", "user_request", false);
+                    if detail && has_preview {
+                        message["attachments"] = Value::Array(
+                            images
+                                .map(|index| json!({"kind": "image", "locator": {"media_index": index}}))
+                                .collect(),
+                        );
+                        attach_attachment_locator(
+                            &mut message,
+                            index + 1,
+                            &json_fingerprint(&record),
+                        );
+                    }
+                    outgoing.push(message);
                 }
             }
             "PLANNER_RESPONSE" => {
@@ -1352,6 +1415,44 @@ pub(super) fn parse_detail(source: &Source, locator: &DetailLocator) -> Result<V
     visit_detail(source, locator, &mut |_| {})
 }
 
+pub(super) fn read_attachment(locator: &DetailLocator, request: &Value) -> Result<Value, String> {
+    let invalid = || "图片定位信息无效".to_string();
+    let line_number = request["line_number"]
+        .as_u64()
+        .filter(|line| *line > 0)
+        .ok_or_else(invalid)?;
+    let media_index = request["media_index"]
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok())
+        .ok_or_else(invalid)?;
+    let fingerprint = request["record_fingerprint"].as_str().ok_or_else(invalid)?;
+    let transcript = locator
+        .transcript_path
+        .as_deref()
+        .ok_or("历史会话没有图片转录")?;
+    validate_within_root(&locator.root, transcript)?;
+    if !fs::symlink_metadata(transcript).is_ok_and(|metadata| metadata.is_file()) {
+        return Err("图片所在转录不可读".into());
+    }
+    let line = super::attachment::read_line(transcript, line_number)?;
+    let record: Value = serde_json::from_str(&line).map_err(error_text)?;
+    if json_fingerprint(&record) != fingerprint {
+        return Err("会话内容已变化，请刷新后重试".into());
+    }
+    if record["type"] != "USER_INPUT" {
+        return Err(invalid());
+    }
+    let uri = record["media"]
+        .get(media_index)
+        .and_then(image_uri)
+        .ok_or_else(invalid)?;
+    let root = std::path::absolute(&locator.root).map_err(error_text)?;
+    let session_dir = root.join("brain").join(&locator.conversation_id);
+    let path = image_path(uri, &session_dir)?;
+    validate_within_root(&root, &path)?;
+    super::attachment::image_value_from_path(&path, super::attachment::MAX_IMAGE_BYTES, None)
+}
+
 pub(super) fn visit_detail(
     source: &Source,
     locator: &DetailLocator,
@@ -1555,6 +1656,136 @@ mod tests {
                 .any(|m| m["tool_name"] == "read_file" && m["tool_kind"] == "tool_result")
         );
         assert_eq!(detail["truncation"]["parse_errors"], 1);
+    }
+
+    #[test]
+    fn 转录图片可按需读取且限制在所属会话内() {
+        let dir = tempdir().unwrap();
+        let root = std::path::absolute(dir.path()).unwrap();
+        let session_dir = root.join("brain").join("images");
+        let logs = session_dir.join(".system_generated").join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join(TRANSCRIPT_COMPACT);
+        let image = session_dir.join("image.jpg");
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+        fs::write(&image, gif).unwrap();
+        let foreign = root.join("brain").join("other.gif");
+        fs::write(&foreign, gif).unwrap();
+        let image_uri = url::Url::from_file_path(&image).unwrap();
+
+        let text_and_images = json!({
+            "type": "USER_INPUT",
+            "content": "<USER_REQUEST>合成图片</USER_REQUEST>",
+            "media": [
+                {"mime_type": "image/jpeg", "uri": image},
+                {"mime_type": "audio/wav", "uri": image},
+                {"mime_type": "image/gif", "uri": image_uri.as_str()},
+            ],
+        });
+        let image_only = json!({
+            "type": "USER_INPUT",
+            "content": "<USER_REQUEST> </USER_REQUEST>",
+            "media": [{"mime_type": "image/jpeg", "uri": image}],
+        });
+        let remote_only = json!({
+            "type": "USER_INPUT",
+            "media": [{"mime_type": "image/gif", "uri": "https://example.invalid/image.gif"}],
+        });
+        let crowded = json!({
+            "type": "USER_INPUT",
+            "content": "多张图片",
+            "media": std::iter::once(json!({"mime_type": "image/gif", "uri": foreign}))
+                .chain(std::iter::repeat_n(
+                    json!({"mime_type": "image/gif", "uri": image}),
+                    super::super::attachment::MAX_IMAGE_ATTACHMENTS + 1,
+                )).collect::<Vec<_>>(),
+        });
+        fs::write(
+            &transcript,
+            format!("{text_and_images}\n{image_only}\n{remote_only}\n{crowded}\n"),
+        )
+        .unwrap();
+        let source = antigravity_source(root);
+        let parsed = parse_source(&source, &IndexCache::disabled()).unwrap();
+        let session = parsed.sessions.into_iter().next().unwrap();
+        assert_eq!(session.summary["message_count"], 4);
+        let locator = session.detail_locator;
+        let key = "antigravity:images";
+        let mut store = SessionStore::with_index(&Default::default(), IndexCache::disabled());
+        store.records.insert(
+            key.into(),
+            crate::sessions::StoredSession {
+                summary: session.summary,
+                search_text: session.search_text,
+                source,
+                path: session.path,
+                detail_locator: Some(crate::sessions::DetailLocator::Antigravity(locator.clone())),
+            },
+        );
+        let detail = store.detail(key).unwrap();
+        let messages = detail["conversation_messages"].as_array().unwrap();
+        assert_eq!(messages[0]["text"], "合成图片");
+        assert_eq!(messages[0]["attachments"].as_array().unwrap().len(), 2);
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[1]["text"], "");
+        assert_eq!(messages[1]["attachments"].as_array().unwrap().len(), 1);
+        assert_eq!(messages[2]["text"], "[image]");
+        assert!(messages[2]["attachments"].is_null());
+        let crowded = messages[3]["attachments"].as_array().unwrap();
+        assert_eq!(
+            crowded.len(),
+            super::super::attachment::MAX_IMAGE_ATTACHMENTS
+        );
+        assert_eq!(crowded[0]["locator"]["media_index"], 1);
+        for attachment in messages
+            .iter()
+            .flat_map(|message| message["attachments"].as_array().into_iter().flatten())
+        {
+            let result = store.read_attachment(key, &attachment["locator"]).unwrap();
+            assert_eq!(result["media_type"], "image/gif");
+            assert_eq!(result["bytes"], gif.len());
+            assert!(
+                result["data_url"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("data:image/gif;base64,")
+            );
+        }
+        let request = &messages[0]["attachments"][0]["locator"];
+        assert_eq!(request["line_number"], 1);
+        assert_eq!(request["media_index"], 0);
+        assert!(request["uri"].is_null());
+        assert_eq!(messages[0]["attachments"][1]["locator"]["media_index"], 2);
+
+        let check_uri = |uri: &Path, error: &str| {
+            let mut record = text_and_images.clone();
+            record["media"][0]["uri"] = json!(uri);
+            fs::write(&transcript, record.to_string()).unwrap();
+            assert!(
+                read_attachment(&locator, request)
+                    .unwrap_err()
+                    .contains("会话内容已变化")
+            );
+            let mut fresh = request.clone();
+            fresh["record_fingerprint"] = json!(json_fingerprint(&record));
+            assert!(
+                read_attachment(&locator, &fresh)
+                    .unwrap_err()
+                    .contains(error)
+            );
+        };
+        check_uri(&foreign, "图片路径超出会话目录");
+        check_uri(&session_dir.join("../other.gif"), "会话路径无效");
+        check_uri(
+            Path::new("https://example.invalid/image.gif"),
+            "仅支持本地图片文件",
+        );
+        #[cfg(unix)]
+        {
+            let link = session_dir.join("link.gif");
+            std::os::unix::fs::symlink(&foreign, &link).unwrap();
+            check_uri(&link, "不能包含符号链接");
+        }
     }
 
     #[test]

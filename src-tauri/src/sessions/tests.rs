@@ -1,5 +1,8 @@
 use std::io::Write;
 
+pub(super) const TEST_IMAGE: &str = "data:image/png;base64,iVBORw0KGgo=";
+pub(super) const TEST_IMAGE_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n";
+
 #[test]
 fn minimax_code会话从展示库进入列表搜索详情和导出() {
     let directory = tempdir().unwrap();
@@ -45,9 +48,18 @@ fn minimax_code会话从展示库进入列表搜索详情和导出() {
         )
         .unwrap();
     };
+    let assets = directory.path().join("v2/assets");
+    std::fs::create_dir(&assets).unwrap();
+    let asset = assets.join("fixture.png");
+    std::fs::write(&asset, TEST_IMAGE_BYTES).unwrap();
     insert_message(
         "sample",
-        json!({"msg_id":"u1","role":"user","msg_content":"检查项目"}),
+        json!({
+            "msg_id":"u1","role":"user","msg_content":"检查项目","attachments":[
+                {"type":"image","mime_type":"image/png","data_url":TEST_IMAGE},
+                {"meta":{"attachmentType":"image","mimeType":"image/png"},"local":{"filePath":asset,"assetId":"asset-1"}}
+            ]
+        }),
     );
     insert_message(
         "sample",
@@ -117,6 +129,16 @@ fn minimax_code会话从展示库进入列表搜索详情和导出() {
     assert_eq!(messages[4]["text"], "sample-tool-error");
     assert_eq!(messages[4]["is_error"], true);
     assert_eq!(detail["raw_events"][1]["payload"]["msg_id"], "a1");
+    assert_eq!(messages[0]["attachments"].as_array().unwrap().len(), 2);
+    for attachment in messages[0]["attachments"].as_array().unwrap() {
+        assert_eq!(
+            store.read_attachment(key, &attachment["locator"]).unwrap()["data_url"],
+            TEST_IMAGE
+        );
+    }
+    let mut foreign = messages[0]["attachments"][0]["locator"].clone();
+    foreign["row_id"] = json!(2);
+    assert!(store.read_attachment(key, &foreign).is_err());
     let message_key = messages[0]["_message_key"].as_str().unwrap();
     assert_eq!(
         store
@@ -219,6 +241,27 @@ fn hermes显示压缩历史并去重且过滤撤回行() {
     assert_eq!(exported.len(), 6);
 
     let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "update messages set content = ?1 where id = 4",
+        [format!(
+            "\x00json:{}",
+            json!({"type":"image_url","image_url":{"url":TEST_IMAGE}})
+        )],
+    )
+    .unwrap();
+    let detail = super::hermes::parse_detail(&source, &session.detail_locator).unwrap();
+    let image = &detail["conversation_messages"][1];
+    assert_eq!(image["text"], "[image]");
+    let request = &image["attachments"][0]["locator"];
+    assert_eq!(
+        super::hermes::read_attachment(&session.detail_locator, request).unwrap()["data_url"],
+        TEST_IMAGE
+    );
+    db.execute("update messages set active = 0 where id = 4", [])
+        .unwrap();
+    assert!(super::hermes::read_attachment(&session.detail_locator, request).is_err());
+    db.execute("update messages set active = 1 where id = 4", [])
+        .unwrap();
     db.execute_batch("alter table messages add column display_identity blob;
         alter table messages add column _compressed_summary integer not null default 0;
         update messages set display_identity = x'12' where id in (10, 13);
@@ -791,7 +834,12 @@ fn vscode_copilot迁移后选择新副本且删除后回退() {
     let write = |path: &PathBuf, text: &str, time: i64| {
         std::fs::write(path, json!({
             "kind":0, "v":{"version":3,"sessionId":"review","creationDate":1760514473246_i64,
-                "requests":[{"requestId":"r","message":{"text":text,"parts":[]},"timestamp":time,"response":[{"value":"合成回复"}]}]}
+                "requests":[{"requestId":"r","message":{"text":text,"parts":[]},"timestamp":time,
+                    "variableData":{"variables":[
+                        {"kind":"image","mimeType":"image/png","value":{"$base64":"iVBORw0KGgo="}},
+                        {"kind":"file","imageMimeType":"image/png","imageData":{"$base64":"iVBORw0KGgo="}}
+                    ]},
+                    "response":[{"value":"合成回复"}]}]}
         }).to_string()).unwrap();
     };
     write(&old, "空窗口旧问题", 1760514475000);
@@ -819,6 +867,17 @@ fn vscode_copilot迁移后选择新副本且删除后回退() {
     );
     assert_eq!(store.records[key].summary["cwd"], "/synthetic/repo");
     assert!(store.records[key].search_text.contains("迁移后的新问题"));
+    let detail = store.detail(key).unwrap();
+    let images = detail["conversation_messages"][0]["attachments"]
+        .as_array()
+        .unwrap();
+    assert_eq!(images.len(), 2);
+    for image in images {
+        assert_eq!(
+            store.read_attachment(key, &image["locator"]).unwrap()["data_url"],
+            TEST_IMAGE
+        );
+    }
     store.warm_from_cache();
     assert_eq!(store.records[key].path, newer);
     std::fs::write(&metadata, r#"{"folder":"file:///synthetic/renamed-repo"}"#).unwrap();
@@ -829,6 +888,7 @@ fn vscode_copilot迁移后选择新副本且删除后回退() {
     std::fs::remove_file(&newer).unwrap();
     assert!(store.refresh_paths(&BTreeSet::from([newer])).unwrap());
     assert_eq!(store.records[key].path, old);
+    assert!(store.read_attachment(key, &images[0]["locator"]).is_err());
 }
 
 #[test]
@@ -4071,7 +4131,11 @@ fn claude_modern_and_legacy_sessions_are_scanned_together() {
             "sessionId": "legacy",
             "prompt": "legacy",
             "cwd": "/legacy",
-            "startedAt": 1_766_016_000_000_i64
+            "startedAt": 1_766_016_000_000_i64,
+            "entries":[{"type":"user","message":{"role":"user","content":[
+                {"type":"text","text":"legacy"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}
+            ]}}]
         })
         .to_string(),
     )
@@ -4125,6 +4189,12 @@ fn claude_modern_and_legacy_sessions_are_scanned_together() {
     assert!(store.records.contains_key("claude_code:modern"));
     assert!(store.records.contains_key("claude_code:legacy"));
     assert_eq!(store.records.len(), 2);
+    let detail = store.detail("claude_code:legacy").unwrap();
+    let image = &detail["conversation_messages"][1]["attachments"][0]["locator"];
+    assert_eq!(
+        store.read_attachment("claude_code:legacy", image).unwrap()["data_url"],
+        TEST_IMAGE
+    );
     assert_eq!(
         store.records["claude_code:modern"].path,
         projects_root.join("modern.jsonl")
@@ -4359,7 +4429,7 @@ fn grok展示回放接入搜索刷新并保持只读() {
         xai(json!({"sessionUpdate":"turn_completed","prompt_id":"p1","stop_reason":"end_turn"})),
         acp(chunk("agent_message_chunk", "新的回复")),
         acp(
-            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"image","data":"unused","mimeType":"image/png"}}),
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"image","uri":"fixture.png","mimeType":"image/png"}}),
         ),
         xai(
             json!({"sessionUpdate":"compaction_checkpoint","checkpoint_id":"c1","prompt_index_at_compaction":2}),
@@ -4372,6 +4442,7 @@ fn grok展示回放接入搜索刷新并保持只读() {
         .join("\n");
     let path = session.join("updates.jsonl");
     std::fs::write(&path, &wire).unwrap();
+    std::fs::write(session.join("fixture.png"), TEST_IMAGE_BYTES).unwrap();
     // 模型上下文不作为第二份会话，子代理仍在正常会话目录内。
     std::fs::write(session.join("chat_history.jsonl"), "不应读取").unwrap();
     let child = session.parent().unwrap().join("grok-child");
@@ -4413,6 +4484,15 @@ fn grok展示回放接入搜索刷新并保持只读() {
             .any(|m| m["text"] == "后台上下文" && m["synthetic_context"] == true)
     );
     assert!(messages.iter().any(|m| m["text"] == "新的回复[image]"));
+    let image_message = messages
+        .iter()
+        .find(|m| m["text"] == "新的回复[image]")
+        .unwrap();
+    let image = &image_message["attachments"][0]["locator"];
+    assert_eq!(
+        store.read_attachment("grok:grok-main", image).unwrap()["data_url"],
+        TEST_IMAGE
+    );
     assert!(
         !messages
             .iter()
@@ -4459,6 +4539,9 @@ fn grok展示回放接入搜索刷新并保持只读() {
     assert_eq!(refreshed["summary"]["title"], "改名后的 Grok");
     assert_eq!(refreshed["summary"]["cwd"], "/work/moved");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), wire);
+    let rewind = xai(json!({"sessionUpdate":"rewind_marker","target_prompt_index":1}));
+    std::fs::write(&path, format!("{wire}\n{rewind}\n")).unwrap();
+    assert!(store.read_attachment("grok:grok-main", image).is_err());
 }
 
 #[test]
@@ -4801,6 +4884,181 @@ fn 图片附件只保留定位信息并按需读取() {
         super::attachment::read_image_with_limit(record, locator, 2)
             .unwrap_err()
             .contains("上限")
+    );
+}
+
+#[test]
+fn codex_新版图片回放可读取且撤回后定位失效() {
+    let directory = tempdir().unwrap();
+    let root = directory.path();
+    let path = root.join("images.jsonl");
+    let project = tempdir().unwrap();
+    std::fs::write(project.path().join("fixture.png"), TEST_IMAGE_BYTES).unwrap();
+    let cwd = project.path().to_path_buf();
+    #[cfg(unix)]
+    let cwd = {
+        let alias = root.join("project-alias");
+        std::os::unix::fs::symlink(&cwd, &alias).unwrap();
+        alias
+    };
+    let records = [
+        json!({"type":"session_meta","payload":{"id":"v2-images","cwd":cwd}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "type":"UserMessage","id":"u1","content":[{"type":"text","text":"图片问题"},
+                {"type":"local_image","path":"fixture.png"},{"type":"image","image_url":TEST_IMAGE}]
+        }}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"图片问题"},{"type":"input_image","image_url":TEST_IMAGE},
+            {"type":"input_image","image_url":TEST_IMAGE}
+        ]}}),
+    ];
+    let wire = records
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&path, &wire).unwrap();
+    let mut store = SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: codex_roots_config(&[root.to_path_buf()]),
+        index_cache: crate::cache::IndexCache::disabled(),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    let key = "codex:v2-images";
+    store.refresh().unwrap();
+    let detail = store.detail(key).unwrap();
+    let messages = detail["conversation_messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    let images = messages[0]["attachments"].as_array().unwrap();
+    assert_eq!(images.len(), 2);
+    for image in images {
+        assert_eq!(
+            store.read_attachment(key, &image["locator"]).unwrap()["data_url"],
+            TEST_IMAGE
+        );
+    }
+    let rewind = json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}});
+    std::fs::write(&path, format!("{wire}\n{rewind}\n")).unwrap();
+    assert!(store.read_attachment(key, &images[0]["locator"]).is_err());
+}
+
+#[test]
+fn 文件图片只接受范围内的普通文件() {
+    use super::attachment::LocalImageRoot::Storage;
+    use super::attachment::read_local_image;
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("gallery");
+    std::fs::create_dir(&root).unwrap();
+    let outside = directory.path().join("outside.png");
+    std::fs::write(&outside, TEST_IMAGE_BYTES).unwrap();
+    let inside = root.join("inside.png");
+    std::fs::write(&inside, TEST_IMAGE_BYTES).unwrap();
+    let missing = directory.path().join("missing");
+    let storage = [Storage(&root)];
+    assert_eq!(
+        read_local_image("inside.png", &[Storage(&missing), Storage(&root)], 32).unwrap()["data_url"],
+        TEST_IMAGE,
+    );
+    assert!(read_local_image("inside.png", &storage, 4).is_err());
+    assert!(read_local_image("../outside.png", &storage, 32).is_err());
+    assert!(read_local_image(outside.to_str().unwrap(), &storage, 32).is_err());
+    assert!(read_local_image("https://example.com/inside.png", &storage, 32).is_err());
+    let uri = url::Url::from_file_path(&root).unwrap();
+    assert!(read_local_image(&format!("{uri}/%2e%2e/gallery/inside.png"), &storage, 32).is_err());
+    #[cfg(unix)]
+    {
+        use super::attachment::LocalImageRoot::Project;
+        std::os::unix::fs::symlink(&outside, root.join("link.png")).unwrap();
+        assert!(read_local_image("link.png", &storage, 32).is_err());
+        let alias = directory.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        assert!(read_local_image("inside.png", &[Storage(&alias)], 32).is_err());
+        let alias_image = alias.join("inside.png");
+        let real_image = inside.canonicalize().unwrap();
+        for name in [alias_image.as_path(), real_image.as_path()] {
+            assert_eq!(
+                read_local_image(name.to_str().unwrap(), &[Project(&alias)], 32).unwrap()["data_url"],
+                TEST_IMAGE,
+            );
+        }
+        assert!(read_local_image("link.png", &[Project(&alias)], 32).is_err());
+        let dangling = directory.path().join("dangling");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        for first in [Project(&dangling), Storage(&alias)] {
+            assert_eq!(
+                read_local_image("inside.png", &[first, Storage(&root)], 32).unwrap()["data_url"],
+                TEST_IMAGE,
+            );
+        }
+    }
+}
+
+#[test]
+fn copilot_cli_读取同会话图片资产与工具图片() {
+    let directory = tempdir().unwrap();
+    let folder = directory.path().join("session-state/fixture");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("events.jsonl");
+    let lines = [
+        json!({"type":"session.start","data":{"sessionId":"fixture"}}),
+        json!({"type":"session.binary_asset","data":{"type":"image","assetId":"fixture-image",
+            "mimeType":"image/png","byteLength":8,"data":"iVBORw0KGgo="}}),
+        json!({"type":"user.message","data":{"content":"","attachments":[
+            {"type":"blob","mimeType":"image/png","assetId":"fixture-image","byteLength":8}
+        ]}}),
+        json!({"type":"tool.execution_complete","data":{"success":true,"toolCallId":"fixture-call",
+            "result":{"content":"工具截图","contents":[{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}]}}}),
+    ];
+    let write = |records: &[Value]| {
+        std::fs::write(
+            &path,
+            records
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+    };
+    write(&lines);
+    let mut config = codex_roots_config(&[]);
+    config.copilot = Some(vec![
+        folder.parent().unwrap().to_string_lossy().into_owned(),
+    ]);
+    let mut store = SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: config,
+        index_cache: crate::cache::IndexCache::disabled(),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    store.refresh().unwrap();
+    let key = "copilot:fixture";
+    let detail = store.detail(key).unwrap();
+    let messages = detail["conversation_messages"].as_array().unwrap();
+    assert_eq!(messages[0]["text"], "[image]");
+    assert_eq!(messages[1]["text"], "工具截图");
+    for message in messages {
+        assert_eq!(
+            store
+                .read_attachment(key, &message["attachments"][0]["locator"])
+                .unwrap()["data_url"],
+            TEST_IMAGE
+        );
+    }
+    assert!(!super::search_text_from_detail(&detail).contains("iVBORw0K"));
+    let mut replaced = lines;
+    replaced[1]["data"]["byteLength"] = json!(10);
+    write(&replaced);
+    assert!(
+        store
+            .read_attachment(key, &messages[0]["attachments"][0]["locator"])
+            .is_err()
     );
 }
 

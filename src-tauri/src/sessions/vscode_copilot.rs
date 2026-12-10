@@ -28,6 +28,7 @@ use std::{
 use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 
+use super::attachment::{self, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_BYTES};
 use super::{
     DETAIL_EVENT_LIMIT, DETAIL_MESSAGE_LIMIT, HeadTail, ParseState, SEARCH_TEXT_LIMIT, Source,
     append_limited, attach_message_key, compact_title, error_text, extract_text, message_value,
@@ -575,6 +576,18 @@ fn request_timestamp(request: &Value, fallback: &str) -> String {
     }
 }
 
+fn attached_image(entry: &Value) -> Option<(&str, Option<&str>)> {
+    if entry["kind"] == "image"
+        && let Some(data) = entry["value"]["$base64"].as_str()
+    {
+        return Some((data, entry["mimeType"].as_str()));
+    }
+    Some((
+        entry["imageData"]["$base64"].as_str()?,
+        entry["imageMimeType"].as_str(),
+    ))
+}
+
 fn request_messages(request: &Value, fallback_ts: &str) -> Vec<Value> {
     let timestamp = request_timestamp(request, fallback_ts);
     let mut messages = Vec::new();
@@ -582,15 +595,33 @@ fn request_messages(request: &Value, fallback_ts: &str) -> Vec<Value> {
         .as_str()
         .map(str::to_string)
         .or_else(|| markdown_text(&request["message"]));
-    if let Some(text) = user_text.filter(|text| !text.trim().is_empty()) {
-        messages.push(message_value(
+    let images: Vec<_> = request["variableData"]["variables"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, entry)| attached_image(entry).is_some())
+        .take(MAX_IMAGE_ATTACHMENTS)
+        .map(|(index, _)| json!({"kind": "image", "locator": {"image_index": index}}))
+        .collect();
+    let user_text = user_text.unwrap_or_default();
+    if !user_text.trim().is_empty() || !images.is_empty() {
+        let mut message = message_value(
             "user",
-            &text,
+            if user_text.trim().is_empty() {
+                "[image]"
+            } else {
+                &user_text
+            },
             &timestamp,
             "chat_request",
             "user",
             false,
-        ));
+        );
+        if !images.is_empty() {
+            message["attachments"] = Value::Array(images);
+        }
+        messages.push(message);
     }
     messages.extend(response_messages(&request["response"], &timestamp));
     if let Some(error) = request["result"]["errorDetails"]["message"]
@@ -610,6 +641,25 @@ fn request_messages(request: &Value, fallback_ts: &str) -> Vec<Value> {
         messages.push(value);
     }
     messages
+}
+
+pub(super) fn read_attachment(path: &Path, request: &Value) -> Result<Value, String> {
+    let doc = read_document(path)?;
+    let index = |key| {
+        request[key]
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or(attachment::INVALID_LOCATOR)
+    };
+    let record = doc["requests"]
+        .get(index("request_index")?)
+        .ok_or(attachment::STALE_LOCATOR)?;
+    attachment::verify_record(record, request)?;
+    let (data, mime) = record["variableData"]["variables"]
+        .get(index("image_index")?)
+        .and_then(attached_image)
+        .ok_or(attachment::INVALID_LOCATOR)?;
+    attachment::image_value_from_data(data, mime, MAX_IMAGE_BYTES)
 }
 
 fn build_state(path: &Path, doc: &Value, cwd: &str) -> ParseState {
@@ -709,6 +759,11 @@ pub(super) fn visit_detail(
             .into_iter()
             .enumerate()
         {
+            attachment::bind_record(
+                &mut message,
+                &json!({"request_index": request_index}),
+                request,
+            );
             attach_message_key(
                 &mut message,
                 json!({

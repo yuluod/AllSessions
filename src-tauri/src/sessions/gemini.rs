@@ -6,6 +6,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use serde::de::{DeserializeSeed, Deserializer, SeqAccess, Visitor};
@@ -13,6 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
+use super::attachment::{self, FileVersion, MAX_IMAGE_BYTES};
 use super::{
     DETAIL_EVENT_LIMIT, DETAIL_MESSAGE_LIMIT, DETAIL_TEXT_LIMIT, HeadTail, ParseState,
     SEARCH_TEXT_LIMIT, Source, append_limited, attach_message_delete_ref, attach_message_key,
@@ -624,6 +626,52 @@ fn chat_display_text(record: &Value) -> String {
         .unwrap_or_default()
 }
 
+fn chat_images(record: &Value) -> Vec<Value> {
+    let mut images = Vec::new();
+    let mut seen = Vec::new();
+    for key in ["displayContent", "content"] {
+        let Some(Value::Array(attachments)) = super::image_attachments(&record[key], &[json!(key)])
+        else {
+            continue;
+        };
+        for image in attachments {
+            let Ok(block) = attachment::value_at_path(record, &image["locator"]["path"]) else {
+                continue;
+            };
+            if !seen.contains(&block) {
+                seen.push(block);
+                images.push(image);
+            }
+            if images.len() == attachment::MAX_IMAGE_ATTACHMENTS {
+                return images;
+            }
+        }
+    }
+    images
+}
+
+fn chat_tool_images(result: &Value, index: usize) -> Vec<Value> {
+    let root = [json!("toolCalls"), json!(index), json!("result")];
+    let mut images = match super::image_attachments(result, &root) {
+        Some(Value::Array(images)) => images,
+        _ => Vec::new(),
+    };
+    for (index, part) in result.as_array().into_iter().flatten().enumerate() {
+        let remaining = attachment::MAX_IMAGE_ATTACHMENTS - images.len();
+        if remaining == 0 {
+            break;
+        }
+        let mut path = root.to_vec();
+        path.extend([json!(index), json!("functionResponse"), json!("parts")]);
+        if let Some(Value::Array(nested_images)) =
+            super::image_attachments(&part["functionResponse"]["parts"], &path)
+        {
+            images.extend(nested_images.into_iter().take(remaining));
+        }
+    }
+    images
+}
+
 /// 单条 chats 消息记录 → 归一化消息。thoughts 映射为合成的 assistant 思考
 /// 消息，toolCalls 连同 result 映射为 tool 调用与结果，与 Claude 转录的
 /// `tool_use`/`tool_result` 形状保持一致。
@@ -668,21 +716,32 @@ fn chat_message_values(record: &Value) -> Vec<Value> {
         _ => "system",
     };
     let text = chat_display_text(record);
-    if !text.trim().is_empty() {
-        messages.push(message_value(
+    let images = chat_images(record);
+    if !text.trim().is_empty() || !images.is_empty() {
+        let mut message = message_value(
             role,
-            &text,
+            if text.trim().is_empty() {
+                "[image]"
+            } else {
+                &text
+            },
             timestamp,
             "chat",
             record_type,
             false,
-        ));
+        );
+        if !images.is_empty() {
+            message["attachments"] = Value::Array(images);
+        }
+        messages.push(message);
     }
-    for call in record
+    for (index, call) in record
         .get("toolCalls")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default()
+        .iter()
+        .enumerate()
     {
         let name = call
             .get("name")
@@ -706,14 +765,19 @@ fn chat_message_values(record: &Value) -> Vec<Value> {
         }
         messages.push(value);
         if let Some(result) = call.get("result").filter(|value| !value.is_null()) {
+            let images = chat_tool_images(result, index);
             let text = chat_part_text(result)
                 .or_else(|| extract_text(result))
+                .or_else(|| (!images.is_empty()).then(|| "[image]".into()))
                 .unwrap_or_else(|| serde_json::to_string(result).unwrap_or_default());
             let mut value = message_value("tool", &text, timestamp, "chat", "tool_result", false);
             value["tool_name"] = Value::String(name.into());
             value["tool_kind"] = Value::String("tool_result".into());
             if !id.is_empty() {
                 value["tool_call_id"] = Value::String(id.into());
+            }
+            if !images.is_empty() {
+                value["attachments"] = Value::Array(images);
             }
             messages.push(value);
         }
@@ -1182,6 +1246,63 @@ fn replay_chat_conversation(locator: &DetailLocator) -> Result<ReplayedChat, Str
     Ok(chat)
 }
 
+struct AttachmentReplay {
+    paths: Vec<PathBuf>,
+    versions: Vec<FileVersion>,
+    chat: Arc<ReplayedChat>,
+}
+
+// 只保留最近一次回放，并让同一批并发图片请求共享回放结果。
+static ATTACHMENT_REPLAY: Mutex<Option<AttachmentReplay>> = Mutex::new(None);
+
+fn cached_attachment_chat(
+    locator: &DetailLocator,
+    cache: &Mutex<Option<AttachmentReplay>>,
+) -> Result<Arc<ReplayedChat>, String> {
+    let mut cache = cache.lock().map_err(error_text)?;
+    crate::request_control::check()?;
+    let versions = || {
+        locator
+            .chat_paths
+            .iter()
+            .map(|path| FileVersion::read(path))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let before = versions()?;
+    if let Some(entry) = cache.as_ref()
+        && entry.chat.session_id == locator.session_id
+        && entry.paths == locator.chat_paths
+        && entry.versions == before
+    {
+        return Ok(Arc::clone(&entry.chat));
+    }
+
+    *cache = None;
+    let chat = Arc::new(replay_chat_conversation(locator)?);
+    if before != versions()? {
+        return Err(attachment::STALE_LOCATOR.into());
+    }
+    *cache = Some(AttachmentReplay {
+        paths: locator.chat_paths.clone(),
+        versions: before,
+        chat: Arc::clone(&chat),
+    });
+    Ok(chat)
+}
+
+pub(super) fn read_attachment(locator: &DetailLocator, request: &Value) -> Result<Value, String> {
+    let id = request["message_id"]
+        .as_str()
+        .ok_or(attachment::INVALID_LOCATOR)?;
+    let chat = cached_attachment_chat(locator, &ATTACHMENT_REPLAY)?;
+    let record = chat
+        .message_ids
+        .get(id)
+        .and_then(|index| chat.messages.get(*index))
+        .ok_or(attachment::STALE_LOCATOR)?;
+    attachment::image_value_from_block(attachment::located_block(record, request)?, MAX_IMAGE_BYTES)
+}
+
 /// chats 消息的统一身份引用：详情与搜索索引必须共用同一路径，
 /// 否则同一消息会得到不同的 `_message_key`，移除与隐藏无法互通。
 fn chat_message_identity(message_id: &str, message_index: usize) -> Value {
@@ -1192,6 +1313,7 @@ fn chat_messages_with_keys(chat: &ReplayedChat, mut handle: impl FnMut(Value)) {
     for record in &chat.messages {
         let message_id = record.get("id").and_then(Value::as_str).unwrap_or_default();
         for (message_index, mut message) in chat_message_values(record).into_iter().enumerate() {
+            attachment::bind_record(&mut message, &json!({"message_id": message_id}), record);
             // chats 消息暂不支持消息级永久删除，只附加稳定的消息键供搜索与隐藏使用。
             attach_message_key(
                 &mut message,
@@ -1527,6 +1649,7 @@ fn parse_chat_detail(source: &Source, locator: &DetailLocator) -> Result<Value, 
     for (index, record) in chat.messages.iter().enumerate() {
         for (message_index, mut message) in chat_message_values(record).into_iter().enumerate() {
             let message_id = record.get("id").and_then(Value::as_str).unwrap_or_default();
+            attachment::bind_record(&mut message, &json!({"message_id": message_id}), record);
             attach_message_key(
                 &mut message,
                 chat_message_identity(message_id, message_index),
@@ -2672,10 +2795,13 @@ mod tests {
 
     #[test]
     fn chats_jsonl回放构建会话统计与详情() {
+        use crate::sessions::tests::TEST_IMAGE;
         let directory = tempdir().unwrap();
         let root = directory.path();
+        let path = chat_file(root, "session-2026-01-01T08-00-00-c1abcd12.jsonl");
+        let image = json!({"inlineData":{"mimeType":"image/png","data":"iVBORw0KGgo="}});
         write_chat_lines(
-            &chat_file(root, "session-2026-01-01T08-00-00-c1abcd12.jsonl"),
+            &path,
             &[
                 json!({
                     "sessionId": "c1",
@@ -2688,14 +2814,16 @@ mod tests {
                 json!({"id":"m1","timestamp":"2026-01-01T08:00:01Z","type":"user","content":"第一问"}),
                 json!({"id":"m2","timestamp":"2026-01-01T08:00:02Z","type":"gemini","content":[{"text":"第一次回答"}],"tokens":{"input":100,"output":20,"cached":40,"thoughts":5,"tool":2,"total":167}}),
                 json!({"$rewindTo":"m9"}),
-                json!({"id":"m3","timestamp":"2026-01-01T08:05:00Z","type":"user","content":"重来"}),
+                json!({"id":"m3","timestamp":"2026-01-01T08:05:00Z","type":"user",
+                    "displayContent":"重来","content":[{"text":"重来"},image]}),
                 json!({
                     "id":"m4",
                     "timestamp":"2026-01-01T08:05:05Z",
                     "type":"gemini",
                     "content":"最终回答",
                     "thoughts":[{"subject":"思考","description":"检查一下"}],
-                    "toolCalls":[{"id":"t1","name":"read_file","args":{"path":"a.rs"},"result":"ok"}],
+                    "toolCalls":[{"id":"t1","name":"read_file","args":{"path":"a.rs"},
+                        "result":[{"text":"ok"}, {"functionResponse":{"id":"t1","parts":[image]}}]}],
                     "tokens":{"input":50,"output":10,"cached":10,"thoughts":0,"tool":0,"total":70}
                 }),
             ],
@@ -2729,12 +2857,55 @@ mod tests {
         assert_eq!(messages[3]["tool_kind"], "tool_call");
         assert_eq!(messages[4]["tool_kind"], "tool_result");
         assert_eq!(messages[4]["tool_call_id"], "t1");
+        let replay_cache = super::Mutex::new(None);
+        let replay = std::thread::scope(|scope| {
+            let requests: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        super::cached_attachment_chat(&session.detail_locator, &replay_cache)
+                            .unwrap()
+                    })
+                })
+                .collect();
+            let mut replays = requests.into_iter().map(|request| request.join().unwrap());
+            let first = replays.next().unwrap();
+            assert!(replays.all(|replay| super::Arc::ptr_eq(&first, &replay)));
+            first
+        });
+        for message in [&messages[0], &messages[4]] {
+            assert_eq!(
+                super::read_attachment(
+                    &session.detail_locator,
+                    &message["attachments"][0]["locator"]
+                )
+                .unwrap()["data_url"],
+                TEST_IMAGE
+            );
+        }
         assert_eq!(detail["raw_events"].as_array().unwrap().len(), 2);
         assert_eq!(
             detail["summary"]["file_path"],
             chat_file(root, "session-2026-01-01T08-00-00-c1abcd12.jsonl")
                 .to_string_lossy()
                 .as_ref()
+        );
+        use std::io::Write;
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(path).unwrap(),
+            "{}",
+            json!({"$rewindTo":"missing"}),
+        )
+        .unwrap();
+        let updated =
+            super::cached_attachment_chat(&session.detail_locator, &replay_cache).unwrap();
+        assert!(!super::Arc::ptr_eq(&replay, &updated));
+        assert!(updated.message_ids.is_empty());
+        assert!(
+            super::read_attachment(
+                &session.detail_locator,
+                &messages[0]["attachments"][0]["locator"]
+            )
+            .is_err()
         );
     }
 

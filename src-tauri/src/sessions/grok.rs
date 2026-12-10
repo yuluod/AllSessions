@@ -5,11 +5,18 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use serde_json::{Value, json};
 use walkdir::WalkDir;
 
+#[cfg(test)]
+thread_local! {
+    static REPLAY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+use super::attachment::{self, FileVersion, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_BYTES};
 use super::{
     DETAIL_EVENT_LIMIT, DETAIL_MESSAGE_LIMIT, HeadTail, ParseState, Source, append_limited,
     attach_message_key, compact_title, error_text, message_value, mixed_stamp, summary_search_text,
@@ -111,7 +118,7 @@ fn timestamp(record: &Value) -> String {
 #[derive(Clone, Copy)]
 struct RecordRef {
     offset: u64,
-    line: usize,
+    line: u64,
 }
 
 #[derive(Default)]
@@ -156,7 +163,7 @@ fn read_record(reader: &mut BufReader<File>, reference: RecordRef) -> Result<Val
 fn content_text(content: &Value) -> String {
     match content["type"].as_str().unwrap_or_default() {
         "text" => content["text"].as_str().unwrap_or_default().into(),
-        "image" => "[image]".into(),
+        "image" | "image_url" => "[image]".into(),
         "audio" => "[audio]".into(),
         "resource_link" => format!("[file] {}", content["uri"].as_str().unwrap_or_default()),
         "resource" => content["resource"]["text"]
@@ -205,17 +212,148 @@ fn value_text(value: &Value) -> String {
     }
 }
 
-fn entry_messages(reader: &mut BufReader<File>, entry: &Entry) -> Result<Vec<Value>, String> {
+fn image_uri(block: &Value) -> Option<&str> {
+    block["uri"]
+        .as_str()
+        .or_else(|| block["url"].as_str())
+        .or_else(|| block["image_url"]["url"].as_str())
+        .or_else(|| block["image_url"].as_str())
+}
+
+fn image_block(block: &Value) -> bool {
+    matches!(block["type"].as_str(), Some("image" | "image_url"))
+        && (block["data"].is_string() || image_uri(block).is_some())
+}
+
+struct AttachmentIndex {
+    path: PathBuf,
+    version: FileVersion,
+    locations: HashMap<Value, RecordRef>,
+}
+
+// 并发图片请求共享最近一个会话的有效定位，不保留正文或图片数据。
+static ATTACHMENT_INDEX: Mutex<Option<Arc<AttachmentIndex>>> = Mutex::new(None);
+
+fn attachment_index(
+    path: &Path,
+    reader: &mut BufReader<File>,
+    version: FileVersion,
+    cache: &Mutex<Option<Arc<AttachmentIndex>>>,
+) -> Result<Arc<AttachmentIndex>, String> {
+    let mut cache = cache.lock().map_err(error_text)?;
+    crate::request_control::check()?;
+    if let Some(index) = cache.as_ref()
+        && index.path == path
+        && index.version == version
+    {
+        return Ok(Arc::clone(index));
+    }
+
+    let entries = replay_entries(reader, |_, _, _, _| {})?;
+    let mut locations = HashMap::new();
+    for entry in &entries {
+        crate::request_control::check()?;
+        for message in entry_messages(reader, entry, true)? {
+            for image in message["attachments"].as_array().into_iter().flatten() {
+                let locator = &image["locator"];
+                let line = attachment::line_number(locator)?;
+                let index = entry
+                    .records
+                    .binary_search_by_key(&line, |record| record.line)
+                    .map_err(|_| attachment::INVALID_LOCATOR)?;
+                locations.insert(locator.clone(), entry.records[index]);
+            }
+        }
+    }
+    if version != FileVersion::from_metadata(&reader.get_ref().metadata().map_err(error_text)?)? {
+        return Err(attachment::STALE_LOCATOR.into());
+    }
+    let index = Arc::new(AttachmentIndex {
+        path: path.into(),
+        version,
+        locations,
+    });
+    *cache = Some(Arc::clone(&index));
+    Ok(index)
+}
+
+pub(super) fn read_attachment(
+    path: &Path,
+    source: &Source,
+    request: &Value,
+) -> Result<Value, String> {
+    read_cached_attachment(path, source, request, &ATTACHMENT_INDEX)
+}
+
+fn read_cached_attachment(
+    path: &Path,
+    source: &Source,
+    request: &Value,
+    cache: &Mutex<Option<Arc<AttachmentIndex>>>,
+) -> Result<Value, String> {
+    validate_path(path, source)?;
+    let mut reader = BufReader::new(File::open(path).map_err(error_text)?);
+    let version = FileVersion::from_metadata(&reader.get_ref().metadata().map_err(error_text)?)?;
+    let index = attachment_index(path, &mut reader, version, cache)?;
+    let reference = index
+        .locations
+        .get(request)
+        .ok_or(attachment::STALE_LOCATOR)?;
+    let record = read_record(&mut reader, *reference)?;
+    let block = attachment::located_block(&record, request)?;
+    let image = read_image(path, block)?;
+    validate_path(path, source)?;
+    if index.version != FileVersion::read(path)? {
+        return Err(attachment::STALE_LOCATOR.into());
+    }
+    Ok(image)
+}
+
+fn read_image(path: &Path, block: &Value) -> Result<Value, String> {
+    if !image_block(block) {
+        return Err(attachment::INVALID_LOCATOR.into());
+    }
+    if let Some(data) = block["data"].as_str().filter(|data| !data.is_empty()) {
+        return attachment::image_value_from_data(
+            data,
+            block["mimeType"].as_str(),
+            MAX_IMAGE_BYTES,
+        );
+    }
+    let uri = image_uri(block).ok_or(attachment::INVALID_LOCATOR)?;
+    if attachment::is_image_data_url(uri) {
+        return attachment::image_value_from_data(uri, None, MAX_IMAGE_BYTES);
+    }
+    attachment::read_local_image(
+        uri,
+        &[attachment::LocalImageRoot::Storage(
+            path.parent().ok_or(attachment::INVALID_LOCATOR)?,
+        )],
+        MAX_IMAGE_BYTES,
+    )
+}
+
+fn entry_messages(
+    reader: &mut BufReader<File>,
+    entry: &Entry,
+    detail: bool,
+) -> Result<Vec<Value>, String> {
     let mut text = String::new();
     let mut text_chars = 0;
     let mut time = String::new();
     let mut tool = json!({});
+    let mut images = Vec::new();
     for reference in &entry.records {
         let record = read_record(reader, *reference)?;
         if time.is_empty() {
             time = timestamp(&record);
         }
         let update = &params(&record)["update"];
+        let prefix = if record.get("params").is_some() {
+            vec![json!("params"), json!("update"), json!("content")]
+        } else {
+            vec![json!("update"), json!("content")]
+        };
         if entry.tag == "tool_call" {
             // ACP 更新中的字段是替换语义；未携带的字段继续保留。
             for key in [
@@ -231,7 +369,33 @@ fn entry_messages(reader: &mut BufReader<File>, entry: &Entry) -> Result<Vec<Val
                     tool[key] = value.clone();
                 }
             }
+            if detail && let Some(content) = update.get("content") {
+                images = content
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter(|(_, block)| {
+                        block["type"] == "content" && image_block(&block["content"])
+                    })
+                    .take(MAX_IMAGE_ATTACHMENTS)
+                    .map(|(index, _)| {
+                        let mut path = prefix.clone();
+                        path.extend([json!(index), json!("content")]);
+                        attachment::record_attachment(
+                            json!({"path": path, "line_number": reference.line}),
+                            &record,
+                        )
+                    })
+                    .collect();
+            }
         } else {
+            if detail && images.len() < MAX_IMAGE_ATTACHMENTS && image_block(&update["content"]) {
+                images.push(attachment::record_attachment(
+                    json!({"path": prefix, "line_number": reference.line}),
+                    &record,
+                ));
+            }
             let part = content_text(&update["content"]);
             text_chars += part.chars().count();
             // 单条流式消息也可能很大；正文按搜索索引的同一上限收集。
@@ -272,6 +436,9 @@ fn entry_messages(reader: &mut BufReader<File>, entry: &Entry) -> Result<Vec<Val
             result["tool_kind"] = json!("tool_result");
             result["tool_call_id"] = json!(id);
             result["is_error"] = json!(tool["status"] == "failed");
+            if !images.is_empty() {
+                result["attachments"] = Value::Array(images);
+            }
             messages.push(result);
         }
         return Ok(messages);
@@ -288,44 +455,24 @@ fn entry_messages(reader: &mut BufReader<File>, entry: &Entry) -> Result<Vec<Val
                 message["text_truncated"] = json!(true);
                 message["original_text_chars"] = json!(text_chars);
             }
+            if !images.is_empty() {
+                message["attachments"] = Value::Array(images);
+            }
             message
         })
         .into_iter()
         .collect())
 }
 
-fn parse(
-    path: &Path,
-    source: &Source,
-    visitor: &mut dyn FnMut(&Value),
-    detail: bool,
-) -> Result<Value, String> {
-    // 增量监听和详情读取也遵守扫描时不跟随符号链接的边界。
-    validate_path(path, source)?;
-    let meta = metadata(path)?;
-    let mut state = ParseState::new(path);
-    state.id = meta["info"]["id"]
-        .as_str()
-        .or_else(|| path.parent()?.file_name()?.to_str())
-        .unwrap_or("unknown")
-        .into();
-    state.cwd = meta["info"]["cwd"].as_str().unwrap_or_default().into();
-    state.timestamp = meta["created_at"].as_str().unwrap_or_default().into();
-    state.last_timestamp = meta["updated_at"].as_str().unwrap_or_default().into();
-    state.parent_session_id = meta["parent_session_id"]
-        .as_str()
-        .unwrap_or_default()
-        .into();
-    state.hidden = meta["hidden"].as_bool().unwrap_or_else(|| {
-        meta["session_kind"]
-            .as_str()
-            .is_some_and(|kind| kind.starts_with("subagent"))
-    });
-    let mut reader = BufReader::new(File::open(path).map_err(error_text)?);
+fn replay_entries(
+    reader: &mut BufReader<File>,
+    mut visit_event: impl FnMut(&Value, &str, u64, &str),
+) -> Result<Vec<Entry>, String> {
+    #[cfg(test)]
+    REPLAY_COUNT.with(|count| count.set(count.get() + 1));
     let mut live = Vec::new();
     let mut starts = Vec::new();
     let mut runs = UserRuns::default();
-    let mut events = detail.then(|| HeadTail::new(DETAIL_EVENT_LIMIT));
     let mut offset = 0;
     let mut line_number = 0;
     let mut line = String::new();
@@ -333,6 +480,7 @@ fn parse(
         line.clear();
         reader.read_line(&mut line).map_err(error_text)? != 0
     } {
+        crate::request_control::check()?;
         line_number += 1;
         let reference = RecordRef {
             offset,
@@ -344,21 +492,10 @@ fn parse(
         }
         let record: Value = serde_json::from_str(&line)
             .map_err(|error| format!("Grok 展示日志第 {line_number} 行：{error}"))?;
-        state.event_count += 1;
-        let time = timestamp(&record);
-        if state.timestamp.is_empty() {
-            state.timestamp = time.clone();
-        }
-        if time > state.last_timestamp {
-            state.last_timestamp = time.clone();
-        }
         let update = &params(&record)["update"];
         let tag = update["sessionUpdate"].as_str().unwrap_or("unknown");
+        visit_event(&record, tag, line_number, &line);
         let xai = record["method"] == "_x.ai/session/update";
-        if let Some(events) = events.as_mut() {
-            events.push(json!({"line_number": line_number, "timestamp": time, "type": tag,
-                "payload": if line.chars().count() > 10_000 { json!({"truncated":true,"original_chars":line.chars().count()}) } else { record.clone() }}));
-        }
         if xai && tag == "rewind_marker" {
             if let Some(target) = update["target_prompt_index"].as_u64() {
                 let target = target as usize;
@@ -382,7 +519,8 @@ fn parse(
     let mut tools = HashMap::<String, usize>::new();
     let mut chunk: Option<usize> = None;
     for reference in live {
-        let record = read_record(&mut reader, reference)?;
+        crate::request_control::check()?;
+        let record = read_record(reader, reference)?;
         let update = &params(&record)["update"];
         let tag = update["sessionUpdate"].as_str().unwrap_or_default();
         if record["method"] == "_x.ai/session/update" {
@@ -435,10 +573,57 @@ fn parse(
             _ => {}
         }
     }
+    Ok(entries)
+}
+
+fn parse(
+    path: &Path,
+    source: &Source,
+    visitor: &mut dyn FnMut(&Value),
+    detail: bool,
+) -> Result<Value, String> {
+    // 增量监听和详情读取也遵守扫描时不跟随符号链接的边界。
+    validate_path(path, source)?;
+    let meta = metadata(path)?;
+    let mut state = ParseState::new(path);
+    state.id = meta["info"]["id"]
+        .as_str()
+        .or_else(|| path.parent()?.file_name()?.to_str())
+        .unwrap_or("unknown")
+        .into();
+    state.cwd = meta["info"]["cwd"].as_str().unwrap_or_default().into();
+    state.timestamp = meta["created_at"].as_str().unwrap_or_default().into();
+    state.last_timestamp = meta["updated_at"].as_str().unwrap_or_default().into();
+    state.parent_session_id = meta["parent_session_id"]
+        .as_str()
+        .unwrap_or_default()
+        .into();
+    state.hidden = meta["hidden"].as_bool().unwrap_or_else(|| {
+        meta["session_kind"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("subagent"))
+    });
+    let mut reader = BufReader::new(File::open(path).map_err(error_text)?);
+    let mut events = detail.then(|| HeadTail::new(DETAIL_EVENT_LIMIT));
+    let entries = replay_entries(&mut reader, |record, tag, line_number, line| {
+        state.event_count += 1;
+        let time = timestamp(record);
+        if state.timestamp.is_empty() {
+            state.timestamp = time.clone();
+        }
+        if time > state.last_timestamp {
+            state.last_timestamp = time.clone();
+        }
+        if let Some(events) = events.as_mut() {
+            let chars = line.chars().count();
+            events.push(json!({"line_number": line_number, "timestamp": time, "type": tag,
+                "payload": if chars > 10_000 { json!({"truncated":true,"original_chars":chars}) } else { record.clone() }}));
+        }
+    })?;
     let mut messages = HeadTail::new(DETAIL_MESSAGE_LIMIT);
     let mut sequence = 0;
     for entry in &entries {
-        for mut message in entry_messages(&mut reader, entry)? {
+        for mut message in entry_messages(&mut reader, entry, detail)? {
             state.accept_message(message.clone());
             if detail {
                 attach_message_key(
@@ -521,6 +706,97 @@ pub(super) fn visit_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 同版本图片共享定位且覆盖和撤回使旧定位失效() {
+        let directory = tempfile::tempdir().unwrap();
+        let session = directory.path().join("sessions/project/session");
+        std::fs::create_dir_all(&session).unwrap();
+        let path = session.join("updates.jsonl");
+        let source = Source {
+            kind: "grok",
+            display_name: "Grok Build",
+            root: directory.path().into(),
+            format: super::super::SourceFormat::Grok,
+            archived: false,
+        };
+        let image = json!({"type":"image","uri":"fixture.png"});
+        std::fs::write(
+            session.join("fixture.png"),
+            super::super::tests::TEST_IMAGE_BYTES,
+        )
+        .unwrap();
+        let mut wire = String::new();
+        for index in 0..810 {
+            for tag in ["user_message_chunk", "agent_message_chunk"] {
+                wire.push_str(&format!("{}\n", json!({"update":{"sessionUpdate":tag,"content":{"type":"text","text":format!("消息 {index}")}}})));
+            }
+        }
+        for update in [
+            json!({"sessionUpdate":"user_message_chunk","_meta":{"promptIndex":810},"content":image}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"tool-1","status":"completed","content":[{"type":"content","content":image},{"type":"content","content":image}]}),
+        ] {
+            wire.push_str(&format!("{}\n", json!({"params":{"update":update}})));
+        }
+        std::fs::write(&path, &wire).unwrap();
+        let detail = parse_detail(&path, &source).unwrap();
+        let locators = detail["conversation_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["attachments"].as_array())
+            .flatten()
+            .map(|attachment| &attachment["locator"])
+            .collect::<Vec<_>>();
+        assert_eq!(locators.len(), 3);
+        let cache = Mutex::new(None);
+        let read = |locator: &Value| read_cached_attachment(&path, &source, locator, &cache);
+        let replays: usize = std::thread::scope(|scope| {
+            locators
+                .iter()
+                .map(|locator| {
+                    scope.spawn(move || {
+                        assert_eq!(
+                            read(locator).unwrap()["data_url"],
+                            super::super::tests::TEST_IMAGE
+                        );
+                        REPLAY_COUNT.with(std::cell::Cell::get)
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .sum()
+        });
+        assert_eq!(replays, 1);
+        let mut tampered = locators[0].clone();
+        tampered["record_fingerprint"] = json!("altered");
+        assert_eq!(read(&tampered).unwrap_err(), attachment::STALE_LOCATOR);
+
+        let replacement = json!({"update":{"sessionUpdate":"tool_call_update","toolCallId":"tool-1","content":[{"type":"content","content":image}]}});
+        wire.push_str(&format!("{replacement}\n"));
+        std::fs::write(&path, &wire).unwrap();
+        REPLAY_COUNT.with(|count| count.set(0));
+        assert!(read(locators[0]).is_ok());
+        for locator in &locators[1..] {
+            assert_eq!(read(locator).unwrap_err(), attachment::STALE_LOCATOR);
+        }
+        assert_eq!(REPLAY_COUNT.with(std::cell::Cell::get), 1);
+        let updated = parse_detail(&path, &source).unwrap();
+        let result = updated["conversation_messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        let replacement_locator = &result["attachments"][0]["locator"];
+        assert!(read(replacement_locator).is_ok());
+
+        let rewind = json!({"method":"_x.ai/session/update","params":{"update":{"sessionUpdate":"rewind_marker","target_prompt_index":810}}});
+        std::fs::write(&path, format!("{wire}{rewind}\n")).unwrap();
+        for locator in [locators[0], replacement_locator] {
+            assert_eq!(read(locator).unwrap_err(), attachment::STALE_LOCATOR);
+        }
+    }
 
     #[cfg(unix)]
     #[test]

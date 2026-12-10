@@ -5,11 +5,12 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, OpenFlags, Row, Statement};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Statement};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::attachment::{self, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_BYTES};
 use super::helpers::sqlite_source_stamp;
 use super::{
     DETAIL_EVENT_LIMIT, DETAIL_MESSAGE_LIMIT, HeadTail, ParseState, SEARCH_TEXT_LIMIT, Source,
@@ -140,7 +141,29 @@ fn open_database(path: &Path) -> Result<Connection, String> {
     Ok(connection)
 }
 
-fn messages(data: &Value, timestamp: &str) -> Vec<Value> {
+fn image_fields(attachment: &Value) -> Option<(Option<&str>, Option<&str>, Option<&str>)> {
+    let mime = attachment["meta"]["mimeType"]
+        .as_str()
+        .or_else(|| attachment["mime_type"].as_str());
+    let data = [
+        &attachment["local"]["dataUrl"],
+        &attachment["data_url"],
+        &attachment["cloud"]["dataUrl"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find(|data| !data.trim().is_empty() && !data.contains("://"));
+    let path = nonblank_field(&attachment["local"], &["filePath"])
+        .or_else(|| nonblank_field(attachment, &["file_path"]))
+        .or_else(|| nonblank_field(&attachment["local"], &["desktopPath"]));
+    let image = attachment["meta"]["attachmentType"] == "image"
+        || attachment["type"] == "image"
+        || mime.is_some_and(|mime| mime.starts_with("image/"))
+        || data.is_some_and(attachment::is_image_data_url);
+    (image && (data.is_some() || path.is_some())).then_some((mime, data, path))
+}
+
+fn messages(data: &Value, timestamp: &str, row_id: Option<i64>) -> Vec<Value> {
     let role = data["role"].as_str().unwrap_or_default();
     let mut values = Vec::new();
     if role == "assistant"
@@ -156,17 +179,30 @@ fn messages(data: &Value, timestamp: &str) -> Vec<Value> {
             true,
         ));
     }
-    if matches!(role, "user" | "assistant" | "system" | "developer" | "tool")
-        && let Some(text) = nonblank_field(data, &["msg_content", "msgContent", "content"])
-    {
-        values.push(message_value(
-            role,
-            text,
-            timestamp,
-            "minimax_code",
-            "text",
-            false,
-        ));
+    if matches!(role, "user" | "assistant" | "system" | "developer" | "tool") {
+        let images: Vec<_> = data["attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, item)| image_fields(item).is_some())
+            .take(MAX_IMAGE_ATTACHMENTS)
+            .map(|(index, _)| json!({"kind":"image","locator":{"path":["attachments",index]}}))
+            .collect();
+        let text = nonblank_field(data, &["msg_content", "msgContent", "content"])
+            .or((!images.is_empty()).then_some("[image]"));
+        if let Some(text) = text {
+            let mut message = message_value(role, text, timestamp, "minimax_code", "text", false);
+            if let Some(id) = row_id.filter(|_| !images.is_empty()) {
+                message["attachments"] = Value::Array(images);
+                attachment::bind_record(
+                    &mut message,
+                    &json!({"row_id": id, "message_id": data["msg_id"]}),
+                    data,
+                );
+            }
+            values.push(message);
+        }
     }
     for call in data["tool_calls"].as_array().into_iter().flatten() {
         let (Some(name), Some(id)) = (call["tool_name"].as_str(), call["tool_call_id"].as_str())
@@ -226,6 +262,7 @@ struct MessageRow {
 fn visit_messages(
     statement: &mut Statement<'_>,
     state: &mut ParseState,
+    detail: bool,
     mut visitor: impl FnMut(MessageRow, Vec<Value>),
 ) -> Result<(), String> {
     let mut rows = statement.query([&state.id]).map_err(error_text)?;
@@ -244,7 +281,7 @@ fn visit_messages(
             continue;
         }
         let timestamp = timestamp_from_millis(created_at).unwrap_or_default();
-        let values = messages(&data, &timestamp)
+        let values = messages(&data, &timestamp, detail.then_some(id))
             .into_iter()
             .filter_map(|value| state.accept_message(value))
             .collect();
@@ -314,7 +351,7 @@ fn scan_session(
 ) -> Result<Option<ParsedSession>, String> {
     let mut state = row.state(source)?;
     let mut hash = Sha256::new();
-    visit_messages(statement, &mut state, |row, _| {
+    visit_messages(statement, &mut state, false, |row, _| {
         hash.update(row.id.to_le_bytes());
         hash.update(row.created_at.to_le_bytes());
         hash.update(row.raw.as_bytes());
@@ -340,6 +377,74 @@ fn scan_session(
     }))
 }
 
+pub(super) fn read_attachment(
+    source: &Source,
+    locator: &DetailLocator,
+    request: &Value,
+) -> Result<Value, String> {
+    let id = request["row_id"]
+        .as_i64()
+        .ok_or(attachment::INVALID_LOCATOR)?;
+    let message_id = request["message_id"]
+        .as_str()
+        .ok_or(attachment::INVALID_LOCATOR)?;
+    if !request["path"]
+        .as_array()
+        .is_some_and(|path| path.len() == 2 && path[0] == "attachments")
+    {
+        return Err(attachment::INVALID_LOCATOR.into());
+    }
+    let connection = open_database(&source.root)?;
+    let transaction = connection.unchecked_transaction().map_err(error_text)?;
+    let session = transaction
+        .query_row(
+            &format!("{SESSION_SELECT} and session_id = ?1"),
+            [&locator.session_id],
+            SessionRow::read,
+        )
+        .optional()
+        .map_err(error_text)?
+        .ok_or(attachment::STALE_LOCATOR)?;
+    let raw: String = transaction.query_row(
+        "select data_json from local_runtime_message_rows where session_id = ?1 and id = ?2 and msg_id = ?3",
+        rusqlite::params![locator.session_id, id, message_id],
+        |row| row.get(0),
+    ).optional().map_err(error_text)?.ok_or(attachment::STALE_LOCATOR)?;
+    let record: Value = serde_json::from_str(&raw).map_err(error_text)?;
+    if record["msg_id"] != message_id
+        || record["kind"] == "undelivered_user"
+        || !matches!(
+            record["role"].as_str(),
+            Some("user" | "assistant" | "system" | "developer" | "tool")
+        )
+    {
+        return Err(attachment::STALE_LOCATOR.into());
+    }
+    let (mime, data, path) = image_fields(attachment::located_block(&record, request)?)
+        .ok_or(attachment::INVALID_LOCATOR)?;
+    if let Some(data) = data {
+        return attachment::image_value_from_data(data, mime, MAX_IMAGE_BYTES);
+    }
+    let assets = source
+        .root
+        .parent()
+        .filter(|parent| parent.file_name().is_some_and(|name| name == "sqlite"))
+        .and_then(Path::parent)
+        .filter(|root| root.file_name().is_some_and(|name| name == "v2"))
+        .map(|root| root.join("assets"))
+        .unwrap_or_default();
+    attachment::read_local_image(
+        path.ok_or(attachment::INVALID_LOCATOR)?,
+        &[
+            attachment::LocalImageRoot::Storage(&assets),
+            attachment::LocalImageRoot::Project(Path::new(
+                session.cwd.as_deref().unwrap_or_default(),
+            )),
+        ],
+        MAX_IMAGE_BYTES,
+    )
+}
+
 pub(super) fn visit_detail(
     source: &Source,
     locator: &DetailLocator,
@@ -358,7 +463,7 @@ pub(super) fn visit_detail(
     let mut messages = HeadTail::new(DETAIL_MESSAGE_LIMIT);
     let mut events = HeadTail::new(DETAIL_EVENT_LIMIT);
     let mut statement = transaction.prepare(MESSAGE_SELECT).map_err(error_text)?;
-    visit_messages(&mut statement, &mut state, |row, values| {
+    visit_messages(&mut statement, &mut state, true, |row, values| {
         for mut message in values {
             attach_message_key(
                 &mut message,

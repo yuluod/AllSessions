@@ -356,6 +356,15 @@ fn session_lines(
     }
 }
 
+pub(super) fn codex_line_is_active(
+    path: &Path,
+    history: Option<&History>,
+    index: usize,
+) -> Result<bool, String> {
+    let replay = CodexRollback::read(session_lines(path, history)?)?;
+    Ok(index < replay.line_count && !replay.discards(index))
+}
+
 impl ParseState {
     pub(crate) fn new(path: &Path) -> Self {
         let fallback_id = path
@@ -1706,7 +1715,7 @@ pub(crate) fn extract_text(value: &Value) -> Option<String> {
 pub(crate) fn content_block_placeholder(block: &Value) -> Option<String> {
     let kind = block["type"].as_str().unwrap_or_default();
     match kind {
-        "image" | "input_image" | "image_url" => Some("[image]".into()),
+        "image" | "input_image" | "image_url" | "local_image" => Some("[image]".into()),
         "audio" | "input_audio" | "audio_url" => Some("[audio]".into()),
         "video" | "video_url" => Some("[video]".into()),
         "file" | "input_file" | "document" | "resource_link" => Some(file_placeholder(block)),
@@ -1730,7 +1739,7 @@ pub(crate) fn content_block_placeholder(block: &Value) -> Option<String> {
 }
 
 /// 单条消息最多保留的图片附件数；只存定位信息，不复制图片数据。
-const MAX_IMAGE_ATTACHMENTS: usize = 8;
+use super::attachment::MAX_IMAGE_ATTACHMENTS;
 
 fn is_image_block(block: &Value) -> bool {
     matches!(
@@ -1753,7 +1762,14 @@ fn collect_image_paths(value: &Value, path: &mut Vec<Value>, out: &mut Vec<Vec<V
             }
         }
         Value::Object(_) => {
-            if is_image_block(value) {
+            let codex_local = value["type"] == "local_image"
+                && value["path"].is_string()
+                && path.len() == 4
+                && path[0] == "payload"
+                && path[1] == "item"
+                && path[2] == "content"
+                && path[3].is_u64();
+            if is_image_block(value) || codex_local {
                 out.push(path.clone());
             } else if let Some(content) = value.get("content").filter(|value| value.is_array()) {
                 path.push(json!("content"));

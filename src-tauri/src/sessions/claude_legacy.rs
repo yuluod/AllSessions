@@ -6,6 +6,7 @@ use std::path::Path;
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
+use super::attachment;
 use super::helpers::{error_text, nullable_string, string_at};
 use super::parse::ParseState;
 use super::{
@@ -74,6 +75,7 @@ fn parse_legacy_claude_detail_with_limit(
                     "record_fingerprint": json_fingerprint(record),
                 }),
             );
+            attachment::bind_record(&mut message, &json!({"entry_index": entry_index}), record);
             visitor(&message);
             messages.push(message);
         }
@@ -258,6 +260,19 @@ fn parse_legacy_claude_detail_with_limit(
             "parse_errors": state.parse_errors
         }
     }))
+}
+
+pub(super) fn read_attachment(path: &Path, request: &Value, limit: usize) -> Result<Value, String> {
+    let document: Value =
+        serde_json::from_reader(File::open(path).map_err(error_text)?).map_err(error_text)?;
+    let index = request["entry_index"]
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok())
+        .ok_or(attachment::INVALID_LOCATOR)?;
+    let record = document["entries"]
+        .get(index)
+        .ok_or(attachment::STALE_LOCATOR)?;
+    attachment::image_value_from_block(attachment::located_block(record, request)?, limit)
 }
 
 pub(crate) fn legacy_timestamp(value: &Value, keys: &[&str]) -> Option<String> {

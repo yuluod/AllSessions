@@ -1,6 +1,8 @@
 //! 按需读取会话内嵌图片：详情只带定位信息，这里校验后单独返回 data URL。
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File, Metadata};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
@@ -8,10 +10,51 @@ use super::{DetailLocator, StoredSession, json_fingerprint};
 
 /// 单张图片解码后的字节上限；超过时不传输，避免详情通道被大图拖垮。
 pub(crate) const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_IMAGE_ATTACHMENTS: usize = 8;
+pub(super) const INVALID_LOCATOR: &str = "图片定位信息无效";
+pub(super) const STALE_LOCATOR: &str = "会话内容已变化，请刷新后重试";
 /// 定位路径只允许字符串键与数组下标，长度封顶防止构造异常请求。
 const MAX_LOCATOR_DEPTH: usize = 8;
 const MAX_KEY_CHARS: usize = 64;
 const MAX_ARRAY_INDEX: u64 = 100_000;
+
+#[derive(PartialEq, Eq)]
+pub(super) struct FileVersion {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+impl FileVersion {
+    pub(super) fn read(path: &Path) -> Result<Self, String> {
+        Self::from_metadata(&fs::metadata(path).map_err(super::error_text)?)
+    }
+
+    pub(super) fn from_metadata(metadata: &Metadata) -> Result<Self, String> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        if !metadata.is_file() {
+            return Err(STALE_LOCATOR.into());
+        }
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified().map_err(super::error_text)?,
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+            #[cfg(not(unix))]
+            created: metadata.created().ok(),
+        })
+    }
+}
 
 enum Segment {
     Key(String),
@@ -34,21 +77,21 @@ pub(crate) fn read_image_with_limit(
     {
         return Err("当前来源暂不支持图片预览".into());
     }
+    if record.source.format == super::SourceFormat::Claude
+        && record
+            .path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+    {
+        return super::claude_legacy::read_attachment(&record.path, locator, limit);
+    }
     if !matches!(
         record.path.extension().and_then(|value| value.to_str()),
         Some("jsonl" | "zst")
     ) {
         return Err("当前来源暂不支持图片预览".into());
     }
-    let line_number = locator["line_number"]
-        .as_u64()
-        .filter(|value| *value > 0)
-        .ok_or_else(|| "图片定位信息无效".to_string())?;
-    let fingerprint = locator["record_fingerprint"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "图片定位信息无效".to_string())?;
-    let segments = parse_path(&locator["path"])?;
+    let line_number = line_number(locator)?;
 
     let line = if let Some(DetailLocator::Codex(history)) = &record.detail_locator {
         let index = usize::try_from(line_number - 1).map_err(super::error_text)?;
@@ -62,10 +105,91 @@ pub(crate) fn read_image_with_limit(
     };
     let record_value: Value =
         serde_json::from_str(&line).map_err(|error| format!("会话记录解析失败：{error}"))?;
-    if json_fingerprint(&record_value) != fingerprint {
-        return Err("会话内容已变化，请刷新后重试".into());
+    let block = located_block(&record_value, locator)?;
+    if record.source.format == super::SourceFormat::Codex && block["type"] == "local_image" {
+        if !matches!(
+            (
+                record_value["type"].as_str(),
+                record_value["payload"]["type"].as_str()
+            ),
+            (Some("event_msg"), Some("item_completed"))
+        ) || record_value["payload"]["item"]["type"] != "UserMessage"
+            || !locator["path"].as_array().is_some_and(|path| {
+                path.len() == 4 && path[..3] == [json!("payload"), json!("item"), json!("content")]
+            })
+        {
+            return Err(INVALID_LOCATOR.into());
+        }
+        let history = match &record.detail_locator {
+            Some(DetailLocator::Codex(history)) => Some(history),
+            _ => None,
+        };
+        if !super::parse::codex_line_is_active(
+            &record.path,
+            history,
+            usize::try_from(line_number - 1).map_err(super::error_text)?,
+        )? {
+            return Err(STALE_LOCATOR.into());
+        }
+        let path = block["path"].as_str().ok_or(INVALID_LOCATOR)?;
+        return read_local_image(
+            path,
+            &[
+                LocalImageRoot::Project(Path::new(
+                    record.summary["cwd"].as_str().unwrap_or_default(),
+                )),
+                LocalImageRoot::Storage(&record.source.root),
+            ],
+            limit,
+        );
     }
-    let block = navigate(&record_value, &segments)?;
+    image_value_from_block(block, limit)
+}
+
+pub(super) fn line_number(locator: &Value) -> Result<u64, String> {
+    locator["line_number"]
+        .as_u64()
+        .filter(|line| *line > 0)
+        .ok_or_else(|| INVALID_LOCATOR.into())
+}
+
+pub(super) fn verify_record(record: &Value, locator: &Value) -> Result<(), String> {
+    if locator["record_fingerprint"].as_str() == Some(json_fingerprint(record).as_str()) {
+        return Ok(());
+    }
+    Err(STALE_LOCATOR.into())
+}
+
+pub(super) fn located_block<'a>(record: &'a Value, locator: &Value) -> Result<&'a Value, String> {
+    verify_record(record, locator)?;
+    value_at_path(record, &locator["path"])
+}
+
+pub(super) fn read_jsonl_record(path: &Path, locator: &Value) -> Result<Value, String> {
+    serde_json::from_str(&read_line(path, line_number(locator)?)?).map_err(super::error_text)
+}
+
+pub(super) fn record_attachment(locator: Value, record: &Value) -> Value {
+    let mut locator = locator;
+    locator["record_fingerprint"] = json!(json_fingerprint(record));
+    json!({"kind": "image", "locator": locator})
+}
+
+pub(super) fn bind_record(message: &mut Value, identity: &Value, record: &Value) {
+    if let Some(attachments) = message["attachments"].as_array_mut() {
+        let fingerprint = json!(json_fingerprint(record));
+        for attachment in attachments {
+            attachment["locator"]["record_fingerprint"] = fingerprint.clone();
+            if let Some(fields) = identity.as_object() {
+                for (key, value) in fields {
+                    attachment["locator"][key] = value.clone();
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn image_value_from_block(block: &Value, limit: usize) -> Result<Value, String> {
     let (media_type, data) = image_payload(block)?;
     let media_type = normalize_media_type(&media_type)?;
     let data = strip_data_url_prefix(&data)?;
@@ -90,7 +214,7 @@ pub(crate) fn image_value_from_path(
     image_value_from_bytes(&bytes, limit, media_hint)
 }
 
-fn image_value_from_bytes(
+pub(super) fn image_value_from_bytes(
     bytes: &[u8],
     limit: usize,
     media_hint: Option<&str>,
@@ -148,7 +272,7 @@ pub(crate) fn image_value_from_data(
     }
     if is_plain_base64(trimmed) {
         let media_type =
-            normalize_media_type(media_hint.ok_or_else(|| "图片缺少媒体类型".to_string())?)?;
+            media_hint.map_or_else(|| sniff_base64_image_type(trimmed), normalize_media_type)?;
         return finish_image(media_type, trimmed.to_string(), limit);
     }
     // 部分来源会把 base64 折行存储，去掉空白后再判断。
@@ -158,10 +282,189 @@ pub(crate) fn image_value_from_data(
         .collect();
     if is_plain_base64(&compact) {
         let media_type =
-            normalize_media_type(media_hint.ok_or_else(|| "图片缺少媒体类型".to_string())?)?;
+            media_hint.map_or_else(|| sniff_base64_image_type(&compact), normalize_media_type)?;
         return finish_image(media_type, compact, limit);
     }
     Err("图片数据格式无效".into())
+}
+
+fn sniff_base64_image_type(data: &str) -> Result<&'static str, String> {
+    let mut header = Vec::with_capacity(12);
+    let mut bits = 0_u32;
+    let mut available = 0;
+    for byte in data.bytes().take(16) {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => break,
+        };
+        bits = (bits << 6) | u32::from(value);
+        available += 6;
+        if available >= 8 {
+            available -= 8;
+            header.push((bits >> available) as u8);
+        }
+    }
+    sniff_image_type(&header)
+}
+
+pub(super) fn is_image_mime(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|mime| mime.starts_with("image/"))
+}
+
+pub(super) fn is_image_data_url(value: &str) -> bool {
+    value.starts_with("data:image/")
+}
+
+pub(super) fn has_image_extension(value: &str) -> bool {
+    Path::new(value)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp"
+            )
+        })
+}
+
+pub(super) enum LocalImageRoot<'a> {
+    Project(&'a Path),
+    Storage(&'a Path),
+}
+
+pub(super) fn read_local_image(
+    uri: &str,
+    roots: &[LocalImageRoot<'_>],
+    limit: usize,
+) -> Result<Value, String> {
+    let target = if uri.starts_with("file:") {
+        let decoded = percent_encoding::percent_decode_str(uri)
+            .decode_utf8()
+            .map_err(super::error_text)?;
+        if decoded.split(['/', '\\']).any(|part| part == "..") {
+            return Err("图片文件地址无效".into());
+        }
+        let url = url::Url::parse(uri).map_err(super::error_text)?;
+        if url.host_str().is_some() || url.query().is_some() || url.fragment().is_some() {
+            return Err("仅支持本地图片地址".into());
+        }
+        url.to_file_path().map_err(|_| "图片文件地址无效")?
+    } else {
+        if uri.contains("://") || uri.starts_with("data:") {
+            return Err("仅支持本地图片地址".into());
+        }
+        PathBuf::from(uri)
+    };
+    if target.as_os_str().is_empty()
+        || target
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return Err("图片文件地址无效".into());
+    }
+    let mut rejected_storage_alias = false;
+    'roots: for root in roots {
+        let (root, project) = match *root {
+            LocalImageRoot::Project(root) => (root, true),
+            LocalImageRoot::Storage(root) => (root, false),
+        };
+        if !root.is_absolute() || root.parent().is_none() {
+            continue;
+        }
+        let path = root.join(&target);
+        let relative = path.strip_prefix(root).ok();
+        if !project && relative.is_none() {
+            continue;
+        }
+        // 项目工作目录可以是别名。会话或资产目录仍要求根本身不是符号链接。
+        let metadata = if project {
+            fs::metadata(root)
+        } else {
+            fs::symlink_metadata(root)
+        };
+        let root_metadata = match metadata {
+            Ok(metadata) => metadata,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(super::error_text(error)),
+        };
+        if root_metadata.is_symlink() {
+            rejected_storage_alias = true;
+            continue;
+        }
+        if !root_metadata.is_dir() {
+            continue;
+        }
+        let canonical_root = fs::canonicalize(root).map_err(super::error_text)?;
+        if canonical_root.parent().is_none() {
+            continue;
+        }
+        let Some(relative) = relative.or_else(|| target.strip_prefix(&canonical_root).ok()) else {
+            continue;
+        };
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        let mut current = canonical_root.clone();
+        for component in relative.components() {
+            let Component::Normal(segment) = component else {
+                return Err("图片文件地址无效".into());
+            };
+            current.push(segment);
+            let metadata = match fs::symlink_metadata(&current) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue 'roots,
+                Err(error) => return Err(super::error_text(error)),
+            };
+            if metadata.is_symlink() {
+                return Err("图片路径不能包含符号链接".into());
+            }
+        }
+        let path = current;
+        if fs::canonicalize(&path).map_err(super::error_text)? != path {
+            return Err("图片路径不能包含符号链接".into());
+        }
+        if !fs::symlink_metadata(&path)
+            .map_err(super::error_text)?
+            .is_file()
+        {
+            return Err("图片文件不存在".into());
+        }
+        let file = File::open(&path).map_err(super::error_text)?;
+        let metadata = file.metadata().map_err(super::error_text)?;
+        if !metadata.is_file() {
+            return Err("图片文件不存在".into());
+        }
+        if metadata.len() > limit as u64 {
+            return Err(format!("图片体积超过 {} MB 上限", limit / 1024 / 1024));
+        }
+        let mut bytes = Vec::new();
+        file.take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(super::error_text)?;
+        if bytes.len() > limit {
+            return Err(format!("图片体积超过 {} MB 上限", limit / 1024 / 1024));
+        }
+        // 外部文件必须是实际的二进制图片。
+        sniff_image_type(&bytes)?;
+        return image_value_from_bytes(&bytes, limit, None);
+    }
+    if rejected_storage_alias {
+        return Err("图片路径不能包含符号链接".into());
+    }
+    Err("图片文件不在会话或项目目录内".into())
 }
 
 fn is_plain_base64(value: &str) -> bool {
@@ -241,8 +544,11 @@ fn parse_path(value: &Value) -> Result<Vec<Segment>, String> {
         .collect()
 }
 
-fn read_line(path: &Path, line_number: u64) -> Result<String, String> {
+pub(super) fn read_line(path: &Path, line_number: u64) -> Result<String, String> {
     for (index, line) in super::parse::jsonl_lines(path)?.enumerate() {
+        if index % 64 == 0 {
+            crate::request_control::check()?;
+        }
         let line = line.map_err(|error| format!("读取会话记录失败：{error}"))?;
         if index as u64 + 1 == line_number {
             return Ok(line);
@@ -268,6 +574,15 @@ fn navigate<'a>(record: &'a Value, segments: &[Segment]) -> Result<&'a Value, St
 
 fn image_payload(block: &Value) -> Result<(String, String), String> {
     let kind = block["type"].as_str().unwrap_or_default();
+    if matches!(kind, "image" | "input_image" | "image_url")
+        && let Some(url) = block["image_url"]
+            .as_str()
+            .or_else(|| block["image_url"]["url"].as_str())
+            .or_else(|| block["imageUrl"]["url"].as_str())
+            .or_else(|| block["url"].as_str())
+    {
+        return parse_data_url(url);
+    }
     if kind == "image" {
         let media_type = block["source"]["media_type"]
             .as_str()
@@ -279,15 +594,6 @@ fn image_payload(block: &Value) -> Result<(String, String), String> {
             .or_else(|| block["data"].as_str())
             .ok_or_else(|| "图片缺少内嵌数据".to_string())?;
         return Ok((media_type.into(), data.into()));
-    }
-    if matches!(kind, "input_image" | "image_url") {
-        let url = block["image_url"]
-            .as_str()
-            .or_else(|| block["image_url"]["url"].as_str())
-            .or_else(|| block["imageUrl"]["url"].as_str())
-            .or_else(|| block["url"].as_str())
-            .ok_or_else(|| "图片缺少地址".to_string())?;
-        return parse_data_url(url);
     }
     let inline = block
         .get("inlineData")

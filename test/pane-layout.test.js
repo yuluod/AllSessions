@@ -118,6 +118,48 @@ test("侧栏收起状态持久化并同步无障碍标签", () => {
   assert.equal(storage.get("allsessions_source_rail_collapsed"), "true");
 });
 
+test("紧凑会话页为正文留空间，MCP 页释放列表占用并恢复来源栏偏好", () => {
+  const values = new Map();
+  const layout = { dataset: { view: "list" } };
+  const { document, window } = globalThis;
+  const originalStyle = document.documentElement.style;
+  const originalQuerySelector = document.querySelector;
+  const originalMatchMedia = window.matchMedia;
+  const originalWidth = window.innerWidth;
+  document.documentElement.style = {
+    setProperty: (name, value) => values.set(name, value),
+    removeProperty: (name) => values.delete(name),
+  };
+  document.querySelector = (selector) =>
+    selector === ".app-layout" ? layout : originalQuerySelector(selector);
+  window.matchMedia = (query) => ({
+    get matches() {
+      return window.innerWidth <= Number(query.match(/\d+/)[0]);
+    },
+    addEventListener() {},
+  });
+  try {
+    storage.set("allsessions_pane_widths", JSON.stringify({ rail: 400 }));
+    storage.set("allsessions_source_rail_collapsed", "false");
+    window.innerWidth = 960;
+    initPaneLayout();
+    assert.equal(values.get("--rail-w"), "390px");
+    assert.equal(values.has("--list-w"), false);
+    layout.dataset.view = "mcp";
+    syncPaneLayout();
+    assert.equal(values.get("--rail-w"), "400px");
+    assert.equal(values.has("--list-w"), false);
+    window.innerWidth = 760;
+    syncPaneLayout();
+    assert.equal(values.has("--rail-w"), false);
+  } finally {
+    document.documentElement.style = originalStyle;
+    document.querySelector = originalQuerySelector;
+    window.matchMedia = originalMatchMedia;
+    window.innerWidth = originalWidth;
+  }
+});
+
 test("双击分隔条清除拖拽偏好并回落 CSS 默认宽度", () => {
   // 真实浏览器中 removeProperty 会同步反映到 getBoundingClientRect
   // （强制布局刷新），重置取到的是 :root 默认宽度而非刚拖拽的内联值。

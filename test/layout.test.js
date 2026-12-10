@@ -300,8 +300,9 @@ test("主视图标签、快捷键图例与界面密度偏好均接入界面", as
   const theme = await readProjectFile("public/theme-manager.js");
   const settings = await readProjectFile("public/settings-view.js");
 
-  // 三个主入口在图标之外给出可读标签，收起态靠 CSS 退回纯图标。
-  assert.equal((html.match(/class="sidebar-tab-label"/g) || []).length, 3);
+  // 四个主入口在图标之外给出可读标签，收起态靠 CSS 退回纯图标。
+  assert.equal((html.match(/class="sidebar-tab-label"/g) || []).length, 4);
+  assert.match(html, /data-sidebar-tab="mcp"[\s\S]*data-view-panel="mcp"/);
   assert.match(styles, /\.rail-collapsed \.sidebar-tab-label/);
   // 快捷键图例弹窗与状态栏入口。
   assert.match(html, /id="shortcuts-dialog"/);
@@ -714,6 +715,10 @@ test("工作台支持拖拽调整三栏宽度且窄栏摘要不换行", async ()
   );
   assert.match(
     html,
+    /<main class="app-layout"[^>]*>\s*<div[^>]*data-pane-resizer="rail"[^>]*>/
+  );
+  assert.match(
+    html,
     /data-pane-resizer="list"[\s\S]*?role="separator"[\s\S]*?tabindex="0"/
   );
   assert.match(
@@ -734,7 +739,7 @@ test("工作台支持拖拽调整三栏宽度且窄栏摘要不换行", async ()
   assert.match(css, /\.bar-menu > summary\s*\{/);
   assert.match(
     responsive,
-    /@media \(max-width: 1040px\)[\s\S]*?\.pane-resizer\s*\{\s*display: none/
+    /@media \(max-width: 1040px\)[\s\S]*?\.pane-resizer\[data-pane-resizer="list"\]\s*\{\s*display: none/
   );
   assert.match(i18n, /resizeRailPane:/);
   assert.match(i18n, /resizeListPane:/);
@@ -859,14 +864,17 @@ test("详情标题、工具区与正文共用详情滚动容器", async () => {
   );
 });
 
-test("中等宽度收起信息抽屉入口并缩窄列表列", async () => {
+test("中等宽度固定会话列表宽度，堆叠布局隐藏来源栏分隔条", async () => {
   const css = await readProjectFile("public/styles.css");
 
   assert.match(
     css,
     /@media \(max-width: 1040px\)\s*\{\s*:root\s*\{[\s\S]*--list-w: 330px/
   );
-  assert.match(css, /\.pane-resizer\s*\{[\s\S]*display: none/);
+  assert.match(
+    css,
+    /@media \(max-width: 760px\)[\s\S]*?\.pane-resizer\s*\{\s*display: none/
+  );
 });
 
 test("折叠内容和属性复制按钮提供可访问状态与可点击区域", async () => {

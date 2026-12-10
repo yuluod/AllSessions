@@ -105,11 +105,13 @@ function node() {
   };
 }
 
-test("工具页点击来源或项目返回会话列表，统计页按来源筛选", async () => {
+test("工具和 MCP 页点击来源或项目返回会话列表，统计页按来源筛选", async () => {
   const cases = [
     { view: "tools", kind: "jetbrains_air", next: "list", requests: ["query"] },
     { view: "tools", kind: "codex", next: "list", requests: ["background"] },
     { view: "tools", cwd: "/fixture", next: "list", requests: ["query"] },
+    { view: "mcp", kind: "jetbrains_air", next: "list", requests: ["query"] },
+    { view: "mcp", cwd: "/fixture", next: "list", requests: ["query"] },
     {
       view: "stats",
       kind: "jetbrains_air",
@@ -140,6 +142,7 @@ test("工具页点击来源或项目返回会话列表，统计页按来源筛�
       renderActiveFilters() {},
       renderWorkspaceStatus() {},
       syncSessionSortControl() {},
+      syncPaneLayout() {},
       refreshWorkspace(scopes) {
         assert.equal(state.activeView, next);
         assert.equal(scopes.join(","), "query,stats");
@@ -163,6 +166,204 @@ test("工具页点击来源或项目返回会话列表，统计页按来源筛�
     assert.equal(globals.document.body.dataset.view, next);
     assert.deepEqual(seen, requests);
   }
+});
+
+test("MCP 列表显示每个 Agent 的实际状态，并同步单项和批量操作", async () => {
+  const fields = new Map();
+  const element = (tag) => ({
+    ...node(),
+    dataset: {},
+    children: [],
+    addEventListener(event, handler) {
+      this[event] = handler;
+    },
+    append(...children) {
+      for (const child of children) child.parentElement = this;
+      this.children.push(...children);
+    },
+    replaceChildren(...children) {
+      this.children = [];
+      this.append(...children);
+      this.value = children[0]?.value || "";
+    },
+    querySelector(selector) {
+      return (
+        [this, ...this.children].find(
+          (child) =>
+            child.tag === selector || `.${child.className}` === selector
+        ) ||
+        this.children
+          .map((child) => child.querySelector(selector))
+          .find(Boolean)
+      );
+    },
+    querySelectorAll(selector) {
+      return this.children.filter((child) => child.closest(selector) === child);
+    },
+    closest(selector) {
+      if (selector === "[data-agent]" && this.dataset.agent) return this;
+      if (selector === "[data-scope-value]" && this.dataset.scopeValue)
+        return this;
+      if (selector === `.${this.className}`) return this;
+      return this.parentElement?.closest(selector);
+    },
+    tag,
+    setAttribute(name, value) {
+      this[name] = value;
+    },
+    removeAttribute(name) {
+      delete this[name];
+    },
+  });
+  const field = (id) => {
+    if (!fields.has(id)) fields.set(id, { ...element(), id: `mcp-${id}` });
+    return fields.get(id);
+  };
+  const scopeButtons = ["user", "project"].map((scope) => {
+    const button = element("button");
+    button.dataset.scopeValue = scope;
+    field("scope-segmented").append(button);
+    return button;
+  });
+  let selectedProject = "/fixture/first";
+  const app = await loadModule("mcp-view.js", {
+    document: { createElement: element },
+    localStorage: { getItem: () => null },
+    URLSearchParams,
+    Option: function (textContent, value) {
+      return { textContent, value };
+    },
+    t: (key, vars) => (key === "mcpSharedConfig" ? vars.agents : key),
+    getLang: () => "zh",
+    open: () => selectedProject,
+    agentPresentation: (agent) => ({ label: agent }),
+    sourceAgentForKind: (agent) => agent,
+  });
+  const agents = ["codex", "gemini", "cursor", "zcode"];
+  const clients = agents.map((agent) => ({
+    agent,
+    targets: [
+      { scope: "user", file: `/fixture/${agent}.json`, group: "mcpServers" },
+      {
+        scope: "project",
+        file: agent === "zcode" ? ".zcode/config.json" : ".mcp.json",
+        group:
+          { gemini: "servers", zcode: "mcp.servers" }[agent] || "mcpServers",
+        snippet: agent === "zcode" ? "ZCode native" : "",
+      },
+    ],
+  }));
+  clients.push({ agent: "grok", targets: [{ scope: "manual" }] });
+  const enabledAgents = new Set(["cursor"]);
+  const enabledProjects = new Set();
+  const writes = [];
+  const view = app.createMcpView(
+    {
+      querySelector(selector) {
+        const id = selector.slice(5);
+        if (id === "range-segmented") return null;
+        return field(id);
+      },
+    },
+    async (url, options) => {
+      if (url === "/api/mcp")
+        return { clients, default_range: { kind: "recent", days: 7 } };
+      const { scope, project, agent, enabled } = options.body;
+      if (typeof enabled === "boolean")
+        writes.push({ agent, enabled, project });
+      if (url === "/api/mcp/config") {
+        if (scope === "project") {
+          enabledProjects[enabled ? "add" : "delete"](project);
+        } else {
+          enabledAgents[enabled ? "add" : "delete"](agent);
+        }
+        return { changed: true, enabled };
+      }
+      assert.equal(url, "/api/mcp/config/batch");
+      return {
+        results: agents.map((agent) => {
+          if (agent === "gemini") return { agent, error: "配置文件冲突" };
+          if (scope === "project" && agent === "zcode")
+            return {
+              agent,
+              enabled: false,
+              ...(project === "/fixture/first"
+                ? {
+                    alternate: {
+                      file: ".agents/mcp.json",
+                      snippet: "ZCode compatible",
+                    },
+                  }
+                : {}),
+            };
+          if (scope === "project")
+            return { agent, enabled: enabledProjects.has(project) };
+          if (typeof enabled === "boolean")
+            enabledAgents[enabled ? "add" : "delete"](agent);
+          return { agent, enabled: enabledAgents.has(agent), changed: false };
+        }),
+      };
+    }
+  );
+  await view.load();
+  const grid = field("agent-grid");
+  const [codex, gemini, cursor, zcode, grok] = grid.children.map((row) =>
+    row.querySelector("input")
+  );
+  assert.equal(codex.checked, false);
+  assert.equal(cursor.checked, true);
+  assert.equal(field("shared-notice").hidden, true);
+  assert.equal(gemini.indeterminate, true);
+  assert.equal(grok.parentElement.hidden, true);
+  grid.click({ target: grid.children[4].querySelector("button") });
+  assert.equal(field("selected-agent-name").textContent, "grok");
+  await field("batch-add").click();
+  assert.equal(codex.checked, true);
+  assert.equal(cursor.checked, true);
+  assert.equal(gemini.checked, false);
+  codex.checked = false;
+  await grid.change({ target: codex });
+  assert.equal(codex.checked, false);
+  assert.equal(cursor.checked, true);
+  await field("batch-remove").click();
+  assert.equal(cursor.checked, false);
+  await field("scope-segmented").click({ target: scopeButtons[1] });
+  assert.equal(codex.disabled, true);
+  assert.equal(field("shared-notice").textContent, "codex和cursor");
+  assert.equal(codex["aria-describedby"], "mcp-shared-notice");
+  assert.equal(gemini["aria-describedby"], undefined);
+  assert.equal(zcode["aria-describedby"], undefined);
+  await field("pick-config-directory").click();
+  const showZCode = () =>
+    grid.click({ target: grid.children[3].querySelector("button") });
+  showZCode();
+  assert.equal(field("snippet").textContent, "ZCode compatible");
+  codex.checked = true;
+  await grid.change({ target: codex });
+  assert.equal(cursor.checked, true);
+  assert.equal(zcode.checked, false);
+  selectedProject = "/fixture/second";
+  await field("pick-config-directory").click();
+  assert.equal(codex.checked, false);
+  assert.equal(cursor.checked, false);
+  showZCode();
+  assert.equal(field("snippet").textContent, "ZCode native");
+  selectedProject = "/fixture/first";
+  await field("pick-config-directory").click();
+  assert.equal(cursor.checked, true);
+  cursor.checked = false;
+  await grid.change({ target: cursor });
+  assert.equal(codex.checked, false);
+  await field("scope-segmented").click({ target: scopeButtons[0] });
+  assert.equal(field("shared-notice").hidden, true);
+  assert.equal(codex["aria-describedby"], undefined);
+  assert.deepEqual(writes, [
+    { agent: undefined, enabled: true, project: undefined },
+    { agent: "codex", enabled: false, project: undefined },
+    { agent: undefined, enabled: false, project: undefined },
+    { agent: "codex", enabled: true, project: "/fixture/first" },
+    { agent: "cursor", enabled: false, project: "/fixture/first" },
+  ]);
 });
 
 test("后台刷新隐藏视图只标记失效，前台查询立即取消旧请求", async () => {

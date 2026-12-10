@@ -129,9 +129,8 @@
 
 /* 停靠栏收起后释放整列，正文随之扩展。 */
 @media (min-width: 1641px) {
-  .app-layout.inspector-collapsed:not([data-view="stats"]):not(
-      [data-view="tools"]
-    ) {
+  .app-layout.inspector-collapsed[data-view="list"],
+  .app-layout.inspector-collapsed:not([data-view]) {
     grid-template-columns: var(--list-w) minmax(0, 1fr);
   }
 
@@ -147,7 +146,8 @@
   }
 
   .app-layout[data-view="stats"],
-  .app-layout[data-view="tools"] {
+  .app-layout[data-view="tools"],
+  .app-layout[data-view="mcp"] {
     grid-template-columns: minmax(0, 1fr);
   }
 
@@ -187,7 +187,7 @@
     --list-w: 330px;
   }
 
-  .pane-resizer {
+  .pane-resizer[data-pane-resizer="list"] {
     display: none;
   }
 
@@ -260,8 +260,14 @@
     padding: 7px 7px 92px;
   }
 
+  body[data-view="mcp"] .page-shell {
+    height: auto;
+    min-height: 100dvh;
+  }
+
   /* 来源栏在此宽度下是整幅顶栏，收起入口随之退场。 */
-  .sidebar-rail-toggle {
+  .sidebar-topbar .sidebar-rail-toggle,
+  .pane-resizer {
     display: none;
   }
 
@@ -293,6 +299,11 @@
     flex: 1;
   }
 
+  .sidebar-tab.active {
+    border-color: transparent;
+    background: var(--accent-soft);
+  }
+
   .search-kbd {
     display: none;
   }
@@ -307,7 +318,8 @@
 
   .app-layout,
   .app-layout[data-view="stats"],
-  .app-layout[data-view="tools"] {
+  .app-layout[data-view="tools"],
+  .app-layout[data-view="mcp"] {
     grid-template-columns: 1fr;
     margin-top: 7px;
   }

@@ -179,6 +179,34 @@
             </svg>
             <span class="sidebar-tab-label" data-i18n="tools">工具</span>
           </button>
+          <button
+            class="sidebar-tab"
+            data-sidebar-tab="mcp"
+            type="button"
+            data-i18n="mcpTitle"
+            data-i18n-attr="aria-label"
+            data-i18n-title="mcpTitle"
+            aria-label="MCP 服务"
+            title="MCP 服务"
+          >
+            <svg
+              viewBox="0 0 256 256"
+              width="18"
+              height="18"
+              fill="currentColor"
+              aria-hidden="true"
+            >
+              <path
+                class="icon-regular"
+                d="M237.66,18.34a8,8,0,0,0-11.32,0L192,52.69,165.66,26.34a8,8,0,0,0-11.32,11.32L160.69,44,132.34,72.34a32,32,0,0,0,0,45.26l6.06,6.06-14.74,14.74-6.06-6.06a32,32,0,0,0-45.26,0L44,160.69l-6.34-6.35a8,8,0,0,0-11.32,11.32L52.69,192,18.34,226.34a8,8,0,0,0,11.32,11.32L64,203.31l26.34,26.35a8,8,0,0,0,11.32-11.32L95.31,212l28.35-28.34a32,32,0,0,0,0-45.26l-6.06-6.06,14.74-14.74,6.06,6.06a32,32,0,0,0,45.26,0L212,95.31l6.34,6.35a8,8,0,0,0,11.32-11.32L203.31,64l34.35-34.34A8,8,0,0,0,237.66,18.34ZM112.34,172.34,84,200.69,55.31,172l28.35-28.34a16,16,0,0,1,22.62,0l6.06,6.06A16,16,0,0,1,112.34,172.34Zm60-60a16,16,0,0,1-22.62,0l-6.06-6.06a16,16,0,0,1,0-22.62L172,55.31,200.69,84Z"
+              />
+              <path
+                class="icon-fill"
+                d="M237.66,18.34a8,8,0,0,0-11.32,0L192,52.69,165.66,26.34a8,8,0,0,0-11.32,11.32L160.69,44,132.34,72.34a32,32,0,0,0,0,45.26l6.06,6.06-14.74,14.74-6.06-6.06a32,32,0,0,0-45.26,0L44,160.69l-6.34-6.35a8,8,0,0,0-11.32,11.32L52.69,192,18.34,226.34a8,8,0,0,0,11.32,11.32L64,203.31l26.34,26.35a8,8,0,0,0,11.32-11.32L95.31,212l28.35-28.34a32,32,0,0,0,0-45.26l-6.06-6.06,14.74-14.74,6.06,6.06a32,32,0,0,0,45.26,0L212,95.31l6.34,6.35a8,8,0,0,0,11.32-11.32L203.31,64l34.35-34.34A8,8,0,0,0,237.66,18.34Z"
+              />
+            </svg>
+            <span class="sidebar-tab-label">MCP</span>
+          </button>
         </nav>
         <div class="rail-scroll">
           <nav
@@ -548,6 +576,18 @@
 
       <div class="workspace-column">
         <main class="app-layout" data-view="list">
+          <div
+            class="pane-resizer"
+            data-pane-resizer="rail"
+            role="separator"
+            aria-controls="source-rail"
+            aria-orientation="vertical"
+            tabindex="0"
+            aria-label="调整来源栏宽度"
+            data-i18n="resizeRailPane"
+            data-i18n-attr="aria-label"
+            data-i18n-title="resizeRailPane"
+          ></div>
           <section
             class="session-pane sidebar-body"
             data-sidebar-panel="list"
@@ -556,16 +596,6 @@
             data-i18n="listAriaLabel"
             data-i18n-attr="aria-label"
           >
-            <div
-              class="pane-resizer"
-              data-pane-resizer="rail"
-              role="separator"
-              aria-orientation="vertical"
-              tabindex="0"
-              aria-label="调整来源栏宽度"
-              data-i18n="resizeRailPane"
-              data-i18n-attr="aria-label"
-            ></div>
             <div class="session-list-shell">
               <div class="session-pane-heading">
                 <h2 data-i18n="sessionList">会话</h2>
@@ -1697,6 +1727,356 @@
                 <section id="stats-sessions" class="stats-sessions"></section>
               </div>
             </div>
+
+            <section
+              class="mcp-dashboard hidden"
+              data-view-panel="mcp"
+              aria-labelledby="mcp-title"
+            >
+              <div class="mcp-content" id="mcp-page">
+                <header class="mcp-header">
+                  <div class="mcp-header-copy">
+                    <h2 id="mcp-title" data-i18n="mcpTitle">MCP 服务</h2>
+                    <p class="mcp-hint" data-i18n="mcpIntro">
+                      让本机 Agent 检索 AllSessions 已收录的历史会话。
+                    </p>
+                  </div>
+                  <span class="mcp-status" id="mcp-status" role="status"></span>
+                </header>
+
+                <section
+                  class="mcp-card mcp-server"
+                  aria-labelledby="mcp-url-label"
+                >
+                  <div class="mcp-server-bar">
+                    <div class="mcp-endpoint-group">
+                      <span
+                        class="mcp-field-label"
+                        id="mcp-url-label"
+                        data-i18n="mcpAddress"
+                        >服务地址</span
+                      >
+                      <div class="mcp-endpoint-bar">
+                        <output
+                          id="mcp-url"
+                          class="mcp-endpoint-url"
+                          aria-labelledby="mcp-url-label"
+                        ></output>
+                        <button
+                          id="mcp-copy-url"
+                          class="ghost-button mcp-inline-action"
+                          type="button"
+                          data-i18n="mcpCopyAddress"
+                          disabled
+                        >
+                          复制地址
+                        </button>
+                      </div>
+                    </div>
+
+                    <div class="mcp-range-group" id="mcp-range-field">
+                      <span
+                        class="mcp-field-label"
+                        id="mcp-range-label"
+                        data-i18n="mcpTimeRange"
+                        >检索时间范围</span
+                      >
+                      <div
+                        class="mcp-segmented"
+                        id="mcp-range-segmented"
+                        role="radiogroup"
+                        aria-labelledby="mcp-range-label"
+                      >
+                        <button
+                          type="button"
+                          class="mcp-segment"
+                          role="radio"
+                          aria-checked="true"
+                          data-range-value="7"
+                          data-i18n="mcpRecent7"
+                          disabled
+                        >
+                          最近 7 天
+                        </button>
+                        <button
+                          type="button"
+                          class="mcp-segment"
+                          role="radio"
+                          aria-checked="false"
+                          data-range-value="30"
+                          data-i18n="mcpRecent30"
+                          disabled
+                        >
+                          最近 30 天
+                        </button>
+                        <button
+                          type="button"
+                          class="mcp-segment"
+                          role="radio"
+                          aria-checked="false"
+                          data-range-value="custom"
+                          data-i18n="mcpCustomRange"
+                          disabled
+                        >
+                          自定义日期
+                        </button>
+                      </div>
+                      <select
+                        id="mcp-range"
+                        class="visually-hidden"
+                        tabindex="-1"
+                        aria-hidden="true"
+                        disabled
+                      >
+                        <option value="7" data-i18n="mcpRecent7">
+                          最近 7 天
+                        </option>
+                        <option value="30" data-i18n="mcpRecent30">
+                          最近 30 天
+                        </option>
+                        <option value="custom" data-i18n="mcpCustomRange">
+                          自定义日期
+                        </option>
+                      </select>
+                    </div>
+
+                    <div class="mcp-server-primary">
+                      <button
+                        id="mcp-toggle"
+                        class="ghost-button button--primary"
+                        type="button"
+                        disabled
+                      >
+                        启动服务
+                      </button>
+                      <button
+                        id="mcp-retry"
+                        class="ghost-button"
+                        type="button"
+                        data-i18n="mcpRetry"
+                        hidden
+                      >
+                        重试
+                      </button>
+                    </div>
+                  </div>
+
+                  <div
+                    class="mcp-custom-range-row"
+                    id="mcp-custom-range"
+                    hidden
+                  >
+                    <label class="mcp-field mcp-flex-field">
+                      <span class="mcp-field-label" data-i18n="mcpRangeFrom"
+                        >开始日期</span
+                      >
+                      <input id="mcp-from" type="date" required />
+                    </label>
+                    <label class="mcp-field mcp-flex-field">
+                      <span class="mcp-field-label" data-i18n="mcpRangeTo"
+                        >结束日期</span
+                      >
+                      <input id="mcp-to" type="date" required />
+                    </label>
+                  </div>
+
+                  <div class="mcp-server-footer">
+                    <p class="mcp-hint" data-i18n="mcpScope">
+                      能访问此地址的本机程序都可在所选时间内跨项目查询。退出
+                      AllSessions 时服务停止。
+                    </p>
+                    <p
+                      class="mcp-feedback"
+                      id="mcp-service-feedback"
+                      role="status"
+                      hidden
+                    ></p>
+                  </div>
+                </section>
+
+                <section
+                  class="mcp-card mcp-agent"
+                  aria-labelledby="mcp-agent-title"
+                >
+                  <div class="mcp-card-header">
+                    <h3 id="mcp-agent-title" data-i18n="mcpAgentTitle">
+                      Agent 配置
+                    </h3>
+                    <div class="mcp-scope-control" id="mcp-scope-field" hidden>
+                      <span
+                        class="mcp-field-label visually-hidden"
+                        id="mcp-scope-label"
+                        data-i18n="mcpScopeLabel"
+                        >配置范围</span
+                      >
+                      <div
+                        class="mcp-segmented"
+                        id="mcp-scope-segmented"
+                        role="radiogroup"
+                        aria-labelledby="mcp-scope-label"
+                      >
+                        <button
+                          class="mcp-segment active"
+                          type="button"
+                          data-scope-value="user"
+                          role="radio"
+                          aria-checked="true"
+                          data-i18n="mcpUserScope"
+                        >
+                          全局（当前用户）
+                        </button>
+                        <button
+                          class="mcp-segment"
+                          type="button"
+                          data-scope-value="project"
+                          role="radio"
+                          aria-checked="false"
+                          data-i18n="mcpProjectScope"
+                        >
+                          指定项目
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="mcp-scope-actions">
+                    <div
+                      class="mcp-field"
+                      id="mcp-config-directory-field"
+                      hidden
+                    >
+                      <span
+                        class="mcp-field-label"
+                        id="mcp-config-directory-label"
+                        data-i18n="mcpConfigDirectory"
+                        >配置目录</span
+                      >
+                      <div class="mcp-endpoint-bar">
+                        <output
+                          id="mcp-config-directory"
+                          class="mcp-endpoint-url"
+                          aria-labelledby="mcp-config-directory-label"
+                        ></output>
+                        <button
+                          id="mcp-pick-config-directory"
+                          class="ghost-button mcp-inline-action"
+                          type="button"
+                          data-i18n="mcpChooseConfigDirectory"
+                        >
+                          选择配置目录
+                        </button>
+                      </div>
+                    </div>
+
+                    <p
+                      class="mcp-hint mcp-shared-notice"
+                      id="mcp-shared-notice"
+                      hidden
+                    ></p>
+
+                    <div class="mcp-batch-bar" id="mcp-batch-bar" hidden>
+                      <p class="mcp-hint" id="mcp-batch-count"></p>
+                      <div class="mcp-batch-actions">
+                        <button
+                          class="ghost-button"
+                          id="mcp-batch-add"
+                          type="button"
+                          data-i18n="mcpCheckAll"
+                        >
+                          全部勾选
+                        </button>
+                        <button
+                          class="ghost-button"
+                          id="mcp-batch-remove"
+                          type="button"
+                          data-i18n="mcpUncheckAll"
+                        >
+                          取消全部勾选
+                        </button>
+                      </div>
+                    </div>
+
+                    <p
+                      class="mcp-feedback mcp-batch-feedback"
+                      id="mcp-batch-feedback"
+                      role="status"
+                      hidden
+                    ></p>
+                  </div>
+
+                  <div class="mcp-agent-split">
+                    <div class="mcp-agent-picker-section">
+                      <span
+                        class="mcp-field-label visually-hidden"
+                        id="mcp-select-agent-label"
+                        data-i18n="mcpSelectAgent"
+                        >Agent 配置列表</span
+                      >
+                      <div
+                        class="mcp-agent-grid"
+                        id="mcp-agent-grid"
+                        role="group"
+                        aria-labelledby="mcp-select-agent-label"
+                      ></div>
+                      <select
+                        id="mcp-agent-select"
+                        class="visually-hidden"
+                        tabindex="-1"
+                        aria-hidden="true"
+                        disabled
+                      ></select>
+                    </div>
+
+                    <div class="mcp-agent-detail">
+                      <div class="mcp-agent-detail-head">
+                        <div class="mcp-selected-agent" id="mcp-selected-agent">
+                          <span
+                            class="source-tree__dot mcp-selected-agent-dot"
+                            aria-hidden="true"
+                          ></span>
+                          <strong
+                            class="mcp-selected-agent-name"
+                            id="mcp-selected-agent-name"
+                          ></strong>
+                        </div>
+                      </div>
+
+                      <p class="mcp-hint" id="mcp-agent-hint" hidden></p>
+
+                      <p
+                        class="mcp-feedback"
+                        id="mcp-agent-feedback"
+                        role="status"
+                        hidden
+                      ></p>
+
+                      <details class="mcp-config" id="mcp-config" open hidden>
+                        <summary class="mcp-config-summary">
+                          <span
+                            class="mcp-config-chevron"
+                            aria-hidden="true"
+                          ></span>
+                          <span id="mcp-config-summary"></span>
+                        </summary>
+                        <div class="mcp-snippet-box">
+                          <div class="mcp-snippet-toolbar">
+                            <button
+                              id="mcp-copy-snippet"
+                              class="ghost-button mcp-snippet-copy"
+                              type="button"
+                              data-i18n="mcpCopyConfig"
+                            >
+                              复制内容
+                            </button>
+                          </div>
+                          <pre><code id="mcp-snippet"></code></pre>
+                        </div>
+                      </details>
+                    </div>
+                  </div>
+                </section>
+              </div>
+            </section>
 
             <div
               class="tools-dashboard hidden"

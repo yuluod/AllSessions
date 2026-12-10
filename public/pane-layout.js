@@ -80,38 +80,56 @@ export function syncPaneLayout() {
   const compact = compactQuery?.matches === true;
   for (const config of Object.values(PANES))
     root.style.removeProperty(config.varName);
-  if (compact) return;
+  if (railCollapseQuery?.matches) return;
+
   const collapsed = railShell()?.classList.contains("rail-collapsed") === true;
-  const inspectorOpen = !document
-    .querySelector(".app-layout")
-    ?.classList.contains("inspector-collapsed");
+  const layout = document.querySelector(".app-layout");
+  const listVisible = (layout?.dataset.view || "list") === "list";
   const css =
     typeof getComputedStyle === "function" ? getComputedStyle(root) : null;
   const pixels = (name, fallback) =>
     parseFloat(css?.getPropertyValue(name)) || fallback;
   const viewport = window.innerWidth || 1920;
   const inspector =
-    viewport > 1640 && inspectorOpen ? pixels("--inspector-w", 280) : 0;
-  const widths = fitPaneWidths({
+    viewport > 1640 && !layout?.classList.contains("inspector-collapsed")
+      ? pixels("--inspector-w", 280)
+      : 0;
+  const railMax =
+    compact && listVisible
+      ? Math.min(
+          PANES.rail.max,
+          Math.max(PANES.rail.min, viewport - pixels("--list-w", 330) - 240)
+        )
+      : PANES.rail.max;
+  let widths = {
     rail: collapsed
       ? pixels("--rail-collapsed-w", 56)
-      : storedWidths.rail || currentPaneWidth("rail") || 260,
-    list:
-      storedWidths.list ||
-      currentPaneWidth("list") ||
-      Math.min(500, Math.max(400, viewport * 0.32)),
-    budget: viewport - inspector - pixels("--reading-min-width", 480) - 40,
-    railCollapsed: collapsed,
-  });
+      : Math.min(railMax, storedWidths.rail || pixels("--rail-w", 260)),
+  };
+  if (listVisible && !compact) {
+    widths = fitPaneWidths({
+      ...widths,
+      list:
+        storedWidths.list ||
+        currentPaneWidth("list") ||
+        Math.min(500, Math.max(400, viewport * 0.32)),
+      budget: viewport - inspector - pixels("--reading-min-width", 480) - 40,
+      railCollapsed: collapsed,
+    });
+  }
   for (const [pane, config] of Object.entries(PANES)) {
     if (pane === "rail" && collapsed) continue;
+    if (widths[pane] == null) continue;
     root.style.setProperty(config.varName, `${widths[pane]}px`);
   }
   document.querySelectorAll("[data-pane-resizer]").forEach((handle) => {
     const pane = handle.dataset.paneResizer;
-    if (!PANES[pane]) return;
+    if (widths[pane] == null) return;
     handle.setAttribute("aria-valuemin", String(PANES[pane].min));
-    handle.setAttribute("aria-valuemax", String(PANES[pane].max));
+    handle.setAttribute(
+      "aria-valuemax",
+      String(pane === "rail" ? railMax : PANES[pane].max)
+    );
     handle.setAttribute("aria-valuenow", String(widths[pane]));
   });
 }
@@ -138,15 +156,16 @@ function beginResize(pane, event) {
   if (event.button !== 0) return;
   event.preventDefault();
   const handle = event.currentTarget;
-  const paneEl = paneElement(pane);
-  if (!paneEl || typeof handle.setPointerCapture !== "function") return;
+  const startWidth = currentPaneWidth(pane);
+  if (startWidth == null || typeof handle.setPointerCapture !== "function")
+    return;
 
   handle.setPointerCapture(event.pointerId);
   handle.classList.add("is-active");
   document.body.classList.add("is-resizing");
 
   const handleMove = (moveEvent) => {
-    setPaneWidth(pane, moveEvent.clientX - paneEl.getBoundingClientRect().left);
+    setPaneWidth(pane, startWidth + moveEvent.clientX - event.clientX);
   };
   const handleEnd = (endEvent) => {
     if (typeof handle.releasePointerCapture === "function") {

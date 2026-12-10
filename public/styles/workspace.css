@@ -55,60 +55,61 @@
 .sidebar-view-tabs {
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
-  margin: 0 10px 12px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 2px;
+  margin: 0 10px 10px;
   padding: 3px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  border-radius: var(--radius-small);
+  background: color-mix(in srgb, var(--line) 28%, var(--sidebar-background));
 }
 
 .sidebar-tab {
   display: grid;
   place-items: center;
-  gap: 3px;
-  min-height: 36px;
-  padding: 6px 4px 5px;
+  gap: 2px;
+  min-height: 32px;
+  padding: 5px 4px 4px;
   border: 1px solid transparent;
-  border-radius: var(--radius-small);
+  border-radius: max(0px, calc(var(--radius-small) - 2px));
   background: transparent;
   color: var(--muted);
   cursor: pointer;
   font-size: 0.72rem;
-  font-weight: 650;
+  font-weight: 600;
   text-align: center;
   transition:
-    color 160ms var(--ease-out),
-    background-color 160ms var(--ease-out),
-    border-color 160ms var(--ease-out);
+    color 150ms var(--ease-out),
+    background-color 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    box-shadow 150ms var(--ease-out);
 }
 
 /* 主视图入口的可读标签；rail 收起时退回纯图标，可访问名仍由 aria-label 提供。 */
 .sidebar-tab-label {
   max-width: 100%;
   overflow: hidden;
-  font-size: 0.6875rem;
-  font-weight: 650;
-  line-height: 1;
+  font-size: 0.66rem;
+  font-weight: 620;
+  line-height: 1.1;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.sidebar-tab:hover {
-  color: var(--text-secondary);
-  background: var(--surface-subtle);
+.sidebar-tab:hover:not(.active) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--surface) 55%, transparent);
 }
 
 .sidebar-tab.active {
-  border-color: var(--line-accent);
+  border-color: color-mix(in srgb, var(--line) 85%, transparent);
   color: var(--accent-strong);
-  background: var(--accent-soft);
+  background: var(--surface);
 }
 
 .sidebar-tab svg {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
 }
 
 .search-box {
@@ -133,13 +134,14 @@
 
 .search-box input[type="search"] {
   width: 100%;
-  height: 40px;
-  padding: 8px 42px 8px 35px;
+  height: 36px;
+  padding: 6px 42px 6px 34px;
   border: 1px solid var(--line);
   border-radius: var(--radius-small);
   outline: none;
   color: var(--text);
-  background: var(--surface-subtle);
+  background: var(--surface-sunken);
+  font-size: 0.8rem;
   transition:
     border-color 160ms var(--ease-out),
     background-color 160ms var(--ease-out);
@@ -176,7 +178,7 @@
   display: flex;
   gap: 6px;
   align-items: center;
-  padding: 0 3px 10px;
+  padding: 0 3px 6px;
 }
 .session-search .search-box {
   flex: 1;
@@ -506,7 +508,43 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  padding: 0 3px 10px;
+  padding: 0 3px 8px;
+}
+/* 列表面板内采用 3+2 满宽对齐网格，消除筛选控件参差换行。 */
+#session-filter-slot .session-query-controls {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  align-items: center;
+  gap: 5px;
+  padding: 0 3px 8px;
+}
+#session-filter-slot .session-filter-fields {
+  display: contents;
+}
+#session-filter-slot .session-filter-field {
+  grid-column: span 2;
+  max-width: none;
+}
+#session-filter-slot .session-filter-field:nth-child(4) {
+  grid-column: span 3;
+}
+#session-filter-slot .session-visibility-menu {
+  grid-column: span 3;
+  width: 100%;
+}
+#session-filter-slot .session-visibility-menu > summary {
+  width: 100%;
+  justify-content: space-between;
+}
+#session-filter-slot .session-active-filters {
+  grid-column: 1 / -1;
+}
+#session-filter-slot .session-filter-field select,
+#session-filter-slot .session-visibility-menu > summary {
+  height: 28px;
+  min-height: 28px;
+  padding-block: 3px;
+  font-size: 0.72rem;
 }
 .session-filter-fields {
   display: flex;
@@ -620,6 +658,7 @@
 /* 主工作区 */
 .app-layout {
   display: grid;
+  position: relative;
   flex: 1;
   grid-template-columns: var(--list-w) minmax(0, 1fr) var(--inspector-w);
   align-items: stretch;
@@ -632,7 +671,8 @@
   grid-template-columns: minmax(0, 1fr);
 }
 
-.app-layout[data-view="tools"] {
+.app-layout[data-view="tools"],
+.app-layout[data-view="mcp"] {
   grid-template-columns: minmax(0, 1fr);
 }
 
@@ -699,6 +739,26 @@
   width: 9px;
   cursor: col-resize;
   touch-action: none;
+}
+
+.pane-resizer[data-pane-resizer="rail"] {
+  left: -1px;
+  width: 10px;
+}
+
+.pane-resizer[data-pane-resizer="rail"]::after {
+  position: absolute;
+  top: calc(50% - 10px);
+  left: 2px;
+  width: 2px;
+  height: 20px;
+  border-radius: 1px;
+  background: var(--line-strong);
+  content: "";
+}
+
+.app-layout:not([data-view="list"]) .pane-resizer[data-pane-resizer="list"] {
+  display: none;
 }
 
 .pane-resizer::before {
@@ -878,7 +938,8 @@ body.is-resizing {
 }
 
 /* 选中项目：与来源行同语言的软底选中态。 */
-.project-item.active {
+.sidebar-left:is([data-active-panel="list"], [data-active-panel="stats"])
+  .project-item.active {
   color: var(--accent-strong);
   background: var(--accent-soft);
 }
@@ -894,7 +955,9 @@ body.is-resizing {
   white-space: nowrap;
 }
 
-.project-item.active .project-name {
+.sidebar-left:is([data-active-panel="list"], [data-active-panel="stats"])
+  .project-item.active
+  .project-name {
   color: var(--accent-strong);
   font-weight: 650;
 }
@@ -3996,189 +4059,153 @@ body.is-resizing {
 }
 
 /* 来源图标使用各自的品牌语义色，强化"聚合多家 agent"的辨识。 */
-.source-tree__item[data-source-agent="codex"] .source-tree__dot,
-.settings-source-card[data-source-agent="codex"] .source-tree__dot {
+[data-source-agent="codex"] .source-tree__dot {
   color: var(--text);
 }
 
-.source-tree__item[data-source-agent="claude"] .source-tree__dot,
-.settings-source-card[data-source-agent="claude"] .source-tree__dot {
+[data-source-agent="claude"] .source-tree__dot {
   color: var(--src-claude);
 }
 
-.source-tree__item[data-source-agent="claude_cowork"] .source-tree__dot,
-.settings-source-card[data-source-agent="claude_cowork"] .source-tree__dot {
+[data-source-agent="claude_cowork"] .source-tree__dot {
   color: var(--src-claude);
 }
 
-.source-tree__item[data-source-agent="gemini"] .source-tree__dot,
-.settings-source-card[data-source-agent="gemini"] .source-tree__dot {
+[data-source-agent="gemini"] .source-tree__dot {
   color: var(--src-gemini);
 }
 
-.source-tree__item[data-source-agent="pi"] .source-tree__dot,
-.settings-source-card[data-source-agent="pi"] .source-tree__dot {
+[data-source-agent="pi"] .source-tree__dot {
   color: var(--src-pi);
 }
 
-.source-tree__item[data-source-agent="omp"] .source-tree__dot,
-.settings-source-card[data-source-agent="omp"] .source-tree__dot {
+[data-source-agent="omp"] .source-tree__dot {
   color: var(--src-omp);
 }
 
-.source-tree__item[data-source-agent="kimi"] .source-tree__dot,
-.settings-source-card[data-source-agent="kimi"] .source-tree__dot {
+[data-source-agent="kimi"] .source-tree__dot {
   color: var(--src-kimi);
 }
 
-.source-tree__item[data-source-agent="opencode"] .source-tree__dot,
-.settings-source-card[data-source-agent="opencode"] .source-tree__dot {
+[data-source-agent="opencode"] .source-tree__dot {
   color: var(--src-opencode);
 }
 
-.source-tree__item[data-source-agent="kilo"] .source-tree__dot,
-.settings-source-card[data-source-agent="kilo"] .source-tree__dot {
+[data-source-agent="kilo"] .source-tree__dot {
   color: var(--src-opencode);
 }
 
-.source-tree__item[data-source-agent="zcode"] .source-tree__dot,
-.settings-source-card[data-source-agent="zcode"] .source-tree__dot {
+[data-source-agent="zcode"] .source-tree__dot {
   color: var(--src-zcode);
 }
 
-.source-tree__item[data-source-agent="workbuddy"] .source-tree__dot,
-.settings-source-card[data-source-agent="workbuddy"] .source-tree__dot {
+[data-source-agent="workbuddy"] .source-tree__dot {
   color: var(--src-workbuddy);
 }
 
-.source-tree__item[data-source-agent="antigravity"] .source-tree__dot,
-.settings-source-card[data-source-agent="antigravity"] .source-tree__dot {
+[data-source-agent="antigravity"] .source-tree__dot {
   color: var(--src-antigravity);
 }
 
-.source-tree__item[data-source-agent="codex"] .source-tree__dot,
-.settings-source-card[data-source-agent="codex"] .source-tree__dot {
+[data-source-agent="codex"] .source-tree__dot {
   mask-image: url("../assets/agents/openai.svg");
 }
 
-.source-tree__item[data-source-agent="claude"] .source-tree__dot,
-.settings-source-card[data-source-agent="claude"] .source-tree__dot {
+[data-source-agent="claude"] .source-tree__dot,
+[data-source-agent="claude_cowork"] .source-tree__dot {
   mask-image: url("../assets/agents/claude.svg");
 }
 
-.source-tree__item[data-source-agent="gemini"] .source-tree__dot,
-.settings-source-card[data-source-agent="gemini"] .source-tree__dot {
+[data-source-agent="gemini"] .source-tree__dot {
   mask-image: url("../assets/agents/gemini.svg");
 }
 
-.source-tree__item[data-source-agent="pi"] .source-tree__dot,
-.settings-source-card[data-source-agent="pi"] .source-tree__dot {
+[data-source-agent="pi"] .source-tree__dot {
   mask-image: url("../assets/agents/pi.svg");
 }
 
-.source-tree__item[data-source-agent="omp"] .source-tree__dot,
-.settings-source-card[data-source-agent="omp"] .source-tree__dot {
+[data-source-agent="omp"] .source-tree__dot {
   mask-image: url("../assets/agents/omp.svg");
 }
 
-.source-tree__item[data-source-agent="kimi"] .source-tree__dot,
-.settings-source-card[data-source-agent="kimi"] .source-tree__dot {
+[data-source-agent="kimi"] .source-tree__dot {
   mask-image: url("../assets/agents/kimi.svg");
 }
 
-.source-tree__item[data-source-agent="opencode"] .source-tree__dot,
-.settings-source-card[data-source-agent="opencode"] .source-tree__dot {
+[data-source-agent="opencode"] .source-tree__dot {
   mask-image: url("../assets/agents/opencode.svg");
 }
-.source-tree__item[data-source-agent="kilo"] .source-tree__dot,
-.settings-source-card[data-source-agent="kilo"] .source-tree__dot {
+
+[data-source-agent="kilo"] .source-tree__dot {
   mask-image: url("../assets/agents/kilo.svg");
 }
 
-.source-tree__item[data-source-agent="zcode"] .source-tree__dot,
-.settings-source-card[data-source-agent="zcode"] .source-tree__dot {
+[data-source-agent="zcode"] .source-tree__dot {
   mask: none;
   background: url("../assets/agents/zcode.png") center / contain no-repeat;
 }
 
-.source-tree__item[data-source-agent="workbuddy"] .source-tree__dot,
-.settings-source-card[data-source-agent="workbuddy"] .source-tree__dot {
+[data-source-agent="workbuddy"] .source-tree__dot {
   mask: none;
   background: url("../assets/agents/workbuddy.png") center / contain no-repeat;
 }
 
-.source-tree__item[data-source-agent="antigravity"] .source-tree__dot,
-.settings-source-card[data-source-agent="antigravity"] .source-tree__dot {
+[data-source-agent="antigravity"] .source-tree__dot {
   mask: none;
   background: url("../assets/agents/antigravity.png") center / contain no-repeat;
 }
 
-.source-tree__item[data-source-agent="cursor"] .source-tree__dot,
-.settings-source-card[data-source-agent="cursor"] .source-tree__dot {
+[data-source-agent="cursor"] .source-tree__dot {
   mask-image: url("../assets/agents/cursor.svg");
 }
 
-.source-tree__item[data-source-agent="devin"] .source-tree__dot,
-.settings-source-card[data-source-agent="devin"] .source-tree__dot {
+[data-source-agent="devin"] .source-tree__dot {
   mask-image: url("../assets/agents/devin.svg");
 }
 
-.source-tree__item[data-source-agent="copilot"] .source-tree__dot,
-.settings-source-card[data-source-agent="copilot"] .source-tree__dot {
+[data-source-agent="copilot"] .source-tree__dot {
   mask-image: url("../assets/agents/githubcopilot.svg");
 }
 
-.source-tree__item[data-source-agent="hermes"] .source-tree__dot,
-.settings-source-card[data-source-agent="hermes"] .source-tree__dot {
+[data-source-agent="hermes"] .source-tree__dot {
   mask-image: url("../assets/agents/hermesagent.svg");
 }
 
-.source-tree__item[data-source-agent="minimax_code"] .source-tree__dot,
-.settings-source-card[data-source-agent="minimax_code"] .source-tree__dot {
+[data-source-agent="minimax_code"] .source-tree__dot {
   mask-image: url("../assets/agents/minimax-code.svg");
   color: var(--text);
 }
 
-.source-tree__item[data-source-agent="grok"] .source-tree__dot,
-.settings-source-card[data-source-agent="grok"] .source-tree__dot {
+[data-source-agent="grok"] .source-tree__dot {
   mask-image: url("../assets/agents/grok.svg");
 }
 
-.source-tree__item[data-source-agent="deepseek"] .source-tree__dot,
-.settings-source-card[data-source-agent="deepseek"] .source-tree__dot {
+[data-source-agent="deepseek"] .source-tree__dot {
   mask-image: url("../assets/agents/deepseek.svg");
 }
 
-.source-tree__item[data-source-agent="jetbrains_air"] .source-tree__dot,
-.settings-source-card[data-source-agent="jetbrains_air"] .source-tree__dot {
+[data-source-agent="jetbrains_air"] .source-tree__dot {
   mask-image: url("../assets/agents/jetbrains.svg");
 }
 
 /* 较新接入的来源：与老来源一致的品牌语义色。cursor/grok/deepseek/jetbrains
    为黑白品牌（官方标志即黑白方块/单色标志），图标随文字色。 */
-.source-tree__item[data-source-agent="cursor"] .source-tree__dot,
-.settings-source-card[data-source-agent="cursor"] .source-tree__dot,
-.source-tree__item[data-source-agent="grok"] .source-tree__dot,
-.settings-source-card[data-source-agent="grok"] .source-tree__dot,
-.source-tree__item[data-source-agent="deepseek"] .source-tree__dot,
-.settings-source-card[data-source-agent="deepseek"] .source-tree__dot,
-.source-tree__item[data-source-agent="jetbrains_air"] .source-tree__dot,
-.settings-source-card[data-source-agent="jetbrains_air"] .source-tree__dot {
+[data-source-agent="cursor"] .source-tree__dot,
+[data-source-agent="grok"] .source-tree__dot,
+[data-source-agent="deepseek"] .source-tree__dot,
+[data-source-agent="jetbrains_air"] .source-tree__dot {
   color: var(--text);
 }
 
-.source-tree__item[data-source-agent="devin"] .source-tree__dot,
-.settings-source-card[data-source-agent="devin"] .source-tree__dot {
+[data-source-agent="devin"] .source-tree__dot {
   color: var(--src-devin);
 }
 
-.source-tree__item[data-source-agent="copilot"] .source-tree__dot,
-.settings-source-card[data-source-agent="copilot"] .source-tree__dot {
+[data-source-agent="copilot"] .source-tree__dot {
   color: var(--src-copilot);
 }
 
-.source-tree__item[data-source-agent="hermes"] .source-tree__dot,
-.settings-source-card[data-source-agent="hermes"] .source-tree__dot {
+[data-source-agent="hermes"] .source-tree__dot {
   color: var(--src-hermes);
 }
 
@@ -4445,6 +4472,7 @@ body.is-resizing {
 
 .stats-dashboard,
 .tools-dashboard,
+.mcp-dashboard,
 #codex-rollback-dashboard {
   min-height: 0;
   overflow-x: hidden;

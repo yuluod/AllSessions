@@ -34,6 +34,14 @@ import {
 } from "./data.js";
 import { selectSession } from "./session-list.js";
 import { renderWorkspaceStatus } from "./status.js";
+import { createMcpView } from "../mcp-view.js";
+import { syncPaneLayout } from "../pane-layout.js";
+
+let mcpView;
+
+export function renderMcpView() {
+  mcpView?.render();
+}
 
 export async function openActivitySearch(kind, value) {
   state.searchQuery = "";
@@ -67,6 +75,7 @@ export async function activateWorkspaceView(
   panel,
   { refreshQuery = false } = {}
 ) {
+  const viewChanged = state.activeView !== panel;
   state.activeView = panel;
   syncSessionSortControl();
   // 复用同一组筛选控件，统计页也明确展示当前条件，避免隐藏筛选影响结果。
@@ -100,10 +109,18 @@ export async function activateWorkspaceView(
     "#codex-rollback-dashboard"
   );
   const isList = panel === "list";
-  if (!isList) closeInspectorDrawer();
+  if (isList) syncPaneLayout();
+  else closeInspectorDrawer();
   codexRollbackDashboard?.classList.add("hidden");
   renderActiveFilters();
   renderWorkspaceStatus();
+  if (panel === "mcp") {
+    mcpView ??= createMcpView(document.querySelector("#mcp-page"), fetchJson);
+    void mcpView.load();
+    if (viewChanged && window.matchMedia(MOBILE_LAYOUT_QUERY).matches) {
+      scrollToWorkspaceSection(document.querySelector(".mcp-dashboard"));
+    }
+  }
   if (isList && refreshQuery) await refreshWorkspace(["query", "stats"]);
   else if (isList && state.sessionsDirty)
     await loadSessions({ background: true });

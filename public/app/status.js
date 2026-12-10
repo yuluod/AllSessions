@@ -11,9 +11,11 @@ import {
 import { activeFilterEntries } from "./filters.js";
 
 function renderSourceRail() {
+  const filterView =
+    state.activeView === "list" || state.activeView === "stats";
   if (elements.sourceRailHint) {
     elements.sourceRailHint.textContent = t(
-      state.activeView === "tools" ? "sourceRailOpenSessions" : "sourceRailHint"
+      filterView ? "sourceRailHint" : "sourceRailOpenSessions"
     );
   }
   // 来源计数与项目计数同口径：只含当前显示开关下可见的会话，
@@ -25,8 +27,9 @@ function renderSourceRail() {
       state.filters.source_kind,
       sourceCounts
     );
-    button.classList.toggle("active", item.active);
-    button.setAttribute("aria-pressed", item.active ? "true" : "false");
+    button.classList.toggle("active", filterView && item.active);
+    if (filterView) button.setAttribute("aria-pressed", String(item.active));
+    else button.removeAttribute("aria-pressed");
     const count = button.querySelector("[data-source-count]");
     if (count) {
       const changed = (count.firstChild?.textContent ?? "") !== item.count;

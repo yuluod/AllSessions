@@ -99,7 +99,7 @@ async function setSidebarFilter(key, value, { refreshUnchanged = false } = {}) {
     syncFilterControls();
     syncUrl();
   }
-  if (state.activeView === "tools") {
+  if (state.activeView !== "list" && state.activeView !== "stats") {
     await activateWorkspaceView("list", { refreshQuery });
     if (
       state.activeView === "list" &&

@@ -380,6 +380,8 @@
 /* 表单共用底色、边框、箭头与焦点；宽度仍由页面布局决定。 */
 .field select,
 .field input,
+.mcp-field select,
+.mcp-field input,
 .session-filter-field select,
 .settings-general-row select,
 .settings-root-row input,
@@ -397,6 +399,7 @@
 }
 
 .field select,
+.mcp-field select,
 .session-filter-field select,
 .settings-general-row select,
 .bulk-actions select {
@@ -409,6 +412,7 @@
 }
 
 .field :is(input, select):focus-visible,
+.mcp-field :is(input, select):focus-visible,
 .session-filter-field select:focus-visible,
 .settings-general-row select:focus-visible,
 .settings-root-row input:focus-visible,
@@ -461,6 +465,7 @@
 }
 
 .field :is(input, select):disabled,
+.mcp-field :is(input, select):disabled,
 .session-filter-field select:disabled,
 .settings-general-row select:disabled,
 .settings-root-row input:disabled,

@@ -106,6 +106,7 @@ import {
 } from "./app/status.js";
 import {
   activateWorkspaceView,
+  renderMcpView,
   bindTauriTrayEvents,
   closeTopDialogFromKeyboard,
   isEditableShortcutTarget,
@@ -196,6 +197,7 @@ function rerenderLocalizedContent() {
   syncTrayLanguage();
   maintenanceController.renderLocalized();
   updateController.renderLocalized();
+  renderMcpView();
   handoffController?.onLanguageChanged();
 }
 function isDesktopRuntimeUnavailable(error) {

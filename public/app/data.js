@@ -53,6 +53,8 @@ import {
   renderDetailTags,
   renderPropsPanel,
   renderRawEvents,
+  setDetailLoading,
+  setDetailPane,
   setDetailPlaceholder,
   setPropsPlaceholder,
   showSelectSessionPlaceholder,
@@ -70,7 +72,13 @@ export async function loadSessionDetail(
   id,
   { silent = false, initial = false, live = false } = {}
 ) {
+  if (!id || state.selectedSessionKey !== id) return false;
   const request = detailRequestGate.begin();
+  const finishLoading = () => setDetailLoading(false);
+  if (!live) {
+    setDetailLoading(true);
+    request.signal.addEventListener("abort", finishLoading, { once: true });
+  }
   try {
     const around =
       isSearchActive() && state.selectedSearchHit?.sessionKey === id
@@ -86,7 +94,7 @@ export async function loadSessionDetail(
       }
     );
     if (!request.isCurrent() || state.selectedSessionKey !== id) return false;
-    // 本地 IPC 常在一帧内返回，先让列表高亮与加载占位绘制出来，再做重渲染。
+    // 本地 IPC 常在一帧内返回，先绘制列表高亮和加载提示，再渲染详情。
     await nextPaint();
     if (!request.isCurrent() || state.selectedSessionKey !== id) return false;
     // 请求期间用户仍可能滚动；仅在替换内容前记录最新阅读位置。
@@ -120,8 +128,7 @@ export async function loadSessionDetail(
       elements.conversationDescToggle.checked = state.conversationDesc;
     }
     syncRoleFilterButtons();
-    elements.detailEmpty.classList.add("hidden");
-    elements.detailView.classList.remove("hidden");
+    setDetailPane("content");
     syncDetailTitle(detail.summary);
     renderDetailTags(detail.summary);
     syncSessionWorkspaceControls(detail.summary);
@@ -183,22 +190,28 @@ export async function loadSessionDetail(
     }
     return true;
   } catch (error) {
-    if (isAbortError(error) || !request.isCurrent()) return false;
+    if (
+      isAbortError(error) ||
+      !request.isCurrent() ||
+      state.selectedSessionKey !== id
+    )
+      return false;
     console.error(error);
     if (silent) return false;
     showError(`${t("loadDetailFailed")}: ${error.message}`);
-    if (state.selectedSessionKey === id) {
-      state.currentDetail = null;
-      handoffController?.onDetailChanged();
-      elements.detailView.classList.add("hidden");
-      elements.detailEmpty.classList.remove("hidden");
-      // 与列表/统计等失败面一致：详情失败占位提供就地重试，
-      // 而不是只有错误文案。进入普通空态时按钮由占位渲染移除。
-      setDetailPlaceholder(t("loadDetailFailed"), error.message, true);
-      mountDetailRetryAction();
-      setPropsPlaceholder(t("loadDetailFailed"));
-    }
+    state.currentDetail = null;
+    handoffController?.onDetailChanged();
+    setDetailPane("empty");
+    // 详情失败时可以就地重试。进入普通空态时移除重试按钮。
+    setDetailPlaceholder(t("loadDetailFailed"), error.message);
+    mountDetailRetryAction();
+    setPropsPlaceholder(t("loadDetailFailed"));
     return false;
+  } finally {
+    if (!live) {
+      request.signal.removeEventListener("abort", finishLoading);
+      if (request.isCurrent()) finishLoading();
+    }
   }
 }
 

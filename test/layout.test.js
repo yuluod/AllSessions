@@ -1134,11 +1134,13 @@ test("搜索位于列表中，统计页提供筛选控件挂载位置", async ()
   assert.doesNotMatch(html, /class="workspace-filter-toolbar"/);
 });
 
-test("空态切换保留快捷操作节点，并在加载结束后恢复显示", async () => {
+test("详情加载保留当前画面，只显示进度并暂停旧详情的操作", async () => {
+  const html = await readProjectFile("public/index.html");
+  assert.match(
+    html,
+    /<div\s+id="detail-loading"[^>]+hidden>\s*<span\s+class="visually-hidden"\s+role="status"[^>]*>\s*正在读取会话…\s*<\/span>/
+  );
   const source = await readProjectFile("public/app/detail-view.js");
-  const definition = source
-    .match(/export function setDetailPlaceholder\([^]*?\n\}/)[0]
-    .replace("export ", "");
   const createNode = () => ({
     textContent: "",
     hidden: false,
@@ -1150,28 +1152,57 @@ test("空态切换保留快捷操作节点，并在加载结束后恢复显示",
   });
   const heading = createNode();
   const copy = createNode();
-  const hints = createNode();
-  const actions = createNode();
   const detailEmpty = {
+    ...createNode(),
     querySelector: (selector) => (selector === "h2" ? heading : copy),
-    querySelectorAll: () => [hints, actions],
   };
-  const context = vm.createContext({ elements: { detailEmpty } });
-  vm.runInContext(definition, context);
-  vm.runInContext('setDetailPlaceholder("加载中")', context);
-  assert.equal(actions.classList.hidden, true);
-  assert.equal(hints.classList.hidden, true);
-  assert.equal(copy.classList.hidden, true);
-  vm.runInContext('setDetailPlaceholder("选择会话", "说明", true)', context);
-  assert.equal(actions.classList.hidden, false);
-  assert.equal(hints.classList.hidden, false);
+  const detailLoading = createNode();
+  const detailView = createNode();
+  const propsContent = createNode();
+  const state = { currentDetail: null };
+  const context = vm.createContext({
+    state,
+    elements: { detailEmpty, detailLoading, detailView, propsContent },
+  });
+  for (const name of [
+    "setDetailPane",
+    "setDetailLoading",
+    "setDetailPlaceholder",
+  ]) {
+    const definition = source
+      .match(new RegExp(`export function ${name}\\([^]*?\\n\\}`))[0]
+      .replace("export ", "");
+    vm.runInContext(definition, context);
+  }
+  vm.runInContext('setDetailPane("empty"); setDetailLoading(true)', context);
+  assert.equal(detailLoading.hidden, false);
+  assert.equal(detailEmpty.classList.hidden, false);
+  assert.equal(detailView.classList.hidden, true);
+  vm.runInContext('setDetailPane("content")', context);
+  assert.equal(detailEmpty.classList.hidden, true);
+  assert.equal(detailView.classList.hidden, false);
+  assert.equal(detailLoading.hidden, false);
+  assert.equal(detailView.inert, true);
+  assert.equal(propsContent.inert, true);
+  state.currentDetail = { summary: { _key: "new" } };
+  vm.runInContext("setDetailLoading(false)", context);
+  assert.equal(detailLoading.hidden, true);
+  assert.equal(detailView.inert, false);
+  assert.equal(propsContent.inert, false);
+  state.currentDetail = null;
+  vm.runInContext("setDetailLoading(true)", context);
+  assert.equal(detailView.classList.hidden, false);
+  assert.equal(detailView.inert, true);
+  vm.runInContext('setDetailPane("empty")', context);
+  assert.equal(detailEmpty.classList.hidden, false);
+  assert.equal(detailView.classList.hidden, true);
+  vm.runInContext('setDetailPlaceholder("选择会话", "说明")', context);
   assert.equal(copy.classList.hidden, false);
   assert.equal(heading.textContent, "选择会话");
   vm.runInContext(
-    'setDetailPlaceholder("Select a session", "Description", true)',
+    'setDetailPlaceholder("Select a session", "Description")',
     context
   );
-  assert.equal(actions.classList.hidden, false);
   assert.equal(heading.textContent, "Select a session");
 });
 

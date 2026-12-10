@@ -33,7 +33,7 @@ import {
   renderActiveFilters,
   syncUrl,
 } from "./filters.js";
-import { setDetailPlaceholder, setPropsPlaceholder } from "./detail-view.js";
+import { setDetailLoading } from "./detail-view.js";
 import {
   loadSessions,
   loadStats,
@@ -465,24 +465,15 @@ export function selectSession(
     buttonEl?.classList.add("active");
     syncUrl();
     clearTimeout(detailDebounce);
-    // j/k 快速移动时保留当前详情内容，占位等到防抖到期真正发请求时再切，
-    // 避免"加载中"逐键闪烁；点击等立即加载的路径照旧先给加载反馈。
-    const showLoadingPlaceholder = () => {
-      setPropsPlaceholder(t("loading"));
-      elements.detailView.classList.add("hidden");
-      elements.detailEmpty.classList.remove("hidden");
-      setDetailPlaceholder(t("loading"));
-    };
     if (deferDetail) {
+      setDetailLoading(true);
       detailDebounce = setTimeout(() => {
         detailDebounce = null;
-        showLoadingPlaceholder();
-        loadSessionDetail(key);
+        if (state.selectedSessionKey === key) void loadSessionDetail(key);
       }, 140);
     } else {
       detailDebounce = null;
-      showLoadingPlaceholder();
-      loadSessionDetail(key);
+      void loadSessionDetail(key);
     }
     syncSessionRovingTabindex();
   }

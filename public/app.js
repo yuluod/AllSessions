@@ -182,8 +182,8 @@ function rerenderLocalizedContent() {
     );
     renderRawEvents(state.currentDetail.raw_events);
     updateTabs();
-  } else {
-    setDetailPlaceholder(t("selectSession"), t("selectSessionDesc"), true);
+  } else if (elements.detailLoading.hidden) {
+    setDetailPlaceholder(t("selectSession"), t("selectSessionDesc"));
     setPropsPlaceholder(t("selectSession"));
   }
   updateBulkToolbar();

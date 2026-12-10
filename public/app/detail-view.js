@@ -473,27 +473,32 @@ export function updateTabs() {
     conversationActive ? "true" : "false"
   );
 }
-export function setDetailPlaceholder(
-  title,
-  description = "",
-  showActions = false
-) {
+export function setDetailPane(view) {
+  elements.detailEmpty.classList.toggle("hidden", view !== "empty");
+  elements.detailView.classList.toggle("hidden", view !== "content");
+}
+
+export function setDetailLoading(loading) {
+  elements.detailLoading.hidden = !loading;
+  const inactive = loading || !state.currentDetail;
+  elements.detailView.inert = inactive;
+  elements.propsContent.inert = inactive;
+}
+
+export function setDetailPlaceholder(title, description) {
   const heading = elements.detailEmpty.querySelector("h2");
   heading.textContent = title;
   const copy = elements.detailEmpty.querySelector("p");
   copy.textContent = description;
   copy.classList.toggle("hidden", !description);
-  elements.detailEmpty
-    .querySelectorAll(".empty-state-hints, .empty-state-actions")
-    .forEach((element) => element.classList.toggle("hidden", !showActions));
 }
 export function showSelectSessionPlaceholder() {
   detailRequestGate.cancel();
   handoffController?.onDetailChanged();
-  elements.detailView.classList.add("hidden");
-  elements.detailEmpty.classList.remove("hidden");
+  setDetailPane("empty");
+  setDetailLoading(false);
   // 普通空态不保留失败场景注入的重试按钮。
   elements.detailEmpty.querySelector("#detail-retry-action")?.remove();
-  setDetailPlaceholder(t("selectSession"), t("selectSessionDesc"), true);
+  setDetailPlaceholder(t("selectSession"), t("selectSessionDesc"));
   setPropsPlaceholder(t("selectSession"));
 }

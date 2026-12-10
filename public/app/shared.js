@@ -201,6 +201,7 @@ export const elements = {
   statusFilterText: document.querySelector("#status-filter-text"),
   statusLanguage: document.querySelector("#status-language"),
   detailEmpty: document.querySelector("#detail-empty"),
+  detailLoading: document.querySelector("#detail-loading"),
   detailView: document.querySelector("#detail-view"),
   detailTitle: document.querySelector("#detail-title"),
   detailTags: document.querySelector("#detail-tags"),

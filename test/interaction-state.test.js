@@ -405,6 +405,8 @@ function dataEnvironment() {
   };
   for (const name of [
     "syncRoleFilterButtons",
+    "setDetailLoading",
+    "setDetailPane",
     "syncDetailTitle",
     "renderDetailTags",
     "syncSessionWorkspaceControls",
@@ -436,6 +438,46 @@ test("同一会话实时更新保留角色、会话内搜索和阅读位置，�
   await app.loadSessionDetail("one");
   assert.equal(globals.state.roleFilter, "");
   assert.equal(globals.state.detailQuery, "全局词");
+});
+
+test("切换详情时只有最新请求可以收起加载提示，取消时立即收起", async () => {
+  const globals = dataEnvironment();
+  const requests = new Map();
+  globals.fetchJson = (url) =>
+    new Promise((resolve) => {
+      const key = url.split("/").at(-1);
+      requests.set(key, () =>
+        resolve({
+          summary: { _key: key },
+          conversation_messages: [],
+          raw_events: [],
+        })
+      );
+    });
+  let loading = false;
+  globals.setDetailLoading = (value) => (loading = value);
+  const app = await loadModule("app/data.js", globals);
+  const select = (key) => {
+    changeSessionSelection(globals.state, key, null, globals.detailRequestGate);
+    return app.loadSessionDetail(key);
+  };
+  const first = select("two");
+  assert.equal(loading, true);
+  const latest = select("three");
+  requests.get("two")();
+  assert.equal(await first, false);
+  assert.equal(loading, true);
+  assert.equal(globals.state.currentDetail, null);
+  requests.get("three")();
+  assert.equal(await latest, true);
+  assert.equal(loading, false);
+  assert.equal(globals.state.currentDetail.summary._key, "three");
+  const cancelled = select("four");
+  assert.equal(loading, true);
+  globals.detailRequestGate.cancel();
+  assert.equal(loading, false);
+  requests.get("four")();
+  assert.equal(await cancelled, false);
 });
 
 test("未变化的会话后台刷新不重新请求详情，也不取消正在进行的详情请求", async () => {

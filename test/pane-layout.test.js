@@ -118,7 +118,7 @@ test("侧栏收起状态持久化并同步无障碍标签", () => {
   assert.equal(storage.get("allsessions_source_rail_collapsed"), "true");
 });
 
-test("紧凑会话页为正文留空间，MCP 页释放列表占用并恢复来源栏偏好", () => {
+test("紧凑会话页为正文留空间，切换 MCP 页后来源栏宽度保持不变", () => {
   const values = new Map();
   const layout = { dataset: { view: "list" } };
   const { document, window } = globalThis;
@@ -147,7 +147,8 @@ test("紧凑会话页为正文留空间，MCP 页释放列表占用并恢复来�
     assert.equal(values.has("--list-w"), false);
     layout.dataset.view = "mcp";
     syncPaneLayout();
-    assert.equal(values.get("--rail-w"), "400px");
+    // 列表页受正文预算压到 390px，切到 MCP 页不应突然弹回偏好 400px。
+    assert.equal(values.get("--rail-w"), "390px");
     assert.equal(values.has("--list-w"), false);
     window.innerWidth = 760;
     syncPaneLayout();

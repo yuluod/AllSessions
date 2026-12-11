@@ -27,6 +27,10 @@ let compactQuery = null;
 let railCollapseQuery = null;
 let railCollapsed = false;
 let storedWidths = {};
+// 列表页会按正文预算压缩来源栏；切到 MCP / 统计等视图时列表栏让出空间，
+// 若按存储偏好重算，来源栏会突然弹宽。记录当前生效宽度，切换视图时沿用，
+// 回到列表页再恢复预算约束。
+let appliedRailWidth = null;
 
 function paneElement(pane) {
   return document.querySelector(PANES[pane].paneSelector);
@@ -80,7 +84,11 @@ export function syncPaneLayout() {
   const compact = compactQuery?.matches === true;
   for (const config of Object.values(PANES))
     root.style.removeProperty(config.varName);
-  if (railCollapseQuery?.matches) return;
+  if (railCollapseQuery?.matches) {
+    // 手机布局下来源栏整幅展示，宽度由响应式样式接管。
+    appliedRailWidth = null;
+    return;
+  }
 
   const collapsed = railShell()?.classList.contains("rail-collapsed") === true;
   const layout = document.querySelector(".app-layout");
@@ -104,7 +112,9 @@ export function syncPaneLayout() {
   let widths = {
     rail: collapsed
       ? pixels("--rail-collapsed-w", 56)
-      : Math.min(railMax, storedWidths.rail || pixels("--rail-w", 260)),
+      : !listVisible && appliedRailWidth != null
+        ? appliedRailWidth
+        : Math.min(railMax, storedWidths.rail || pixels("--rail-w", 260)),
   };
   if (listVisible && !compact) {
     widths = fitPaneWidths({
@@ -122,6 +132,8 @@ export function syncPaneLayout() {
     if (widths[pane] == null) continue;
     root.style.setProperty(config.varName, `${widths[pane]}px`);
   }
+  // 收起态宽度由 CSS 接管不记录；其余情况记录生效值，供切换视图时沿用。
+  appliedRailWidth = collapsed || widths.rail == null ? null : widths.rail;
   document.querySelectorAll("[data-pane-resizer]").forEach((handle) => {
     const pane = handle.dataset.paneResizer;
     if (widths[pane] == null) return;
@@ -138,11 +150,15 @@ function setPaneWidth(pane, width) {
   const clamped = clampWidth(pane, width);
   if (!clamped) return;
   storedWidths[pane] = clamped;
+  // 拖拽 / 键盘调整的新宽度要立即生效：非列表页沿用记录值，这里先更新，
+  // 避免同步时被拉回切换视图前的宽度。
+  if (pane === "rail") appliedRailWidth = clamped;
   syncPaneLayout();
 }
 
 function resetPaneWidth(pane) {
   delete storedWidths[pane];
+  if (pane === "rail") appliedRailWidth = null;
   syncPaneLayout();
   persistWidths();
 }

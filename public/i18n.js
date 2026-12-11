@@ -827,6 +827,9 @@ const DICT = {
     settingsLanguageHint: "用于界面文案、日期和时间格式",
     settingsKeepRunning: "关闭窗口后继续运行",
     settingsKeepRunningHint: "保留菜单栏或系统托盘入口，便于快速重新打开",
+    settingsHideDock: "关闭窗口后隐藏程序坞图标",
+    settingsHideDockHint:
+      "仅限 macOS：窗口关闭时不在程序坞和 ⌘Tab 中显示，保留菜单栏图标，重新打开窗口后恢复",
     settingsLaunchAtLogin: "登录后自动启动",
     settingsLaunchAtLoginHint: "开机登录时自动运行并驻留托盘",
     settingsStartupUpdates: "启动时检查更新",
@@ -1908,6 +1911,9 @@ const DICT = {
     settingsKeepRunning: "Keep running after closing the window",
     settingsKeepRunningHint:
       "Keep the menu bar or system tray entry available for quick access",
+    settingsHideDock: "Hide the Dock icon when the window is closed",
+    settingsHideDockHint:
+      "macOS only: while the window is closed, keep only the menu bar icon and stay out of the Dock and ⌘Tab; the Dock icon returns when the window reopens",
     settingsLaunchAtLogin: "Launch at login",
     settingsLaunchAtLoginHint:
       "Start automatically when you log in and stay in the tray",

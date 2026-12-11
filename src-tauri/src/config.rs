@@ -64,6 +64,9 @@ pub struct Preferences {
     pub app_icon: String,
     /// 允许把会话内容中的 http/https/mailto 链接交给系统打开；默认关闭。
     pub open_external_links: bool,
+    /// 关闭窗口后不在程序坞显示（仅 macOS 有实际行为）；默认开启。
+    /// 只在 `keep_running_in_tray` 为真时起作用，菜单栏图标始终保留。
+    pub hide_dock_icon_when_closed: bool,
 }
 
 impl Default for Preferences {
@@ -76,6 +79,7 @@ impl Default for Preferences {
             terminal_custom: String::new(),
             app_icon: "default".to_string(),
             open_external_links: false,
+            hide_dock_icon_when_closed: true,
         }
     }
 }
@@ -409,6 +413,18 @@ mod tests {
                 .unwrap()
                 .open_external_links
         );
+        // 旧配置缺少该字段时沿用默认：关闭窗口后退出程序坞 / 任务栏。
+        assert!(
+            parse_preferences(&json!({}))
+                .unwrap()
+                .hide_dock_icon_when_closed
+        );
+        assert!(
+            !parse_preferences(&json!({ "hide_dock_icon_when_closed": false }))
+                .unwrap()
+                .hide_dock_icon_when_closed
+        );
+        assert!(parse_preferences(&json!({ "hide_dock_icon_when_closed": "yes" })).is_err());
         assert!(parse_preferences(&json!({ "keep_running_in_tray": "yes" })).is_err());
         assert!(parse_preferences(&json!({ "unknown": true })).is_err());
     }

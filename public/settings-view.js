@@ -119,6 +119,7 @@ export function createSettingsController({
   let activeTab = "general";
   let savedPreferences = null;
   let latestPayload = null;
+  let preferenceControlsLocked = false;
   let savedSources = null;
   let savingSources = false;
   let loading = false;
@@ -1022,6 +1023,8 @@ export function createSettingsController({
       terminal_custom: preferences.terminal_custom || "",
       app_icon: preferences.app_icon || "default",
       open_external_links: preferences.open_external_links === true,
+      hide_dock_icon_when_closed:
+        preferences.hide_dock_icon_when_closed === true,
     };
     if (elements.settingsOpenExternalLinks) {
       elements.settingsOpenExternalLinks.checked =
@@ -1030,6 +1033,17 @@ export function createSettingsController({
     if (elements.settingsKeepRunning) {
       elements.settingsKeepRunning.checked =
         savedPreferences.keep_running_in_tray;
+    }
+    if (elements.settingsHideDock) {
+      elements.settingsHideDock.checked =
+        savedPreferences.hide_dock_icon_when_closed;
+    }
+    // 程序坞开关只在 macOS 有实际行为；保存失败回退渲染的载荷可能缺失
+    // 该字段，此时沿用最近一次完整载荷的取值。
+    if (elements.settingsHideDockRow) {
+      elements.settingsHideDockRow.hidden =
+        (payload?.hide_dock_supported ?? latestPayload?.hide_dock_supported) !==
+        true;
     }
     if (elements.settingsLaunchAtLogin) {
       elements.settingsLaunchAtLogin.checked = savedPreferences.launch_at_login;
@@ -1069,6 +1083,7 @@ export function createSettingsController({
         ?.classList.toggle("hidden", options.length === 0);
     }
     syncTerminalCustomPick();
+    syncHideDockAvailability();
   }
 
   // 选中“自定义”时显示选择按钮；已选路径时按钮上显示应用名。
@@ -1089,9 +1104,25 @@ export function createSettingsController({
     return base.endsWith(".app") ? base.slice(0, -4) : base;
   }
 
+  // 关闭「继续运行」时该开关不生效，但保留已选值，重新开启后恢复。
+  function hideDockUnavailable() {
+    return savedPreferences?.keep_running_in_tray === false;
+  }
+
+  function syncHideDockAvailability() {
+    if (elements.settingsHideDock) {
+      elements.settingsHideDock.disabled =
+        preferenceControlsLocked || hideDockUnavailable();
+    }
+  }
+
   function setPreferenceControlsDisabled(disabled) {
+    preferenceControlsLocked = disabled;
     if (elements.settingsKeepRunning) {
       elements.settingsKeepRunning.disabled = disabled;
+    }
+    if (elements.settingsHideDock) {
+      elements.settingsHideDock.disabled = disabled || hideDockUnavailable();
     }
     if (elements.settingsLaunchAtLogin) {
       elements.settingsLaunchAtLogin.disabled = disabled;
@@ -1232,6 +1263,8 @@ export function createSettingsController({
         savedPreferences.app_icon ||
         "default",
       open_external_links: elements.settingsOpenExternalLinks?.checked === true,
+      // 「继续运行」关闭时该开关被禁用，勾选值原样回传，不会被清空。
+      hide_dock_icon_when_closed: elements.settingsHideDock?.checked === true,
     };
     setPreferenceControlsDisabled(true);
     setStatus(t("settingsSaving"));
@@ -1511,6 +1544,7 @@ export function createSettingsController({
     );
     elements.settingsLicenseLink?.addEventListener("click", openExternalLink);
     elements.settingsKeepRunning?.addEventListener("change", savePreferences);
+    elements.settingsHideDock?.addEventListener("change", savePreferences);
     elements.settingsLaunchAtLogin?.addEventListener("change", savePreferences);
     elements.settingsOpenExternalLinks?.addEventListener(
       "change",

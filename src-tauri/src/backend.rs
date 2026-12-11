@@ -100,6 +100,8 @@ impl BackendState {
             "config_path": self.config_path.as_ref().map(|path| path.to_string_lossy()),
             "sources": serde_json::to_value(&config.sources).map_err(|error| error.to_string())?,
             "preferences": serde_json::to_value(&config.preferences).map_err(|error| error.to_string())?,
+            // 程序坞开关只在 macOS 有实际行为，其他平台据此隐藏该行。
+            "hide_dock_supported": cfg!(target_os = "macos"),
             "resolved": crate::sessions::describe_sources(&config.sources),
             "inherited": crate::sessions::describe_inherited_sources(),
             "protected": crate::sessions::describe_protected_sources(&config.sources),
@@ -161,6 +163,16 @@ impl BackendState {
             .map_err(lock_error)?
             .preferences
             .keep_running_in_tray)
+    }
+
+    /// 关闭窗口后是否让应用退出程序坞 / 任务栏。
+    pub fn hide_dock_icon_when_closed(&self) -> Result<bool, String> {
+        Ok(self
+            .config
+            .lock()
+            .map_err(lock_error)?
+            .preferences
+            .hide_dock_icon_when_closed)
     }
 
     pub fn check_updates_on_startup(&self) -> Result<bool, String> {

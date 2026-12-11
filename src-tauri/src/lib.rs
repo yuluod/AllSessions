@@ -60,7 +60,48 @@ fn transparentize_tray_background(rgba: &mut [u8]) {
     }
 }
 
+/// 关闭窗口后是否让应用退出程序坞 / 任务栏：只有继续驻留托盘时才谈得上隐藏，
+/// 否则进程直接退出，图标随应用一起消失。
+fn should_hide_dock(keep_running: bool, hide_when_closed: bool) -> bool {
+    keep_running && hide_when_closed
+}
+
+/// 关闭窗口后让应用退出程序坞 / 任务栏。macOS 的程序坞图标属于应用而不是
+/// 窗口，窗口全部隐藏后图标仍在，需要在运行时改写激活策略：`Accessory`
+/// 下程序坞与 ⌘Tab 不再出现，菜单栏状态项（托盘图标）不受影响；`Regular`
+/// 恢复常规前台应用。Windows 与 Linux 的任务栏列的是窗口，窗口隐藏后条目
+/// 自行消失，无需额外处理。
+fn apply_dock_visibility(app: &tauri::AppHandle, hidden: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::ActivationPolicy;
+        let policy = if hidden {
+            ActivationPolicy::Accessory
+        } else {
+            ActivationPolicy::Regular
+        };
+        if let Err(error) = app.set_activation_policy(policy) {
+            eprintln!("切换程序坞可见性失败：{error}");
+            return;
+        }
+        // 回到前台后补一次图标，避免程序坞图标退回应用包自带的那张。
+        if !hidden && let Some(state) = app.try_state::<BackendState>() {
+            let icon = state.app_icon();
+            if icon != app_icon::ICON_DEFAULT {
+                app_icon::apply(app, &icon);
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, hidden);
+    }
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
+    // 先恢复程序坞图标再显示窗口：窗口可见时应用必须留在程序坞，
+    // 否则用户既看不到窗口入口，也无法从程序坞退出。
+    apply_dock_visibility(app, false);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -411,10 +452,22 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                match window.state::<BackendState>().keep_running_in_tray() {
+                let state = window.state::<BackendState>();
+                match state.keep_running_in_tray() {
                     Ok(true) => {
                         api.prevent_close();
                         let _ = window.hide();
+                        // 读取失败时保留程序坞图标：隐藏窗口已经满足「继续运行」，
+                        // 再让图标消失只会让应用更难找回。
+                        match state.hide_dock_icon_when_closed() {
+                            Ok(hide) if should_hide_dock(true, hide) => {
+                                apply_dock_visibility(window.app_handle(), true);
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                eprintln!("读取隐藏程序坞图标设置失败：{error}");
+                            }
+                        }
                     }
                     Ok(false) => window.app_handle().exit(0),
                     Err(error) => {
@@ -453,10 +506,20 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        TRAY_MENU_TITLE_WIDTH, compact_menu_text, transparent_tray_icon,
+        TRAY_MENU_TITLE_WIDTH, compact_menu_text, should_hide_dock, transparent_tray_icon,
         transparentize_tray_background, tray_session_label,
     };
     use serde_json::json;
+
+    #[test]
+    fn 只有继续驻留托盘时才隐藏程序坞图标() {
+        assert!(should_hide_dock(true, true));
+        // 开关关闭时保持现状，窗口关闭后程序坞图标照常显示。
+        assert!(!should_hide_dock(true, false));
+        // 关闭窗口即退出时没有隐藏图标的余地。
+        assert!(!should_hide_dock(false, true));
+        assert!(!should_hide_dock(false, false));
+    }
 
     #[test]
     fn 托盘图标会移除白色方形背景() {

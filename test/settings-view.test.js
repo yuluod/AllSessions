@@ -8,6 +8,53 @@ globalThis.localStorage = {
 
 const { summarizeSourceSupport } = await import("../public/settings-view.js");
 
+test("程序坞开关按平台支持情况切换 HTML 隐藏属性", async (context) => {
+  const { createSettingsController } =
+    await import("../public/settings-view.js");
+  let supported = true;
+  const { document, window } = globalThis;
+  context.after(() => {
+    globalThis.document = document;
+    globalThis.window = window;
+  });
+  globalThis.document = {
+    documentElement: { classList: { add() {}, remove() {} } },
+  };
+  globalThis.window = {
+    __TAURI__: {
+      core: {
+        invoke: async () => ({
+          sources: {},
+          preferences: {},
+          hide_dock_supported: supported,
+        }),
+      },
+    },
+  };
+  const row = { hidden: true, classList: { toggle() {} } };
+  const controller = createSettingsController({
+    elements: {
+      settingsDialog: {
+        open: false,
+        setAttribute() {},
+        showModal() {
+          this.open = true;
+        },
+        close() {
+          this.open = false;
+        },
+      },
+      settingsHideDockRow: row,
+    },
+  });
+  await controller.open();
+  assert.equal(row.hidden, false);
+  controller.close();
+  supported = false;
+  await controller.open();
+  assert.equal(row.hidden, true);
+});
+
 test("重新扫描只更新诊断视图而不覆盖设置草稿", async () => {
   const { readFile } = await import("node:fs/promises");
   const source = await readFile(

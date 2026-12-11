@@ -297,6 +297,8 @@ export const elements = {
   shortcutsHelpBtn: document.querySelector("#shortcuts-help-btn"),
   shortcutsDialogClose: document.querySelector("#shortcuts-dialog-close"),
   settingsKeepRunning: document.querySelector("#settings-keep-running"),
+  settingsHideDock: document.querySelector("#settings-hide-dock"),
+  settingsHideDockRow: document.querySelector("#settings-hide-dock-row"),
   settingsLaunchAtLogin: document.querySelector("#settings-launch-at-login"),
   settingsOpenExternalLinks: document.querySelector(
     "#settings-open-external-links"

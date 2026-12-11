@@ -344,6 +344,21 @@
   opacity: 0.5;
 }
 
+/* 未检测到：虚线边框表达「暂不可用」，区别于加载中的整体置灰。 */
+.mcp-agent-row.is-undetected {
+  border-style: dashed;
+  background: color-mix(in srgb, var(--surface-sunken) 42%, transparent);
+}
+
+.mcp-agent-row.is-undetected .mcp-agent-chip {
+  opacity: 0.62;
+}
+
+/* 已启用服务的行跟随勾选态描边，与右侧配置状态互相呼应。 */
+.mcp-agent-row:not(.is-undetected):has(.mcp-agent-check input:checked) {
+  border-color: color-mix(in srgb, var(--accent-strong) 42%, var(--line));
+}
+
 .mcp-agent-check {
   display: grid;
   flex: 0 0 36px;
@@ -371,9 +386,15 @@
 .mcp-agent-manual {
   align-self: center;
   flex: none;
-  padding-inline-end: 8px;
+  margin-inline-end: 8px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--badge-radius);
+  background: var(--surface-sunken);
   color: var(--text-secondary);
-  font-size: 0.68rem;
+  font-size: 0.64rem;
+  font-weight: 650;
+  letter-spacing: 0.02em;
 }
 
 /* 右栏：选中 Agent 的配置操作与实时代码预览 */
@@ -394,6 +415,14 @@
   gap: 10px 16px;
   padding-bottom: 12px;
   border-bottom: 1px solid var(--line);
+}
+
+/* 路径与范围说明做成安静的信息条，和下方配置块形成同宽的两段结构。 */
+.mcp-agent-detail .mcp-hint {
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
 }
 
 .mcp-selected-agent {
@@ -494,6 +523,9 @@
 .mcp-config {
   display: grid;
   gap: 8px;
+  align-content: start;
+  /* 详情列与左侧网格等高，预览块撑满剩余高度，避免下方大片留白。 */
+  flex: 1 1 auto;
 }
 
 .mcp-config-summary {
@@ -534,6 +566,8 @@
 }
 
 .mcp-snippet-box {
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: var(--radius-small);
@@ -544,6 +578,7 @@
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  gap: 8px;
   padding: 6px 8px;
   border-bottom: 1px solid var(--line);
   background: var(--surface-sunken);
@@ -556,6 +591,8 @@
 }
 
 .mcp-snippet-box pre {
+  flex: 1 1 auto;
+  min-height: 132px;
   margin: 0;
   padding: 13px 15px;
   overflow-x: auto;

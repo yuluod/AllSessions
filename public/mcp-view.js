@@ -6,6 +6,16 @@ import { sourceAgentForKind } from "./source-rail.js";
 
 const RANGE_KEY = "allsessions_mcp_range";
 
+// 检测到至少一个 Agent 时只保留检测到的；全部未检测到说明探测数据
+// 不可用（如首次扫描未完成），退回全量可选，避免整页被禁用。
+export function selectableClients(clients, projectConfigurations) {
+  if (!clients?.some(({ detected }) => detected === true)) return clients ?? [];
+  return clients.filter(
+    ({ agent, detected }) =>
+      detected !== false || projectConfigurations?.get(agent)?.enabled === true
+  );
+}
+
 export function createMcpView(root, request) {
   const byId = (name) => root.querySelector(`#mcp-${name}`);
   const select = byId("agent-select");
@@ -45,6 +55,14 @@ export function createMcpView(root, request) {
     rangeSelect.value === "custom"
       ? { kind: "custom", from: from.value, to: to.value }
       : { kind: "recent", days: Number(rangeSelect.value) };
+
+  const availableClients = () =>
+    selectableClients(
+      service?.clients,
+      scope === "project" ? configurations : undefined
+    );
+  const automaticSelection = (clients = availableClients()) =>
+    clients.filter((client) => targetFor(client)?.file);
   let savedRange = Object.fromEntries(
     new URLSearchParams(localStorage.getItem(RANGE_KEY) || "")
   );
@@ -63,6 +81,12 @@ export function createMcpView(root, request) {
   }
 
   function render() {
+    const available = availableClients();
+    const selectableAgents = new Set(available.map(({ agent }) => agent));
+    // 读取项目配置期间保留当前选择，状态返回后再判断该 Agent 是否仍可操作。
+    if (service && !readingConfig && !selectableAgents.has(select.value)) {
+      showAgent(available[0]?.agent ?? "");
+    }
     const target = selectedTarget();
     const running = Boolean(service?.range);
     const status = byId("status");
@@ -106,8 +130,7 @@ export function createMcpView(root, request) {
     select.disabled = !service || Boolean(working);
     const scopedProject = scope === "project";
     const hasDirectory = !scopedProject || Boolean(configProject);
-    const automaticClients =
-      service?.clients.filter((client) => targetFor(client)?.file) ?? [];
+    const automaticClients = automaticSelection(available);
     const groups = new Map();
     for (const client of automaticClients) {
       const { file, group } = targetFor(client);
@@ -147,11 +170,16 @@ export function createMcpView(root, request) {
         const result = configurations.get(agent);
         const known = typeof result?.enabled === "boolean";
         const active = agent === select.value;
+        const selectable = selectableAgents.has(agent);
         button.classList.toggle("active", active);
         if (active) button.setAttribute("aria-current", "true");
         else button.removeAttribute("aria-current");
-        button.disabled = select.disabled;
-        checkbox.parentElement.hidden = !automatic;
+        button.disabled = select.disabled || !selectable;
+        button.title = selectable
+          ? agentPresentation(agent).label
+          : t("mcpNotDetected");
+        row.classList.toggle("is-undetected", !selectable);
+        checkbox.parentElement.hidden = !automatic || !selectable;
         checkbox.disabled = select.disabled || !known;
         checkbox.checked = result?.enabled === true;
         checkbox.indeterminate = hasDirectory && !known;
@@ -166,6 +194,7 @@ export function createMcpView(root, request) {
           result?.error ||
           (readingConfig ? t("mcpLoading") : sharedHints.get(agent) || "");
         manual.hidden =
+          !selectable ||
           automatic ||
           !(
             rowTarget ||
@@ -284,6 +313,8 @@ export function createMcpView(root, request) {
       const { results } = await post("config/batch", {
         ...scopeRequest(),
         enabled,
+        // 后端按这份清单执行，保证实际写入范围与界面计数一致。
+        agents: automaticSelection().map(({ agent }) => agent),
       });
       configurations = new Map(results.map((row) => [row.agent, row]));
       feedback.agent = null;
@@ -397,9 +428,8 @@ export function createMcpView(root, request) {
         )
       );
       renderAgentGrid(service.clients);
-      if (service.clients.some(({ agent }) => agent === previous))
-        select.value = previous;
-      showAgent(select.value);
+      // 重建选项后先恢复原选择，再由 render 回落到可操作项。
+      showAgent(previous);
       feedback.batch = null;
       loaded = true;
     });
@@ -466,16 +496,16 @@ export function createMcpView(root, request) {
     });
   }
   pickConfig.addEventListener("click", async () => {
-    const previous = configProject;
+    let directory;
     await perform("pick-config", "agent", async () => {
-      const directory = await open({
+      directory = await open({
         directory: true,
         title: t("mcpChooseConfigDirectory"),
         defaultPath: configProject || undefined,
       });
-      if (directory) configProject = directory;
     });
-    if (configProject !== previous) {
+    if (directory && directory !== configProject) {
+      configProject = directory;
       feedback.agent = null;
       feedback.batch = null;
       await refreshConfigurations();

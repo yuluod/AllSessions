@@ -175,6 +175,26 @@ impl BackendState {
             .hide_dock_icon_when_closed)
     }
 
+    /// 本机探测到会话数据的来源 kind（available_roots > 0），供 MCP 页
+    /// 判断 Agent 是否在使用。锁中毒时仍读取守卫内的数据（fail-open）：
+    /// 探测只是辅助信号，误报「全部未检测到」会让整页 Agent 不可选。
+    pub fn available_sources(&self) -> BTreeSet<String> {
+        let guard = match self.store.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.diagnostics()["sources"]
+            .as_object()
+            .map(|sources| {
+                sources
+                    .iter()
+                    .filter(|(_, entry)| entry["available_roots"].as_u64().unwrap_or(0) > 0)
+                    .map(|(kind, _)| kind.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn check_updates_on_startup(&self) -> Result<bool, String> {
         Ok(self
             .config

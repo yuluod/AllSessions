@@ -6,11 +6,11 @@
 
 在 AllSessions 侧边栏打开「MCP」，点击「启动服务」即可复用桌面端的会话索引。桌面服务覆盖所有已收录的项目，默认检索包含今天在内的最近 7 天。也可以选择最近 30 天，或指定开始和结束日期（含首尾）。按本机日期筛选会话活动和消息，引用回读也遵守所选范围。
 
-在下方选择 Agent，默认使用它支持的用户级配置。切换到「指定项目」后，选择要写入 Agent 配置的目录。
+在下方选择 Agent，默认使用它支持的用户级配置。切换到「指定项目」后，选择要写入 Agent 配置的目录。探测到会话数据或用户级配置的 Agent 可以选择。所选项目中已经启用 AllSessions 的 Agent 也可以管理。其余 Agent 会显示为不可选，悬停可查看原因。未探测到任何 Agent 时，所有 Agent 均可选择。
 
 Agent 名称旁的复选框显示当前范围的配置状态。勾选会添加服务器，取消勾选会移除对应的条目。点击名称可查看配置和接入说明。标记为「手动」的 Agent 按页面提示接入。修改后，在 Agent 里刷新 MCP 或重新打开会话。
 
-「全部勾选」和「取消全部勾选」适用于当前范围内可自动写入配置的所有 Agent。指定项目时，只处理所选目录。遇到冲突或不可写的配置会列出对应的 Agent，其他配置仍会处理。
+「全部勾选」和「取消全部勾选」只作用于当前范围内可选且可自动写入配置的 Agent，实际写入范围与界面计数一致。指定项目时，只处理所选目录。遇到冲突或不可写的配置会列出对应的 Agent，其他配置仍会处理。
 
 新增的用户级直写使用 Claude Code 的 `~/.claude.json`、Grok Build 的 `~/.grok/config.toml`、Oh My Pi 的 `~/.omp/agent/mcp.json`、Kilo CLI 的 `~/.config/kilo/kilo.json`、Devin CLI 的 `~/.config/devin/mcp_config.json` 和 GitHub Copilot CLI 的 `~/.copilot/mcp-config.json`。启用项目级配置后，Agent 仍会按自身规则要求项目或 MCP 服务器信任。
 

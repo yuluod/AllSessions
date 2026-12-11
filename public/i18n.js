@@ -37,6 +37,7 @@ const DICT = {
     mcpChooseConfigDirectory: "选择配置目录",
     mcpConfigureAgent: "为 {name} 配置 AllSessions MCP",
     mcpManual: "手动",
+    mcpNotDetected: "未检测到本机数据或配置",
     mcpScopeUnavailable: "该 Agent 在当前范围没有可用的配置方式。",
     mcpProjectTarget: "项目配置 {file}",
     mcpUserTarget: "用户配置 {file}，适用于该 Agent 的所有项目",
@@ -1060,6 +1061,7 @@ const DICT = {
     mcpChooseConfigDirectory: "Choose configuration folder",
     mcpConfigureAgent: "Configure AllSessions MCP for {name}",
     mcpManual: "Manual",
+    mcpNotDetected: "No local data or config detected",
     mcpScopeUnavailable:
       "This agent has no setup option in the selected scope.",
     mcpProjectTarget: "Project configuration ({file})",

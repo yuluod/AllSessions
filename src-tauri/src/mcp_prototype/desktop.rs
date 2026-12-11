@@ -89,7 +89,7 @@ impl DesktopMcp {
                 "url": url,
                 "range": running.as_ref().map(|service| &service.range),
                 "default_range": ActivityRange::default(),
-                "clients": clients::catalog(&url)?,
+                "clients": clients::catalog_with_detection(&url, &backend.available_sources())?,
             })),
             ("POST", "/api/mcp/start") => {
                 let range = read_range(body)?;

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     env, fs,
     io::{ErrorKind, Write},
     path::{Component, Path, PathBuf},
@@ -54,6 +55,9 @@ struct BatchConfigRequest {
     scope: Scope,
     project: Option<PathBuf>,
     enabled: Option<bool>,
+    /// 界面可见的 Agent 清单：批量只处理这些客户端，保证写入范围与
+    /// 界面计数一致。缺省时保持旧口径（范围内全部客户端）。
+    agents: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -125,6 +129,37 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .map(crate::sessions::expand_tilde)
         .filter(|path| path.is_absolute())
+}
+
+/// 给目录清单标注本机探测结果：用户级配置文件已存在，或对应来源
+/// 探测到会话数据（available_roots > 0）时视为「已检测到」。
+/// 未检测到的 Agent 在设置页保留展示但不可勾选。
+pub(super) fn annotate_detection(clients: &mut Value, detected_sources: &BTreeSet<String>) {
+    let Some(rows) = clients.as_array_mut() else {
+        return;
+    };
+    for row in rows {
+        let agent = row.get("agent").and_then(Value::as_str).unwrap_or_default();
+        let config_present = row["targets"].as_array().is_some_and(|targets| {
+            targets.iter().any(|target| {
+                target.get("scope").and_then(Value::as_str) == Some("user")
+                    && target
+                        .get("file")
+                        .and_then(Value::as_str)
+                        .is_some_and(|file| Path::new(file).exists())
+            })
+        });
+        row["detected"] = json!(config_present || detected_sources.contains(agent));
+    }
+}
+
+pub(super) fn catalog_with_detection(
+    url: &str,
+    detected_sources: &BTreeSet<String>,
+) -> Result<Value, String> {
+    let mut value = serde_json::to_value(catalog(url)?).map_err(|error| error.to_string())?;
+    annotate_detection(&mut value, detected_sources);
+    Ok(value)
 }
 
 pub(super) fn catalog(url: &str) -> Result<Vec<Client>, String> {
@@ -382,6 +417,12 @@ pub(super) fn configure_batch(body: &Value, url: &str) -> Result<Value, String> 
     let project = configuration_project(request.scope, request.project.as_deref())?;
     let results: Vec<_> = catalog(url)?
         .into_iter()
+        .filter(|client| {
+            request
+                .agents
+                .as_ref()
+                .is_none_or(|agents| agents.iter().any(|name| name == client.agent))
+        })
         .filter_map(|client| {
             let target = client.targets.iter().find(|target| {
                 target.scope == request.scope && target.file.is_some() && target.format.is_some()
@@ -1164,5 +1205,80 @@ mod tests {
                 enabled
             );
         }
+    }
+
+    #[test]
+    fn 批量操作遵循界面提交的_agent_清单() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let config = project.join(".mcp.json");
+        fs::write(&config, json!({"mcpServers": {}}).to_string()).unwrap();
+        let response = configure_batch(
+            &json!({
+                "scope": "project",
+                "project": project,
+                "enabled": true,
+                "agents": ["claude", "未知的-agent"],
+            }),
+            URL,
+        )
+        .unwrap();
+        let results = response["results"].as_array().unwrap().clone();
+        // 清单外的客户端不参与批量：结果只有清单内且存在项目目标的 claude，
+        // 未知的名称直接忽略，也不得写入其他客户端的配置文件。
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["agent"], "claude");
+        assert_eq!(results[0]["changed"], true);
+        assert_eq!(
+            project.read_dir().unwrap().count(),
+            1,
+            "只为清单内的 Agent 落盘配置文件"
+        );
+    }
+
+    #[test]
+    fn 检测标注综合配置文件存在与来源数据() {
+        let scratch = tempfile::tempdir().unwrap();
+        let existing = scratch.path().join("codex-config.toml");
+        fs::write(&existing, b"").unwrap();
+        let mut clients = json!([
+            {
+                "agent": "codex",
+                "targets": [
+                    {"scope": "user", "file": existing.to_string_lossy()},
+                ],
+            },
+            {
+                "agent": "claude",
+                "targets": [
+                    {"scope": "user", "file": scratch.path().join("missing.json").to_string_lossy()},
+                ],
+            },
+            {"agent": "hermes", "targets": [{"scope": "manual", "file": null}]},
+        ]);
+        annotate_detection(&mut clients, &BTreeSet::new());
+        assert_eq!(clients[0]["detected"], json!(true));
+        assert_eq!(clients[1]["detected"], json!(false));
+        assert_eq!(clients[2]["detected"], json!(false));
+
+        let mut detected = BTreeSet::new();
+        detected.insert("hermes".to_string());
+        annotate_detection(&mut clients, &detected);
+        assert_eq!(clients[0]["detected"], json!(true));
+        assert_eq!(clients[1]["detected"], json!(false));
+        assert_eq!(clients[2]["detected"], json!(true));
+    }
+
+    #[test]
+    fn 目录清单整体标注检测字段且非数组输入保持不变() {
+        let rows = catalog_with_detection(URL, &BTreeSet::new()).unwrap();
+        let rows = rows.as_array().expect("目录清单应为数组");
+        assert!(rows.len() >= 21);
+        assert!(rows.iter().all(|row| row.get("detected").is_some()));
+
+        let mut scalar = json!(3);
+        annotate_detection(&mut scalar, &BTreeSet::new());
+        assert_eq!(scalar, json!(3));
     }
 }

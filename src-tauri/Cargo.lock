@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "allsessions"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "age",
  "dirs 7.0.0",

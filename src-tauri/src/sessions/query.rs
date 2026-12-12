@@ -470,7 +470,7 @@ impl SearchPlan {
         format_snippet: impl Fn(&str, &str) -> (String, Option<usize>),
     ) -> Result<Value, String> {
         let index = std::sync::Arc::clone(&self.index);
-        index.read_snapshot(|snapshot| {
+        let result = index.read_snapshot(|snapshot| {
         let needle = query
             .get("q")
             .map(|value| value.to_lowercase())
@@ -610,7 +610,14 @@ impl SearchPlan {
             }
         }
         Ok(page)
-        })
+        });
+        if result.is_ok()
+            && !bool_query(query, "regex")
+            && let Some(q) = query.get("q")
+        {
+            index.request_short_index(q);
+        }
+        result
     }
 }
 

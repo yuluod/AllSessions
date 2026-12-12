@@ -3,13 +3,20 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 
 /// 连接包一层内部互斥锁后可以放进 Arc 跨线程共享：
 /// 搜索请求在会话锁之外拿 Arc 执行耗时的全文查询，
 /// 与会话锁内的索引构建互不阻塞。
-pub struct SearchIndex(Mutex<Connection>);
+pub struct SearchIndex(Mutex<Connection>, AtomicU8);
+
+const IDLE: u8 = 0;
+const RUNNING: u8 = 1;
+const RESCAN: u8 = 2;
 
 pub struct SearchSnapshot<'a>(&'a Connection);
 
@@ -182,58 +189,154 @@ impl SearchIndex {
         db.execute_batch("create table if not exists search_short_v1(token text not null, message_id integer not null, primary key(token,message_id)) without rowid;
             create index if not exists search_short_message_v1 on search_short_v1(message_id);
             create table if not exists search_short_ready_v1(session_key text primary key);
+            create table if not exists search_short_progress_v1(session_key text primary key, next_ordinal integer not null);
+            create trigger if not exists search_short_progress_delete_v1 after delete on search_sessions_v1 begin delete from search_short_progress_v1 where session_key=old.key; end;
             create trigger if not exists search_short_delete_v1 after delete on search_messages_v1 begin delete from search_short_v1 where message_id=old.id; delete from search_short_ready_v1 where session_key=old.session_key; end;
             create trigger if not exists search_short_session_delete_v1 after delete on search_sessions_v1 begin delete from search_short_ready_v1 where session_key=old.key; end;").map_err(|e| e.to_string())?;
-        Ok(Self(Mutex::new(db)))
+        Ok(Self(Mutex::new(db), AtomicU8::new(IDLE)))
     }
 
-    /// 指纹一致时只补齐短词索引并返回 false（未重新解析）。
+    /// 未经过桌面刷新流程的查询也能触发补齐。
+    pub(crate) fn request_short_index(self: &Arc<Self>, query: &str) {
+        if terms(query)
+            .iter()
+            .any(|term| !term.is_empty() && term.chars().count() < 3 && term.chars().all(is_han))
+        {
+            self.schedule_short_index();
+        }
+    }
+
+    pub(crate) fn schedule_short_index(self: &Arc<Self>) {
+        // 发布新索引时若已有任务，收尾前再查一轮，避免遗漏正在写入的会话。
+        if self
+            .1
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                Some(if state == IDLE { RUNNING } else { RESCAN })
+            })
+            != Ok(IDLE)
+        {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            let work = || -> Result<(), String> {
+                let Some(index) = weak.upgrade() else {
+                    return Ok(());
+                };
+                let path = index
+                    .lock()?
+                    .path()
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned);
+                // 文件库使用独立连接，内存库只能在原连接上分批执行。
+                let mut writer = path
+                    .map(|path| {
+                        Connection::open_with_flags(
+                            path,
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+                        )
+                    })
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
+                let keys = match &writer {
+                    Some(db) => missing_short_keys(db)?,
+                    None => missing_short_keys(&*index.lock()?)?,
+                };
+                drop(index);
+                for key in keys {
+                    loop {
+                        let Some(index) = weak.upgrade() else {
+                            return Ok(());
+                        };
+                        let done = if let Some(db) = writer.as_mut() {
+                            short_batch(db, &key)?
+                        } else {
+                            short_batch(&mut *index.lock()?, &key)?
+                        };
+                        drop(index);
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        if done {
+                            break;
+                        }
+                    }
+                }
+                Ok(())
+            };
+            loop {
+                if let Err(error) = work() {
+                    eprintln!("后台补齐短词索引失败：{error}");
+                }
+                let Some(index) = weak.upgrade() else { break };
+                if index
+                    .1
+                    .compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break;
+                }
+                index.1.store(RUNNING, Ordering::Release);
+            }
+        });
+    }
+
     pub fn refresh(
         &self,
         key: &str,
         fingerprint: &str,
         parse: impl FnOnce(&mut dyn FnMut(&Value)) -> Result<(), String>,
     ) -> Result<bool, RefreshError> {
+        self.refresh_from(key, fingerprint, None, false, parse)
+    }
+
+    /// 只有事务中的旧版本与解析检查点完全一致才允许追加。
+    pub(crate) fn refresh_from(
+        &self,
+        key: &str,
+        fingerprint: &str,
+        append: Option<(&str, i64, &[Value])>,
+        small_scope: bool,
+        parse: impl FnOnce(&mut dyn FnMut(&Value)) -> Result<(), String>,
+    ) -> Result<bool, RefreshError> {
         let db = self.lock().map_err(RefreshError::Database)?;
-        let old: Option<(String, bool)> = db
-            .prepare_cached("select fingerprint, exists(select 1 from search_short_ready_v1 where session_key=?1) from search_sessions_v1 where key=?1")
-            .map_err(|e| RefreshError::Database(e.to_string()))?
-            .query_row([key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()
-            .map_err(|e| RefreshError::Database(e.to_string()))?;
-        if let Some((old, short_ready)) = old
-            && old == fingerprint
-        {
-            if short_ready {
-                return Ok(false);
-            }
-            // 旧缓存直接补齐短词索引，不再次解析来源文件。
-            let tx = db
-                .unchecked_transaction()
-                .map_err(|e| RefreshError::Database(e.to_string()))?;
-            backfill_short(&tx, key).map_err(RefreshError::Database)?;
-            tx.commit()
-                .map_err(|e| RefreshError::Database(e.to_string()))?;
+        let old = SearchSnapshot(&db)
+            .revision(key)
+            .map_err(RefreshError::Database)?;
+        if old.as_deref() == Some(fingerprint) {
             return Ok(false);
         }
         let tx = db
             .unchecked_transaction()
             .map_err(|e| RefreshError::Database(e.to_string()))?;
-        tx.execute(
-            "delete from search_short_ready_v1 where session_key=?1",
-            [key],
-        )
-        .map_err(|e| RefreshError::Database(e.to_string()))?;
-        tx.execute("delete from search_messages_v1 where session_key=?1", [key])
+        let had_short = tx
+            .execute(
+                "delete from search_short_ready_v1 where session_key=?1",
+                [key],
+            )
             .map_err(|e| RefreshError::Database(e.to_string()))?;
-        let mut ordinal = 0;
+        let current = SearchSnapshot(&tx)
+            .revision(key)
+            .map_err(RefreshError::Database)?;
+        let append = append.filter(|(base, _, _)| current.as_deref() == Some(*base));
+        if append.is_none() {
+            tx.execute(
+                "delete from search_short_progress_v1 where session_key=?1",
+                [key],
+            )
+            .map_err(|e| RefreshError::Database(e.to_string()))?;
+            tx.execute("delete from search_messages_v1 where session_key=?1", [key])
+                .map_err(|e| RefreshError::Database(e.to_string()))?;
+        }
+        let first = append.map_or(0, |(_, start, _)| start);
+        let mut ordinal = first;
+        let mut bytes = 0usize;
         let mut failure = None;
         let mut insert = tx.prepare("insert into search_messages_v1(session_key,ordinal,text,payload,role,message_key,tool_name,command_name,is_tool_call,activity_date) values(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)").map_err(|e|RefreshError::Database(e.to_string()))?;
-        let parsed = parse(&mut |message| {
+        let mut write = |message: &Value| {
             if failure.is_some() {
                 return;
             }
             let text = message["text"].as_str().unwrap_or_default();
+            bytes += text.len();
             let mut payload = message.clone();
             crate::sessions::annotate_activity(&mut payload);
             payload.as_object_mut().map(|o| o.remove("_delete_ref"));
@@ -261,19 +364,34 @@ impl SearchIndex {
                 failure = Some(error.to_string());
             }
             ordinal += 1;
-        });
+        };
+        let parsed = if let Some((_, _, messages)) = append {
+            messages.iter().for_each(write);
+            Ok(())
+        } else {
+            parse(&mut write)
+        };
         drop(insert);
         if let Some(error) = failure {
             return Err(RefreshError::Database(error));
         }
         parsed.map_err(RefreshError::Source)?;
         // 一条批量语句写入全文索引，避免每条消息触发 FTS 保存点和刷盘。
-        tx.execute("insert into search_fts_v1(rowid,text) select id,text from search_messages_v1 where session_key=?1",[key]).map_err(|e|RefreshError::Database(e.to_string()))?;
+        tx.execute("insert into search_fts_v1(rowid,text) select id,text from search_messages_v1 where session_key=?1 and ordinal>=?2",params![key,first]).map_err(|e|RefreshError::Database(e.to_string()))?;
         tx.execute("insert into search_sessions_v1 values(?1,?2) on conflict(key) do update set fingerprint=excluded.fingerprint", params![key,fingerprint]).map_err(|e| RefreshError::Database(e.to_string()))?;
-        backfill_short(&tx, key).map_err(RefreshError::Database)?;
+        if append.is_some() && had_short != 0 {
+            index_short_from(&tx, key, first).map_err(RefreshError::Database)?;
+        } else if small_scope && append.is_none() && bytes <= 8192 && ordinal <= 32 {
+            index_short_from(&tx, key, 0).map_err(RefreshError::Database)?;
+        }
         tx.commit()
             .map_err(|e| RefreshError::Database(e.to_string()))?;
         Ok(true)
+    }
+
+    /// 会话当前是否已按该指纹建过索引。
+    pub fn is_indexed_with(&self, key: &str, fingerprint: &str) -> Result<bool, String> {
+        self.read_snapshot(|snapshot| Ok(snapshot.revision(key)?.as_deref() == Some(fingerprint)))
     }
 
     pub fn invalidate(&self, key: &str) -> Result<(), String> {
@@ -357,6 +475,7 @@ fn short_tokens(text: &str) -> BTreeSet<String> {
     tokens
 }
 
+#[cfg(test)]
 fn backfill_short(db: &Connection, key: &str) -> Result<(), String> {
     let ready: bool = db
         .query_row(
@@ -368,26 +487,74 @@ fn backfill_short(db: &Connection, key: &str) -> Result<(), String> {
     if ready {
         return Ok(());
     }
+    index_short_from(db, key, 0)
+}
+
+fn missing_short_keys(db: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = db.prepare("select key from search_sessions_v1 where key not in (select session_key from search_short_ready_v1)").map_err(|e|e.to_string())?;
+    stmt.query_map([], |r| r.get(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())
+}
+
+fn short_batch(db: &mut Connection, key: &str) -> Result<bool, String> {
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    // 与前台替换、追加和清理串行核对进度。部分倒排在就绪前不参与查询。
+    let first = tx.query_row("select coalesce(p.next_ordinal,0) from search_sessions_v1 s left join search_short_progress_v1 p on p.session_key=s.key where s.key=?1 and not exists(select 1 from search_short_ready_v1 where session_key=?1)", [&key], |r|r.get::<_,i64>(0)).optional().map_err(|e|e.to_string())?;
+    let done = match first {
+        Some(first) => write_short_rows(&tx, key, first, true)?,
+        None => true,
+    };
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(done)
+}
+
+fn index_short_from(db: &Connection, key: &str, first: i64) -> Result<(), String> {
+    write_short_rows(db, key, first, false).map(|_| ())
+}
+
+fn write_short_rows(db: &Connection, key: &str, first: i64, bounded: bool) -> Result<bool, String> {
     let mut read = db
-        .prepare("select id,text from search_messages_v1 where session_key=?1")
+        .prepare("select id,ordinal,text from search_messages_v1 where session_key=?1 and ordinal>=?2 order by ordinal")
         .map_err(|e| e.to_string())?;
     let mut insert = db
         .prepare("insert or ignore into search_short_v1(token,message_id) values(?1,?2)")
         .map_err(|e| e.to_string())?;
-    let mut rows = read.query([key]).map_err(|e| e.to_string())?;
+    let mut rows = read.query(params![key, first]).map_err(|e| e.to_string())?;
+    let mut count = 0;
+    let mut bytes = 0;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         crate::request_control::check()?;
+        if bounded && (count >= 64 || bytes >= 64 * 1024) {
+            let next: i64 = row.get(1).map_err(|e| e.to_string())?;
+            db.execute(
+                "insert or replace into search_short_progress_v1 values(?1,?2)",
+                params![key, next],
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
         let id: i64 = row.get(0).map_err(|e| e.to_string())?;
-        let text: String = row.get(1).map_err(|e| e.to_string())?;
+        let text: String = row.get(2).map_err(|e| e.to_string())?;
+        count += 1;
+        bytes += text.len();
         for token in short_tokens(&text) {
             insert
                 .execute(params![token, id])
                 .map_err(|e| e.to_string())?;
         }
     }
+    db.execute(
+        "delete from search_short_progress_v1 where session_key=?1",
+        [key],
+    )
+    .map_err(|e| e.to_string())?;
     db.execute("insert into search_short_ready_v1 values(?1)", [key])
         .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(true)
 }
 
 impl SearchSnapshot<'_> {
@@ -413,7 +580,8 @@ impl SearchSnapshot<'_> {
             query_terms.insert(String::new());
         }
         for term in query_terms {
-            let mut candidates: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
+            let mut candidates: std::collections::HashMap<String, Vec<Candidate>> =
+                std::collections::HashMap::new();
             let indexed = term.chars().count() >= 3;
             let short_indexed = !term.is_empty() && !indexed && term.chars().all(is_han);
             let (sql, alias) = if indexed {
@@ -424,7 +592,7 @@ impl SearchSnapshot<'_> {
             } else if short_indexed {
                 // 未补齐的会话仍查正文；已补齐的只查倒排表，同一快照内不会漏读。
                 (
-                    "select session_key,ordinal,role,message_key,0.0,id from search_messages_v1 where id in (select message_id from search_short_v1 where token=?1){CLAUSE} union all select m.session_key,m.ordinal,m.role,m.message_key,0.0,m.id from search_messages_v1 m where m.session_key in (select key from search_sessions_v1 where key not in (select session_key from search_short_ready_v1)) and instr(m.text,?1)>0{CLAUSE2} order by id".to_string(),
+                    "select session_key,ordinal,role,message_key,0.0,id from search_messages_v1 where id in (select message_id from search_short_v1 where token=?1) and session_key in (select session_key from search_short_ready_v1){CLAUSE} union all select m.session_key,m.ordinal,m.role,m.message_key,0.0,m.id from search_messages_v1 m where m.session_key in (select key from search_sessions_v1 where key not in (select session_key from search_short_ready_v1)) and instr(m.text,?1)>0{CLAUSE2} order by id".to_string(),
                     "",
                 )
             } else {
@@ -464,14 +632,6 @@ impl SearchSnapshot<'_> {
                     .map_err(|e| e.to_string())?
                     .as_str()
                     .map_err(|e| e.to_string())?;
-                let message_key = row
-                    .get_ref(3)
-                    .map_err(|e| e.to_string())?
-                    .as_str()
-                    .map_err(|e| e.to_string())?;
-                if !include(key, message_key) {
-                    continue;
-                }
                 let score: f64 = row.get(4).map_err(|e| e.to_string())?;
                 let score = score
                     + if field == "user" {
@@ -486,6 +646,14 @@ impl SearchSnapshot<'_> {
                     .get(key)
                     .is_some_and(|best| best.len() == 2 && best[1].score >= score)
                 {
+                    continue;
+                }
+                let message_key = row
+                    .get_ref(3)
+                    .map_err(|e| e.to_string())?
+                    .as_str()
+                    .map_err(|e| e.to_string())?;
+                if !include(key, message_key) {
                     continue;
                 }
                 let best = candidates.entry(key.to_owned()).or_default();
@@ -728,10 +896,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn 短词分批中断可续建且替换后不会跳过新前缀() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("partial.sqlite");
+        let index = SearchIndex::open(Some(&path)).unwrap();
+        let write = |visit: &mut dyn FnMut(&Value)| {
+            for i in 0..90 {
+                visit(&json!({"text": if i < 64 { "开头" } else { "末尾" }}));
+            }
+            Ok(())
+        };
+        for key in ["resume", "replace"] {
+            index.refresh(key, "1", write).unwrap();
+            assert!(!short_batch(&mut index.lock().unwrap(), key).unwrap());
+        }
+        assert_eq!(index.hits("末尾").unwrap().len(), 2);
+        drop(index);
+        let index = SearchIndex::open(Some(&path)).unwrap();
+        assert!(short_batch(&mut index.lock().unwrap(), "resume").unwrap());
+        index
+            .refresh("replace", "2", |visit| {
+                visit(&json!({"text":"替代"}));
+                Ok(())
+            })
+            .unwrap();
+        assert!(short_batch(&mut index.lock().unwrap(), "replace").unwrap());
+        assert_eq!(index.hits("替代").unwrap()["replace"].len(), 1);
+        assert_eq!(index.hits("开头").unwrap().len(), 1);
+        assert_eq!(index.hits("末尾").unwrap()["resume"].len(), 2);
+    }
+
+    #[test]
     fn 短词补齐前后结果一致且缓存命中不重解析() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("short.sqlite");
-        let index = SearchIndex::open(Some(&path)).unwrap();
+        let index = Arc::new(SearchIndex::open(Some(&path)).unwrap());
         for key in ["a", "b", "empty"] {
             index
                 .refresh(key, "1", |visit| {
@@ -746,6 +945,24 @@ mod tests {
                 .unwrap();
         }
         let expected = index.hits("修复 修 𠮷").unwrap();
+        let ready = || {
+            index
+                .lock()
+                .unwrap()
+                .query_row("select count(*) from search_short_ready_v1", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(ready(), 0);
+        index.request_short_index("修复");
+        let start = std::time::Instant::now();
+        while index.1.load(Ordering::Acquire) != IDLE {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(ready(), 3);
+        assert_eq!(expected, index.hits("修复 修 𠮷").unwrap());
         index
             .lock()
             .unwrap()
@@ -788,6 +1005,50 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn 短词已就绪只追加新行且索引版本不符时完整替换() {
+        let index = SearchIndex::open(None).unwrap();
+        index
+            .refresh("key", "first", |visitor| {
+                visitor(&json!({"text":"初始消息"}));
+                Ok(())
+            })
+            .unwrap();
+        backfill_short(&index.lock().unwrap(), "key").unwrap();
+        let tail = [json!({"text":"后续消息"})];
+        index
+            .refresh_from("key", "second", Some(("first", 1, &tail)), false, |_| {
+                panic!("不应解析前缀")
+            })
+            .unwrap();
+        assert_eq!(index.hits("消息").unwrap()["key"].len(), 2);
+        assert_eq!(
+            index
+                .lock()
+                .unwrap()
+                .query_row("select count(*) from search_short_ready_v1", [], |row| row
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+            1
+        );
+        index
+            .refresh_from(
+                "key",
+                "third",
+                Some(("first", 1, &tail)),
+                false,
+                |visitor| {
+                    visitor(&json!({"text":"全量重建"}));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(index.hits("消息").unwrap().is_empty());
+        assert_eq!(index.hits("重建").unwrap()["key"].len(), 1);
     }
 
     #[test]
@@ -884,7 +1145,7 @@ mod tests {
             std::env::var("ALLSESSIONS_BENCH_INDEX").expect("需指定 ALLSESSIONS_BENCH_INDEX");
         let db =
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let index = SearchIndex(Mutex::new(db));
+        let index = SearchIndex(Mutex::new(db), AtomicU8::new(IDLE));
         for term in ["error", "修复", "的", "allsessions", "error 修复"] {
             for run in 1..=3 {
                 let started = std::time::Instant::now();

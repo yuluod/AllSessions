@@ -1,21 +1,27 @@
 //! Codex 分页转录的历史引用与安全检查。
-use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap};
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{self, BufRead, Read};
-use std::path::{Path, PathBuf};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeSet, HashMap},
+    fs::{self, File},
+    hash::{DefaultHasher, Hash, Hasher},
+    io::{self, BufRead, Read},
+    path::{Path, PathBuf},
+};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::parse::{MAX_COMPRESSED_LINE_BYTES, jsonl_lines, rollout_reader};
+use crate::cache::{IndexCache, fingerprint};
+
+use super::parse::{MAX_COMPRESSED_LINE_BYTES, jsonl_lines, rollout_reader, rollout_reader_for};
 use super::roots::{
     codex_rollout_files, codex_rollout_name, is_compressed_codex_rollout, path_identity,
 };
 use super::{Source, SourceFormat, error_text};
 
 const MAX_HISTORY_SEGMENTS: usize = 128;
+type FileStamp = (i64, i64);
 
 #[derive(Clone, Copy)]
 struct Boundary {
@@ -39,9 +45,10 @@ fn rollout_id(path: &Path) -> Option<Uuid> {
     Some(rollout.unwrap_or(thread))
 }
 
-pub(super) fn session_header(path: &Path) -> Result<Value, String> {
+/// 读取首行会话元数据；首行不是 session_meta 时返回 null。
+fn read_header(reader: &mut dyn BufRead) -> Result<Value, String> {
     let mut line = Vec::new();
-    let read = rollout_reader(path)?
+    let read = (&mut *reader)
         .take(MAX_COMPRESSED_LINE_BYTES + 1)
         .read_until(b'\n', &mut line)
         .map_err(error_text)?;
@@ -56,6 +63,19 @@ pub(super) fn session_header(path: &Path) -> Result<Value, String> {
     } else {
         Ok(Value::Null)
     }
+}
+
+/// 打开转录并在读取之前记下文件指纹：之后文件再变化都会让按指纹复用的
+/// 解析结果失效，不会把读取期间的新状态配到旧内容上。
+fn stamped_reader(path: &Path) -> Result<(Box<dyn BufRead>, FileStamp), String> {
+    let file = File::open(path).map_err(error_text)?;
+    let stamp = fingerprint(&file.metadata().map_err(error_text)?)
+        .ok_or_else(|| "无法读取 Codex 转录的文件指纹".to_string())?;
+    Ok((rollout_reader_for(path, file)?, stamp))
+}
+
+pub(super) fn session_header(path: &Path) -> Result<Value, String> {
+    read_header(&mut *rollout_reader(path)?)
 }
 
 fn rollout_roots(sources: &[Source]) -> BTreeSet<PathBuf> {
@@ -112,8 +132,9 @@ impl Catalog {
             .unwrap_or_default()
     }
 
-    pub(super) fn history(&self, path: &Path) -> Result<Option<History>, String> {
-        let header = session_header(path)?;
+    fn resolve(&self, path: &Path) -> Result<Option<CachedHistory>, String> {
+        let (mut reader, own) = stamped_reader(path)?;
+        let header = read_header(&mut reader)?;
         let mut base = header["history_base"].clone();
         if base.is_null() {
             return Ok(None);
@@ -125,6 +146,7 @@ impl Catalog {
             }],
             error: None,
         };
+        let mut lookups = Vec::new();
         let mut visited = rollout_id(path).into_iter().collect::<BTreeSet<_>>();
         while !base.is_null() {
             crate::request_control::check()?;
@@ -136,8 +158,15 @@ impl Catalog {
                 history.error = Some("Codex 历史引用存在循环或超出深度限制".into());
                 break;
             }
+            let mut checked = Vec::new();
             let matched = self.candidates(boundary.rollout).iter().find_map(|path| {
-                let header = session_header(path).ok()?;
+                let opened = stamped_reader(path);
+                checked.push(Candidate {
+                    path: path.clone(),
+                    stamp: opened.as_ref().ok().map(|(_, stamp)| *stamp),
+                });
+                let (mut header_reader, stamp) = opened.ok()?;
+                let header = read_header(&mut header_reader).ok()?;
                 let (_, thread, _) = codex_rollout_name(path)?;
                 if header["id"]
                     .as_str()
@@ -152,7 +181,13 @@ impl Catalog {
                 } else {
                     Boundary::read(&header["history_base"])?.ordinal
                 };
-                let lines = prefix_lines(path, boundary, first_ordinal).ok()?;
+                // 边界校验从文件首行重新读起：首行元数据同样计入前缀的
+                // 字节数与序号，不能接着已读过首行的读取器继续。
+                let (mut prefix_reader, prefix_stamp) = stamped_reader(path).ok()?;
+                if stamp != prefix_stamp {
+                    return None;
+                }
+                let lines = prefix_lines(&mut prefix_reader, boundary, first_ordinal).ok()?;
                 Some((
                     Segment {
                         path: path.clone(),
@@ -169,21 +204,100 @@ impl Catalog {
                 ));
                 break;
             };
+            lookups.push(CandidateLookup {
+                id: boundary.rollout,
+                checked,
+            });
             history.segments.push(segment);
             base = header["history_base"].clone();
         }
         history.segments.reverse();
-        Ok(Some(history))
+        Ok(Some(CachedHistory {
+            history,
+            own,
+            lookups,
+        }))
+    }
+
+    /// 转录及已核对候选未变时复用解析结果，省去重读前缀。
+    /// 带错误的解析结果不缓存，缺失的历史文件补齐后下次扫描即可恢复。
+    pub(super) fn history_cached(
+        &self,
+        cache: &IndexCache,
+        path: &Path,
+        metadata: &fs::Metadata,
+    ) -> Result<Option<History>, String> {
+        if let Some(history) = self.cached_history(cache, path, metadata) {
+            return Ok(Some(history));
+        }
+        let Some(resolved) = self.resolve(path)? else {
+            return Ok(None);
+        };
+        if resolved.history.error.is_none()
+            && let Ok(payload) = serde_json::to_string(&resolved)
+        {
+            cache.put_codex_history(path, &payload);
+        }
+        Ok(Some(resolved.history))
+    }
+
+    fn cached_history(
+        &self,
+        cache: &IndexCache,
+        path: &Path,
+        metadata: &fs::Metadata,
+    ) -> Option<History> {
+        let cached: CachedHistory = serde_json::from_str(&cache.get_codex_history(path)?).ok()?;
+        if fingerprint(metadata)? != cached.own {
+            return None;
+        }
+        let unchanged = cached.lookups.iter().all(|lookup| {
+            let candidates = self.candidates(lookup.id);
+            candidates
+                .iter()
+                .take(lookup.checked.len())
+                .eq(lookup.checked.iter().map(|candidate| &candidate.path))
+                && lookup.checked.iter().all(|candidate| {
+                    fs::metadata(&candidate.path)
+                        .ok()
+                        .and_then(|metadata| fingerprint(&metadata))
+                        == candidate.stamp
+                })
+        });
+        unchanged.then_some(cached.history)
     }
 }
 
-fn prefix_lines(path: &Path, boundary: Boundary, first_ordinal: u64) -> Result<usize, String> {
+#[derive(Serialize, Deserialize)]
+struct CachedHistory {
+    own: FileStamp,
+    lookups: Vec<CandidateLookup>,
+    history: History,
+}
+
+/// 按查找顺序记录候选，直到首个符合边界的副本。排在它前面的副本变化时也要重新选源。
+#[derive(Serialize, Deserialize)]
+struct CandidateLookup {
+    id: Uuid,
+    checked: Vec<Candidate>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Candidate {
+    path: PathBuf,
+    stamp: Option<FileStamp>,
+}
+
+fn prefix_lines(
+    reader: &mut dyn BufRead,
+    boundary: Boundary,
+    first_ordinal: u64,
+) -> Result<usize, String> {
     #[derive(Deserialize)]
     struct Record {
         ordinal: u64,
     }
 
-    let mut reader = rollout_reader(path)?;
     let mut bytes = 0;
     let mut lines = 0;
     let mut next_ordinal = Some(first_ordinal);
@@ -191,7 +305,7 @@ fn prefix_lines(path: &Path, boundary: Boundary, first_ordinal: u64) -> Result<u
     while bytes < boundary.bytes {
         crate::request_control::check()?;
         line.clear();
-        let read = (&mut reader)
+        let read = (&mut *reader)
             .take(MAX_COMPRESSED_LINE_BYTES + 1)
             .read_until(b'\n', &mut line)
             .map_err(error_text)? as u64;
@@ -212,13 +326,13 @@ fn prefix_lines(path: &Path, boundary: Boundary, first_ordinal: u64) -> Result<u
     Ok(lines)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Segment {
     path: PathBuf,
     lines: Option<usize>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct History {
     segments: Vec<Segment>,
     pub(super) error: Option<String>,
@@ -227,6 +341,13 @@ pub(crate) struct History {
 impl History {
     pub(super) fn paths(&self) -> impl Iterator<Item = &Path> {
         self.segments.iter().map(|segment| segment.path.as_path())
+    }
+
+    /// 新出现的同世代副本也可能改变选中的前缀。
+    pub(super) fn depends_on(&self, path: &Path, candidate: Option<Uuid>) -> bool {
+        self.paths().any(|segment| {
+            segment.starts_with(path) || candidate.is_some_and(|id| rollout_id(segment) == Some(id))
+        })
     }
 
     pub(super) fn stamp(&self) -> (i64, i64) {

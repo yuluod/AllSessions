@@ -11,6 +11,7 @@ mod maintenance;
 #[doc(hidden)]
 pub mod mcp_prototype;
 mod platform;
+mod refresh_status;
 mod resume;
 mod search;
 mod sessions;

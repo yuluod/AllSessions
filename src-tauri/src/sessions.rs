@@ -27,6 +27,7 @@ mod minimax_code;
 mod mutation;
 mod opencode;
 mod parse;
+pub(crate) use parse::AppendCache;
 mod pi;
 mod pricing;
 pub(crate) use pricing::ModelPrices;
@@ -157,6 +158,14 @@ pub(crate) struct StoredSession {
     detail_locator: Option<DetailLocator>,
 }
 
+/// 增量刷新后需要重新核对索引的会话范围。
+pub(crate) enum IndexScope {
+    /// 全部会话（全量刷新，或刷新结果无法按来源收窄）。
+    All,
+    /// 仅列出的会话；其余会话的来源文件没有变化，指纹必然未变。
+    Keys(BTreeSet<String>),
+}
+
 impl StoredSession {
     fn annotate_write_times(&self, summary: &mut Value) {
         let Some(ms) = std::fs::metadata(&self.path)
@@ -272,8 +281,8 @@ impl ScanDiagnostics {
 }
 
 pub struct SessionStore {
-    summaries: Vec<Value>,
-    records: HashMap<String, StoredSession>,
+    summaries: Vec<std::sync::Arc<Value>>,
+    records: HashMap<String, std::sync::Arc<StoredSession>>,
     sources: Vec<Source>,
     sources_config: crate::config::SourceRoots,
     index_cache: IndexCache,
@@ -286,6 +295,11 @@ impl SessionStore {
     /// 避免阻塞窗口创建。
     pub fn open(config: &crate::config::AppConfig) -> Result<Self, String> {
         Ok(Self::with_index(config, IndexCache::open()?))
+    }
+
+    /// 是否已有会话记录；空缓存（首次运行或刚清空）热启动后仍为空。
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
     }
 
     pub(crate) fn with_index(config: &crate::config::AppConfig, index_cache: IndexCache) -> Self {

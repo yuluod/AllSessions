@@ -5,7 +5,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use percent_encoding::percent_decode_str;
@@ -19,7 +19,8 @@ use crate::{
     config::{self, AppConfig},
     error::ApiError,
     maintenance,
-    sessions::SessionStore,
+    refresh_status::RefreshStatus,
+    sessions::{IndexScope, SessionStore},
     updater,
     workspace::{WorkspaceSnapshot, WorkspaceStore},
 };
@@ -31,6 +32,9 @@ use workspace_import::ImportAction;
 /// 收藏段与最近段分开取数，最近段排除已进收藏段的会话避免重复。
 const TRAY_FAVORITE_SESSION_LIMIT: usize = 5;
 const TRAY_RECENT_SESSION_LIMIT: usize = 8;
+/// 监听触发的局部刷新短于此值时不公布「扫描中 / 索引中」：会话列表照常可用，
+/// 只有持续较久的大范围刷新才需要让用户知道后台在忙。
+const SLOW_REFRESH: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 pub struct BackendState {
@@ -43,9 +47,9 @@ pub struct BackendState {
     maintenance_enabled: Arc<AtomicBool>,
     maintenance_lock: Arc<Mutex<()>>,
     scan_lock: Arc<Mutex<()>>,
-    search_indexing: Arc<AtomicBool>,
     search_index_error: Arc<Mutex<Option<String>>>,
-    index_progress: Arc<Mutex<Value>>,
+    /// 刷新是否在进行、进行到哪一步，见 [`RefreshStatus`]。
+    refresh: RefreshStatus,
     read_requests: Arc<Mutex<crate::request_control::ReadRequests>>,
 }
 
@@ -62,10 +66,9 @@ impl BackendState {
             },
             None => (AppConfig::default(), None),
         };
-        let mut store = SessionStore::open(&config)?;
-        // 热启动：先装载上次扫描留下的摘要缓存，窗口一出现就有列表；
-        // 首次全量扫描完成后由后台线程整体替换。
-        store.warm_from_cache();
+        let store = SessionStore::open(&config)?;
+        // 热启动装载放到后台（见 warm_then_scan）：窗口先出现，上次扫描留下的
+        // 列表随后到位，主线程不再等它读完缓存。
         Ok(Self {
             store: Arc::new(Mutex::new(store)),
             workspace: Arc::new(Mutex::new(WorkspaceStore::open()?)),
@@ -76,9 +79,9 @@ impl BackendState {
             maintenance_enabled: Arc::new(AtomicBool::new(false)),
             maintenance_lock: Arc::new(Mutex::new(())),
             scan_lock: Arc::new(Mutex::new(())),
-            search_indexing: Arc::new(AtomicBool::new(true)),
             search_index_error: Arc::new(Mutex::new(None)),
-            index_progress: Arc::new(Mutex::new(json!({"phase":"scanning"}))),
+            // 首次扫描在后台进行，启动即处于「扫描中」。
+            refresh: RefreshStatus::scanning(),
             read_requests: Arc::default(),
         })
     }
@@ -132,7 +135,7 @@ impl BackendState {
             self.store.clone(),
             range,
             self.config.clone(),
-            self.index_progress.clone(),
+            self.refresh.progress_handle(),
         )
     }
 
@@ -178,6 +181,7 @@ impl BackendState {
     /// 本机探测到会话数据的来源 kind（available_roots > 0），供 MCP 页
     /// 判断 Agent 是否在使用。锁中毒时仍读取守卫内的数据（fail-open）：
     /// 探测只是辅助信号，误报「全部未检测到」会让整页 Agent 不可选。
+    #[cfg(feature = "mcp-prototype")]
     pub fn available_sources(&self) -> BTreeSet<String> {
         let guard = match self.store.lock() {
             Ok(guard) => guard,
@@ -204,16 +208,54 @@ impl BackendState {
             .check_updates_on_startup)
     }
 
-    /// 在后台线程执行首次全量扫描，完成后通知前端刷新列表，
-    /// 让窗口不必等待扫描结束即可显示。
+    /// 在后台线程完成首次扫描，窗口不必等待扫描结束即可显示：先发布上次扫描
+    /// 留下的摘要缓存（热启动），再做全量扫描并整体替换。
     pub fn spawn_initial_scan(&self, app: &AppHandle) {
         let state = self.clone();
         let app = app.clone();
         std::thread::spawn(move || {
-            if let Err(error) = state.refresh_and_emit(&app) {
+            if let Err(error) = state.warm_then_scan(&app) {
                 eprintln!("首次扫描会话失败：{error}");
             }
         });
+    }
+
+    fn warm_then_scan(&self, app: &AppHandle) -> Result<(), String> {
+        let started = Instant::now();
+        // 热列表和首次全量扫描连续发布，避免局部刷新夹在中间。
+        let _scan = self.scan_lock.lock().map_err(lock_error)?;
+        let config = self.config.lock().map_err(lock_error)?.clone();
+        match SessionStore::open(&config) {
+            Ok(mut warm) => {
+                warm.warm_batch(true);
+                if !warm.is_empty() {
+                    self.store
+                        .lock()
+                        .map_err(lock_error)?
+                        .publish_metadata_from(&warm);
+                    if let Err(error) =
+                        emit_sessions_changed(app, json!({"type":"session-updated"}))
+                    {
+                        eprintln!("发布首批缓存会话失败：{error}");
+                    }
+                }
+                warm.warm_from_cache();
+                if !warm.is_empty() {
+                    *self.store.lock().map_err(lock_error)? = warm;
+                    if let Err(error) =
+                        emit_sessions_changed(app, json!({"type":"session-updated"}))
+                    {
+                        eprintln!("发布热启动列表失败：{error}");
+                    }
+                    eprintln!(
+                        "工作区耗时：模式=热启动，装载={}ms",
+                        started.elapsed().as_millis()
+                    );
+                }
+            }
+            Err(error) => eprintln!("打开热启动缓存失败：{error}"),
+        }
+        self.scan_locked(app, None)
     }
 
     fn scan_and_publish(
@@ -234,36 +276,83 @@ impl BackendState {
         app: &AppHandle,
         paths: Option<&BTreeSet<PathBuf>>,
     ) -> Result<(), String> {
-        self.search_indexing.store(true, Ordering::SeqCst);
+        // 上一轮索引失败后回到全量路径：局部刷新只核对变化的会话，
+        // 补不齐其余没有建完的索引。
+        let paths = if self
+            .search_index_error
+            .lock()
+            .map_err(lock_error)?
+            .is_some()
+        {
+            None
+        } else {
+            paths
+        };
+        let full = paths.is_none();
         let started = Instant::now();
-        *self.index_progress.lock().map_err(lock_error)? = json!({"phase":"scanning"});
+        // 全量刷新立即公布「扫描中」；局部刷新超过 SLOW_REFRESH 仍在进行才公布，
+        // 在此之前完成的刷新对界面不可见。
+        let ticket = if full {
+            self.refresh.announce_full()?;
+            None
+        } else {
+            Some(self.refresh.ticket())
+        };
+        if let Some(ticket) = &ticket {
+            let app = app.clone();
+            ticket
+                .clone()
+                .announce_after(started, SLOW_REFRESH, move || {
+                    if let Err(error) =
+                        app.emit("sessions-changed", json!({"type":"index-progress-changed"}))
+                    {
+                        eprintln!("发布索引进度失败：{error}");
+                    }
+                });
+        }
         let mut indexed_any = false;
         let result = (|| {
             let config = self.config.lock().map_err(lock_error)?.clone();
             let mut working = SessionStore::open(&config)?;
-            if let Some(paths) = paths {
-                {
-                    let live = self.store.lock().map_err(lock_error)?;
-                    working.publish_metadata_from(&live);
-                }
-                if !working.refresh_paths_metadata(paths)? {
+            let scope = if let Some(paths) = paths {
+                let shared_search = {
+                    let mut live = self.store.lock().map_err(lock_error)?;
+                    working.inherit_append(&mut live);
+                    working.inherit_refresh_metadata(&live)
+                };
+                let Some(scope) = working.refresh_paths_metadata(paths)? else {
+                    self.store
+                        .lock()
+                        .map_err(lock_error)?
+                        .inherit_append(&mut working);
                     return Ok(());
+                };
+                if shared_search {
+                    scope
+                } else {
+                    IndexScope::All
                 }
             } else {
+                working.inherit_append(&mut *self.store.lock().map_err(lock_error)?);
                 working.refresh_metadata()?;
-            }
+                IndexScope::All
+            };
             self.store
                 .lock()
                 .map_err(lock_error)?
-                .publish_metadata_from(&working);
+                .publish_scoped(&working, &scope);
             self.sync_watcher_roots(app);
             emit_sessions_changed(app, json!({"type":"session-updated"}))?;
             let metadata_ms = started.elapsed().as_millis();
             let indexing = Instant::now();
-            indexed_any = working.rebuild_search_index_with_progress(|processed, total| {
-                // 进度使用独立锁，不等待会话列表锁或 SQLite 查询。
-                *self.index_progress.lock().map_err(lock_error)? =
-                    json!({"phase":"indexing", "processed":processed, "total":total});
+            indexed_any = working.rebuild_search_index_scoped(&scope, |processed, total| {
+                // 进度使用独立锁，不等待会话列表锁或 SQLite 查询；未公布的
+                // 局部刷新不写进度。
+                if full || self.refresh.is_scanning() {
+                    self.refresh.set_progress(
+                        json!({"phase":"indexing", "processed":processed, "total":total}),
+                    )?;
+                }
                 Ok(())
             })?;
             eprintln!(
@@ -272,25 +361,25 @@ impl BackendState {
                 metadata_ms,
                 indexing.elapsed().as_millis()
             );
-            *self.store.lock().map_err(lock_error)? = working;
+            self.store
+                .lock()
+                .map_err(lock_error)?
+                .finish_publication(working);
             Ok::<(), String>(())
         })();
         *self.search_index_error.lock().map_err(lock_error)? = result.as_ref().err().cloned();
-        self.search_indexing.store(false, Ordering::SeqCst);
-        *self.index_progress.lock().map_err(lock_error)? = json!({
-            "phase": if result.is_ok() { "ready" } else { "error" },
-            "error": result.as_ref().err(),
-            "elapsed_ms": started.elapsed().as_millis()
-        });
+        let was_scanning = self.refresh.finish(
+            ticket.as_ref(),
+            result.as_ref().err().map(String::as_str),
+            started.elapsed(),
+        )?;
         if result.is_ok()
             && let Ok(store) = self.store.lock()
         {
             store.checkpoint_cache();
         }
-        // 索引零变化时不再广播：列表在元数据阶段已发布，索引进度由前端
-        // 轮询 index-status 获知，重复事件只会让前端整表重拉一遍。
-        // 出错时保留广播，让前端重拉列表与错误状态。
-        if indexed_any || result.is_err() {
+        // 已公布的局部刷新在收尾后让搜索重新读取 scanning，错误同样需要广播。
+        if indexed_any || result.is_err() || (ticket.is_some() && was_scanning) {
             emit_sessions_changed(app, json!({"type":"session-updated"}))?;
         }
         result
@@ -655,7 +744,7 @@ fn route_request(
             };
             let mut result = plan.search(&query, &workspace)?;
             eprintln!("搜索耗时：{}ms", started.elapsed().as_millis());
-            result["scanning"] = json!(state.search_indexing.load(Ordering::SeqCst));
+            result["scanning"] = json!(state.refresh.is_scanning());
             Ok(result)
         }
         ("POST", "/api/sessions/delete") => {
@@ -773,9 +862,7 @@ fn route_request(
                 .attachment_record(session_key)?;
             record.read_attachment(locator)
         }
-        ("GET", "/api/index-status") => {
-            Ok(state.index_progress.lock().map_err(lock_error)?.clone())
-        }
+        ("GET", "/api/index-status") => Ok(state.refresh.progress()?),
         ("GET", "/api/settings") => Ok(state.settings_payload(&app)?),
         ("POST", "/api/settings/model-price") => {
             let path = state.config_path.as_deref().ok_or("无法确定配置文件位置")?;
@@ -1201,7 +1288,7 @@ fn validate_search_query(query: &HashMap<String, String>) -> Result<(), ApiError
     Ok(())
 }
 
-fn lock_error<T>(_: std::sync::PoisonError<T>) -> String {
+pub(crate) fn lock_error<T>(_: std::sync::PoisonError<T>) -> String {
     "应用内部状态已损坏".into()
 }
 

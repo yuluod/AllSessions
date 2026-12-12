@@ -151,7 +151,8 @@ impl SessionStore {
     }
 
     /// 删除/编辑后只重扫受影响的文件；跨文件来源（Gemini/Claude 等）
-    /// 由 `refresh_paths` 自行回退到全量刷新。
+    /// 由 `refresh_paths` 自行回退到该来源及其同格式来源的整组刷新，
+    /// 其余来源不受牵连。
     pub(crate) fn refresh_after_mutation(
         &mut self,
         record: &StoredSession,
@@ -167,7 +168,10 @@ impl SessionStore {
     }
 
     /// 解析会话键并拒绝只读来源，供删除类操作复用。
-    fn resolve_writable_record(&self, key: &str) -> Result<(String, StoredSession), ApiError> {
+    fn resolve_writable_record(
+        &self,
+        key: &str,
+    ) -> Result<(String, std::sync::Arc<StoredSession>), ApiError> {
         let resolved = self
             .resolve_record_key(key)
             .ok_or_else(|| ApiError::new(ApiError::SESSION_NOT_FOUND, "会话不存在或标识不唯一"))?;

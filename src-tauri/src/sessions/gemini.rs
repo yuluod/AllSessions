@@ -562,8 +562,8 @@ fn cached_file_contributions(
     cache: &IndexCache,
     brain_messages: &BTreeMap<String, Vec<BrainMessage>>,
     cache_kind: &str,
-    parse: impl FnOnce() -> Result<Vec<Value>, String>,
-) -> Result<Vec<Value>, String> {
+    parse: Option<impl FnOnce() -> Result<Vec<Value>, String>>,
+) -> Result<Option<Vec<Value>>, String> {
     let metadata = fs::metadata(path).map_err(error_text)?;
     if let Some(cached) = cache.get(path, cache_kind, &metadata)
         && let Some(contributions) = cached.summary["contributions"].as_array()
@@ -585,9 +585,12 @@ fn cached_file_contributions(
                 Value::Array(keys.iter().map(DuplicateUserKey::to_json).collect());
             restored.push(contribution);
         }
-        return Ok(restored);
+        return Ok(Some(restored));
     }
 
+    let Some(parse) = parse else {
+        return Ok(None);
+    };
     let contributions = parse()?;
     cache.put(
         path,
@@ -596,7 +599,7 @@ fn cached_file_contributions(
         &json!({ "contributions": contributions }),
         "",
     );
-    Ok(contributions)
+    Ok(Some(contributions))
 }
 
 /// content / displayContent 的 PartListUnion：字符串或 Part 数组（取 text 部分）。
@@ -1068,7 +1071,30 @@ impl MergedSession {
 }
 
 pub(super) fn parse_source(source: &Source, cache: &IndexCache) -> Result<ParsedSource, String> {
-    let brain_messages = collect_brain_messages(&source.root);
+    load_source(source, cache, false)?.ok_or_else(|| "Gemini 完整扫描未返回结果".into())
+}
+
+pub(super) fn cached_source(source: &Source, cache: &IndexCache) -> Option<ParsedSource> {
+    // 有外部产物时需要重新核对正文与去重规则，留给后台完整扫描。
+    if source.root.join("antigravity/brain").exists() {
+        return None;
+    }
+    load_source(source, cache, true).unwrap_or_else(|error| {
+        eprintln!("读取 Gemini 热缓存失败：{error}");
+        None
+    })
+}
+
+fn load_source(
+    source: &Source,
+    cache: &IndexCache,
+    cached_only: bool,
+) -> Result<Option<ParsedSource>, String> {
+    let brain_messages = if cached_only {
+        BTreeMap::new()
+    } else {
+        collect_brain_messages(&source.root)
+    };
     let cache_kind = gemini_cache_kind(&brain_messages);
     let paths = log_paths(source);
     let (chat_files, shadowed_chats) = chat_paths(source);
@@ -1085,11 +1111,11 @@ pub(super) fn parse_source(source: &Source, cache: &IndexCache) -> Result<Parsed
     // 由永久删除与备份覆盖。
     let mut chat_grouped = HashMap::<String, Vec<Value>>::new();
     for path in &chat_files {
-        let parse = || chat_file_contributions(path, source);
+        let parse = (!cached_only).then_some(|| chat_file_contributions(path, source));
         let shadowed = shadowed_chats.get(path).cloned();
         match cached_file_contributions(path, cache, &brain_messages, GEMINI_CHAT_CACHE_KIND, parse)
         {
-            Ok(contributions) => {
+            Ok(Some(contributions)) => {
                 for mut contribution in contributions {
                     if let Some(shadowed) = &shadowed {
                         contribution["shadowed_chat_path"] =
@@ -1103,6 +1129,8 @@ pub(super) fn parse_source(source: &Source, cache: &IndexCache) -> Result<Parsed
                     }
                 }
             }
+            Ok(None) => return Ok(None),
+            Err(error) if cached_only => return Err(error),
             Err(error) => {
                 eprintln!("无法解析 Gemini chats（{}）：{error}", path.display());
                 errors.push((path.clone(), error));
@@ -1123,9 +1151,10 @@ pub(super) fn parse_source(source: &Source, cache: &IndexCache) -> Result<Parsed
         .collect();
 
     for path in &paths {
-        let parse = || parse_file_contributions(path, source, &brain_messages);
+        let parse =
+            (!cached_only).then_some(|| parse_file_contributions(path, source, &brain_messages));
         match cached_file_contributions(path, cache, &brain_messages, &cache_kind, parse) {
-            Ok(contributions) => {
+            Ok(Some(contributions)) => {
                 for contribution in contributions {
                     if let Some(session_id) = contribution["session_id"].as_str() {
                         grouped
@@ -1135,6 +1164,8 @@ pub(super) fn parse_source(source: &Source, cache: &IndexCache) -> Result<Parsed
                     }
                 }
             }
+            Ok(None) => return Ok(None),
+            Err(error) if cached_only => return Err(error),
             Err(error) => {
                 eprintln!("无法解析 Gemini 日志（{}）：{error}", path.display());
                 errors.push((path.clone(), error));
@@ -1199,11 +1230,11 @@ pub(super) fn parse_source(source: &Source, cache: &IndexCache) -> Result<Parsed
         sessions.push(merged.finish(source, duplicate_user_keys));
     }
 
-    Ok(ParsedSource {
+    Ok(Some(ParsedSource {
         sessions,
         active_paths,
         errors,
-    })
+    }))
 }
 
 /// 把同一会话的多个 chats 文件按序回放到一个状态里（upsert 语义天然去重），

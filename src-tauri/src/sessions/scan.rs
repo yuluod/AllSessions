@@ -2,6 +2,7 @@
 use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -9,25 +10,27 @@ use super::helpers::{
     diagnostic_source_kind, error_text, is_placeholder_session, search_fingerprint, timestamp_of,
 };
 use super::mutation::session_backup_paths;
-use super::parse::{parse_summary, visit_detail};
+use super::parse::parse_summary;
 use super::roots::{
     codex_rollout_counterpart, codex_rollout_name, configured_sources, discover_files,
     is_compressed_codex_rollout, opencode_event_matches, path_identity, source_matches_path,
 };
 use super::{
-    DetailLocator, ScanDiagnostics, SessionStore, SourceFormat, StoredSession, antigravity,
-    codex_history, copilot, cursor, devin, gemini, grok, hermes, jetbrains_air, kimi, minimax_code,
-    opencode, vscode_copilot, zcode,
+    DetailLocator, IndexScope, ScanDiagnostics, SessionStore, Source, SourceFormat, StoredSession,
+    antigravity, codex_history, copilot, cursor, devin, gemini, grok, hermes, jetbrains_air, kimi,
+    minimax_code, opencode, vscode_copilot, zcode,
 };
 
+mod cold;
+
 fn insert_file_record(
-    records: &mut HashMap<String, StoredSession>,
+    records: &mut HashMap<String, Arc<StoredSession>>,
     key: String,
     candidate: StoredSession,
 ) {
     match records.entry(key) {
         Entry::Vacant(slot) => {
-            slot.insert(candidate);
+            slot.insert(Arc::new(candidate));
         }
         Entry::Occupied(mut slot) => {
             let current = slot.get();
@@ -72,7 +75,7 @@ fn insert_file_record(
                 _ => false,
             };
             if preferred {
-                slot.insert(candidate);
+                slot.insert(Arc::new(candidate));
             }
         }
     }
@@ -81,7 +84,7 @@ fn insert_file_record(
 /// 同一 Antigravity 会话跨桌面版/CLI 多根出现时，优先保留带完整转录 JSONL 的记录；
 /// 全量刷新与热启动共用此规则，避免启动先显示回退摘要后再切换正文。
 fn insert_antigravity_record(
-    records: &mut HashMap<String, StoredSession>,
+    records: &mut HashMap<String, Arc<StoredSession>>,
     key: String,
     record: StoredSession,
 ) {
@@ -91,7 +94,7 @@ fn insert_antigravity_record(
     );
     match records.entry(key) {
         Entry::Vacant(slot) => {
-            slot.insert(record);
+            slot.insert(Arc::new(record));
         }
         Entry::Occupied(mut slot) => {
             let existing_fallback = matches!(
@@ -99,7 +102,7 @@ fn insert_antigravity_record(
                 Some(DetailLocator::Antigravity(ref locator)) if locator.transcript_path.is_none()
             );
             if has_transcript && existing_fallback {
-                slot.insert(record);
+                slot.insert(Arc::new(record));
             }
         }
     }
@@ -118,15 +121,69 @@ impl SessionStore {
         self.refresh_metadata_for_project(None)
     }
 
+    /// 只重新解析给定格式的来源，其余来源沿用现有记录；返回需要核对索引的会话键。
+    ///
+    /// 增量刷新总是重扫同一格式的全部来源：同一格式的多个根目录（Codex 的
+    /// sessions 与 archived_sessions、Claude 新旧布局、Devin 的 CLI 与桌面镜像）
+    /// 之间会按会话键去重，只扫其中一个会得到与全量刷新不同的结果。不同格式
+    /// 的会话键种类不同、互不冲突，所以其余格式的记录可以原样保留。
+    fn refresh_sources(&mut self, group: &[SourceFormat]) -> Result<BTreeSet<String>, String> {
+        self.refresh_metadata_inner(None, Some(group))
+    }
+
     fn refresh_metadata_for_project(&mut self, project: Option<&Path>) -> Result<(), String> {
-        // 来源目录可能在启动后才被创建（例如首次运行 Codex/Claude/Gemini），
-        // 每次刷新都按当前配置重新解析，而不是沿用启动时的快照。
+        // 来源目录可能在启动后才被创建，每次全量刷新重新解析来源。
         self.resolve_sources();
-        let mut diagnostics = ScanDiagnostics::started();
+        self.refresh_metadata_inner(project, None).map(|_| ())
+    }
+
+    /// `group` 为 Some 时只解析这些格式的来源，其余来源的记录与诊断保持不变，
+    /// 也不回收缓存行（回收需要全部来源的活跃路径）。返回需要核对索引的会话键。
+    fn refresh_metadata_inner(
+        &mut self,
+        project: Option<&Path>,
+        group: Option<&[SourceFormat]>,
+    ) -> Result<BTreeSet<String>, String> {
+        self.index_cache.revisions.clear();
+        let mut diagnostics = match group {
+            // 分组刷新沿用未涉及来源的诊断，只重置本次重扫种类的条目。
+            Some(_) => {
+                let mut previous = self.scan_diagnostics.clone();
+                previous.touch();
+                previous
+            }
+            None => ScanDiagnostics::started(),
+        };
         let mut next = HashMap::new();
         let mut active_paths = BTreeSet::new();
+        let mut rescanned = BTreeSet::new();
+        let mut previous = HashMap::new();
+        if let Some(group) = group {
+            for (key, record) in std::mem::take(&mut self.records) {
+                if group.contains(&record.source.format) {
+                    previous.insert(key, record);
+                } else {
+                    next.insert(key, record);
+                }
+            }
+            for source in &self.sources {
+                if group.contains(&source.format) {
+                    diagnostics
+                        .sources
+                        .remove(diagnostic_source_kind(source.kind));
+                }
+            }
+        }
+        let mut cold = if group.is_none() && project.is_none() {
+            cold::prepare(&self.sources, &self.index_cache)?
+        } else {
+            cold::Prepared::default()
+        };
         let codex = codex_history::Catalog::new(&self.sources);
-        for source in &self.sources {
+        for (rank, source) in self.sources.iter().enumerate() {
+            if group.is_some_and(|group| !group.contains(&source.format)) {
+                continue;
+            }
             let diagnostic_kind = diagnostic_source_kind(source.kind).to_string();
             if matches!(source.format, SourceFormat::Gemini) {
                 let parsed = match gemini::parse_source(source, &self.index_cache) {
@@ -150,12 +207,14 @@ impl SessionStore {
                         .as_str()
                         .unwrap_or_default()
                         .to_string();
-                    next.entry(key).or_insert_with(|| StoredSession {
-                        search_text: session.search_text,
-                        summary: session.summary,
-                        source: source.clone(),
-                        path: session.path,
-                        detail_locator: Some(DetailLocator::Gemini(session.detail_locator)),
+                    next.entry(key).or_insert_with(|| {
+                        Arc::new(StoredSession {
+                            search_text: session.search_text,
+                            summary: session.summary,
+                            source: source.clone(),
+                            path: session.path,
+                            detail_locator: Some(DetailLocator::Gemini(session.detail_locator)),
+                        })
                     });
                 }
                 continue;
@@ -179,7 +238,7 @@ impl SessionStore {
                                 .as_str()
                                 .unwrap_or_default()
                                 .to_string();
-                            next.entry(key).or_insert(record);
+                            next.entry(key).or_insert_with(|| Arc::new(record));
                         }
                     }
                     Err(error) => diagnostics.record_error(&diagnostic_kind, &source.root, &error),
@@ -208,12 +267,14 @@ impl SessionStore {
                         .as_str()
                         .unwrap_or_default()
                         .to_string();
-                    next.entry(key).or_insert_with(|| StoredSession {
-                        search_text: session.search_text,
-                        summary: session.summary,
-                        source: source.clone(),
-                        path: session.path,
-                        detail_locator: Some(DetailLocator::OpenCode(session.detail_locator)),
+                    next.entry(key).or_insert_with(|| {
+                        Arc::new(StoredSession {
+                            search_text: session.search_text,
+                            summary: session.summary,
+                            source: source.clone(),
+                            path: session.path,
+                            detail_locator: Some(DetailLocator::OpenCode(session.detail_locator)),
+                        })
                     });
                 }
                 continue;
@@ -240,12 +301,14 @@ impl SessionStore {
                         .as_str()
                         .unwrap_or_default()
                         .to_string();
-                    next.entry(key).or_insert_with(|| StoredSession {
-                        search_text: session.search_text,
-                        summary: session.summary,
-                        source: source.clone(),
-                        path: session.path,
-                        detail_locator: Some(DetailLocator::ZCode(session.detail_locator)),
+                    next.entry(key).or_insert_with(|| {
+                        Arc::new(StoredSession {
+                            search_text: session.search_text,
+                            summary: session.summary,
+                            source: source.clone(),
+                            path: session.path,
+                            detail_locator: Some(DetailLocator::ZCode(session.detail_locator)),
+                        })
                     });
                 }
                 continue;
@@ -279,7 +342,7 @@ impl SessionStore {
                             };
                             match next.entry(key) {
                                 Entry::Vacant(slot) => {
-                                    slot.insert(record);
+                                    slot.insert(Arc::new(record));
                                 }
                                 Entry::Occupied(mut slot) => {
                                     // 桌面版镜像的 CLI 会话与 CLI 库记录冲突时，
@@ -290,7 +353,7 @@ impl SessionStore {
                                             if !locator.cli
                                     );
                                     if cli && mirror_only {
-                                        slot.insert(record);
+                                        slot.insert(Arc::new(record));
                                     }
                                 }
                             }
@@ -319,12 +382,16 @@ impl SessionStore {
                                 .as_str()
                                 .unwrap_or_default()
                                 .to_string();
-                            next.entry(key).or_insert_with(|| StoredSession {
-                                search_text: session.search_text,
-                                summary: session.summary,
-                                source: source.clone(),
-                                path: session.path,
-                                detail_locator: Some(DetailLocator::Hermes(session.detail_locator)),
+                            next.entry(key).or_insert_with(|| {
+                                Arc::new(StoredSession {
+                                    search_text: session.search_text,
+                                    summary: session.summary,
+                                    source: source.clone(),
+                                    path: session.path,
+                                    detail_locator: Some(DetailLocator::Hermes(
+                                        session.detail_locator,
+                                    )),
+                                })
                             });
                         }
                     }
@@ -362,12 +429,16 @@ impl SessionStore {
                                 .as_str()
                                 .unwrap_or_default()
                                 .to_owned();
-                            next.entry(key).or_insert_with(|| StoredSession {
-                                search_text: session.search_text,
-                                summary: session.summary,
-                                source: source.clone(),
-                                path: source.root.clone(),
-                                detail_locator: Some(DetailLocator::MiniMaxCode(session.locator)),
+                            next.entry(key).or_insert_with(|| {
+                                Arc::new(StoredSession {
+                                    search_text: session.search_text,
+                                    summary: session.summary,
+                                    source: source.clone(),
+                                    path: source.root.clone(),
+                                    detail_locator: Some(DetailLocator::MiniMaxCode(
+                                        session.locator,
+                                    )),
+                                })
                             });
                         }
                     }
@@ -410,7 +481,11 @@ impl SessionStore {
                 }
                 continue;
             }
-            for path in discover_files(source) {
+            for path in cold
+                .paths
+                .remove(&rank)
+                .unwrap_or_else(|| discover_files(source))
+            {
                 diagnostics.discover(&diagnostic_kind, &path);
                 let path_key = path_identity(&path);
                 if !active_paths.insert(path_key) {
@@ -429,11 +504,20 @@ impl SessionStore {
                     }
                 };
                 let mut detail_locator = None;
-                let parsed = if source.format == SourceFormat::Codex {
-                    if let Some(cached) = self.index_cache.get(&path, source.kind, &metadata) {
+                // 命中摘要缓存即文件未变，搜索指纹随之未变，不必再核对索引。
+                let mut reused = false;
+                let parsed = if let Some((stamp, summary)) = cold.rows.remove(&(rank, path.clone()))
+                    && Some(stamp) == crate::cache::fingerprint(&metadata)
+                {
+                    Ok(summary)
+                } else if source.format == SourceFormat::Codex {
+                    if let Some(cached) =
+                        self.index_cache.scan_file(&path, source.kind, &metadata)?
+                    {
+                        reused = true;
                         Ok((cached.summary, cached.search_text))
                     } else {
-                        match codex.history(&path) {
+                        match codex.history_cached(&self.index_cache, &path, &metadata) {
                             Ok(Some(history)) => {
                                 let stamp = history.stamp();
                                 let parsed = match self.index_cache.get_stamped(
@@ -441,7 +525,10 @@ impl SessionStore {
                                     source.kind,
                                     &stamp,
                                 ) {
-                                    Some(cached) => Ok((cached.summary, cached.search_text)),
+                                    Some(cached) => {
+                                        reused = true;
+                                        Ok((cached.summary, cached.search_text))
+                                    }
                                     None => {
                                         let parsed = super::parse::parse_summary_with_history(
                                             &path,
@@ -467,7 +554,7 @@ impl SessionStore {
                                 parsed
                             }
                             Ok(None) => {
-                                let parsed = parse_summary(&path, source);
+                                let parsed = self.index_cache.append.summary(&path, source);
                                 if let Ok((summary, search_text)) = &parsed {
                                     self.index_cache.put(
                                         &path,
@@ -482,19 +569,23 @@ impl SessionStore {
                             Err(error) => Err(error),
                         }
                     }
-                } else if matches!(
-                    source.format,
-                    SourceFormat::Kimi
-                        | SourceFormat::Copilot
-                        | SourceFormat::Grok
-                        | SourceFormat::JetBrainsAir
-                        | SourceFormat::VsCodeCopilot
-                ) {
+                } else if (source.format == SourceFormat::Claude
+                    && path.extension().is_some_and(|ext| ext == "json"))
+                    || matches!(
+                        source.format,
+                        SourceFormat::Kimi
+                            | SourceFormat::Copilot
+                            | SourceFormat::Grok
+                            | SourceFormat::JetBrainsAir
+                            | SourceFormat::VsCodeCopilot
+                    )
+                {
                     // 部分来源的标题、目录或可见性存放在相邻文件里，
                     // 用「事件文件 + 相邻元数据」的复合指纹做逐文件缓存，
                     // 元数据变化后不会命中旧摘要。Cowork 的任务元数据命名
                     // 不定且分散，复合指纹不可靠，保持每次直读（会话量小）。
                     let stamp = match source.format {
+                        SourceFormat::Claude => super::mixed_stamp(&session_backup_paths(&path)),
                         SourceFormat::Kimi => kimi::cache_stamp(source, &path),
                         SourceFormat::Copilot => copilot::cache_stamp(&path),
                         SourceFormat::JetBrainsAir => jetbrains_air::cache_stamp(&path),
@@ -502,9 +593,12 @@ impl SessionStore {
                         _ => grok::cache_stamp(&path),
                     };
                     match self.index_cache.get_stamped(&path, source.kind, &stamp) {
-                        Some(cached) => Ok((cached.summary, cached.search_text)),
+                        Some(cached) => {
+                            reused = true;
+                            Ok((cached.summary, cached.search_text))
+                        }
                         None => {
-                            let parsed = parse_summary(&path, source);
+                            let parsed = self.index_cache.append.summary(&path, source);
                             if let Ok((summary, search_text)) = &parsed {
                                 self.index_cache.put_stamped(
                                     &path,
@@ -520,12 +614,15 @@ impl SessionStore {
                 } else if matches!(source.format, SourceFormat::ClaudeCowork) {
                     parse_summary(&path, source)
                 } else {
-                    match self.index_cache.get(&path, source.kind, &metadata) {
-                        Some(cached) => Ok((cached.summary, cached.search_text)),
+                    match self.index_cache.scan_file(&path, source.kind, &metadata)? {
+                        Some(cached) => {
+                            reused = true;
+                            Ok((cached.summary, cached.search_text))
+                        }
                         None => {
                             // 命中时不再回写：每次启动对未变文件重复 UPSERT
                             // 是 WAL 无限膨胀的主要来源。
-                            let parsed = parse_summary(&path, source);
+                            let parsed = self.index_cache.append.summary(&path, source);
                             if let Ok((summary, search_text)) = &parsed {
                                 self.index_cache.put(
                                     &path,
@@ -545,6 +642,9 @@ impl SessionStore {
                             continue;
                         }
                         let key = summary["_key"].as_str().unwrap_or_default().to_string();
+                        if !reused {
+                            rescanned.insert(key.clone());
+                        }
                         insert_file_record(
                             &mut next,
                             key,
@@ -564,27 +664,52 @@ impl SessionStore {
                 }
             }
         }
-        self.index_cache.prune(&active_paths);
-        // DB 型来源按「来源 + 缓存键路径」回收整源 blob；根目录被重定向
-        // 或工具卸载后没有别的失效路径，防止过期负载在库里无限累积。
-        let mut active_sources = BTreeSet::new();
-        for source in &self.sources {
-            let key = match source.format {
-                SourceFormat::OpenCode | SourceFormat::Kilo => Some(opencode::cache_key(source)),
-                SourceFormat::ZCode => Some(zcode::cache_key(source)),
-                SourceFormat::Cursor => Some(cursor::cache_key(source)),
-                SourceFormat::Devin => Some(devin::cache_key(source)),
-                SourceFormat::Hermes => Some(hermes::cache_key(source)),
-                SourceFormat::MiniMaxCode => Some(source.root.clone()),
-                SourceFormat::Antigravity => Some(antigravity::cache_key(source)),
-                _ => None,
-            };
-            if let Some(path) = key {
-                active_sources
-                    .insert((source.kind.to_string(), path.to_string_lossy().into_owned()));
+        if group.is_none() {
+            self.index_cache.prune(&active_paths);
+            // DB 型来源按「来源 + 缓存键路径」回收整源 blob；根目录被重定向
+            // 或工具卸载后没有别的失效路径，防止过期负载在库里无限累积。
+            let mut active_sources = BTreeSet::new();
+            for source in &self.sources {
+                let key = match source.format {
+                    SourceFormat::OpenCode | SourceFormat::Kilo => {
+                        Some(opencode::cache_key(source))
+                    }
+                    SourceFormat::ZCode => Some(zcode::cache_key(source)),
+                    SourceFormat::Cursor => Some(cursor::cache_key(source)),
+                    SourceFormat::Devin => Some(devin::cache_key(source)),
+                    SourceFormat::Hermes => Some(hermes::cache_key(source)),
+                    SourceFormat::MiniMaxCode => Some(source.root.clone()),
+                    SourceFormat::Antigravity => Some(antigravity::cache_key(source)),
+                    _ => None,
+                };
+                if let Some(path) = key {
+                    active_sources
+                        .insert((source.kind.to_string(), path.to_string_lossy().into_owned()));
+                }
             }
+            self.index_cache.prune_sources(&active_sources);
+        } else {
+            // 聚合来源和切换副本的会话需要重新核对。详情读取失败还可能留下
+            // 有摘要却没有索引的记录，在同一快照内找出这些需要重试的会话。
+            self.index_cache.search.read_snapshot(|snapshot| {
+                for (key, record) in &next {
+                    if !group.is_some_and(|formats| formats.contains(&record.source.format))
+                        || rescanned.contains(key)
+                    {
+                        continue;
+                    }
+                    let switched = previous
+                        .get(key)
+                        .is_none_or(|old| old.path != record.path || old.source != record.source);
+                    let aggregated =
+                        !matches!(record.detail_locator, None | Some(DetailLocator::Codex(_)));
+                    if switched || aggregated || snapshot.revision(key)?.is_none() {
+                        rescanned.insert(key.clone());
+                    }
+                }
+                Ok(())
+            })?;
         }
-        self.index_cache.prune_sources(&active_sources);
         if let Some(project) = project {
             let mut scoped_paths = HashMap::new();
             next.retain(|_, record| {
@@ -601,8 +726,20 @@ impl SessionStore {
         }
         self.records = next;
         self.scan_diagnostics = diagnostics;
-        self.rebuild_summary_list();
-        Ok(())
+        if group.is_some() {
+            for (key, old) in previous {
+                if let Some(record) = self.records.get_mut(&key) {
+                    if !rescanned.contains(&key) {
+                        *record = old;
+                    }
+                } else {
+                    rescanned.insert(key);
+                }
+            }
+        } else {
+            self.rebuild_summary_list();
+        }
+        Ok(rescanned)
     }
 
     #[cfg(feature = "mcp-prototype")]
@@ -611,104 +748,129 @@ impl SessionStore {
     }
 
     pub fn refresh_paths(&mut self, paths: &BTreeSet<PathBuf>) -> Result<bool, String> {
-        let changed = self.refresh_paths_metadata(paths)?;
-        if changed {
-            self.rebuild_search_index()?;
-        }
-        Ok(changed)
+        let Some(scope) = self.refresh_paths_metadata(paths)? else {
+            return Ok(false);
+        };
+        self.rebuild_search_index_scoped(&scope, |_, _| Ok(()))?;
+        Ok(true)
     }
 
-    pub fn refresh_paths_metadata(&mut self, paths: &BTreeSet<PathBuf>) -> Result<bool, String> {
+    /// 监听到的路径变化是否需要重扫该来源：会话跨文件、标题等元数据存放在相邻
+    /// 文件、或同名副本的创建与删除分批到达时，单路径更新无法可靠重建聚合结果
+    /// 或来源优先级。
+    fn path_needs_source_refresh(&self, source: &Source, path: &Path) -> bool {
+        let belongs_to_source = if matches!(source.format, SourceFormat::Gemini) {
+            gemini::matches_path(&source.root, path)
+        } else if source.format == SourceFormat::Claude {
+            path.starts_with(&source.root)
+                || (source.root.ends_with("sessions")
+                    && path.file_name().is_some_and(|name| name == "history.jsonl")
+                    && path.parent() == source.root.parent())
+        } else if matches!(source.format, SourceFormat::ClaudeCowork) {
+            super::claude_cowork::event_matches(&source.root, path)
+        } else if matches!(source.format, SourceFormat::Cursor) {
+            cursor::matches_path(&source.root, path)
+        } else if matches!(source.format, SourceFormat::Devin) {
+            devin::matches_path(&source.root, path)
+        } else if matches!(source.format, SourceFormat::Hermes) {
+            hermes::matches_path(&source.root, path)
+        } else if matches!(source.format, SourceFormat::Antigravity) {
+            antigravity::matches_path(&source.root, path)
+        } else if matches!(
+            source.format,
+            SourceFormat::OpenCode
+                | SourceFormat::Kilo
+                | SourceFormat::ZCode
+                | SourceFormat::MiniMaxCode
+        ) {
+            opencode_event_matches(&source.root, path)
+        } else {
+            path.starts_with(&source.root)
+        };
+        if !belongs_to_source {
+            return false;
+        }
+        let file_name = path.file_name().and_then(|value| value.to_str());
+        match source.format {
+            SourceFormat::Gemini
+            | SourceFormat::Claude
+            | SourceFormat::ClaudeCowork
+            | SourceFormat::OpenCode
+            | SourceFormat::Kilo
+            | SourceFormat::ZCode
+            | SourceFormat::Cursor
+            | SourceFormat::Devin
+            | SourceFormat::Hermes
+            | SourceFormat::MiniMaxCode
+            | SourceFormat::Antigravity => true,
+            SourceFormat::Codex => {
+                let rollout = codex_rollout_name(path);
+                let candidate = rollout.map(|(_, thread, generation)| generation.unwrap_or(thread));
+                codex_rollout_counterpart(path).is_some_and(|other| other.is_file())
+                    || rollout.is_some_and(|(_, _, generation)| generation.is_some())
+                    || self.records.values().any(|record| {
+                        matches!(&record.detail_locator, Some(DetailLocator::Codex(history))
+                            if history.error.is_some() || history.depends_on(path, candidate))
+                    })
+                    || path.is_file()
+                        && source_matches_path(source, path)
+                        && codex_history::session_header(path)
+                            .is_ok_and(|header| !header["history_base"].is_null())
+                    || rollout.is_some_and(|(_, id, _)| {
+                        self.records
+                            .get(&format!("{}:{id}", source.kind))
+                            .is_some_and(|record| path != record.path || !path.is_file())
+                    })
+            }
+            SourceFormat::Grok => {
+                file_name == Some("summary.json")
+                    || path.is_dir()
+                    || !path.exists() && path.extension().is_none()
+            }
+            SourceFormat::JetBrainsAir => {
+                matches!(file_name, Some("summary.json" | "store.json"))
+                    || path.is_dir()
+                    || !path.exists() && path.extension().is_none()
+            }
+            SourceFormat::Kimi => file_name != Some("wire.jsonl"),
+            SourceFormat::Copilot => file_name == Some("workspace.yaml"),
+            SourceFormat::VsCodeCopilot => {
+                vscode_copilot::matches_path(&source.root, path)
+                    || path.is_dir()
+                    || !path.exists() && path.extension().is_none()
+                    || file_name == Some("workspace.json")
+            }
+            _ => false,
+        }
+    }
+
+    /// 按监听到的路径增量刷新；返回需要重新核对索引的会话范围，没有变化时为 None。
+    pub fn refresh_paths_metadata(
+        &mut self,
+        paths: &BTreeSet<PathBuf>,
+    ) -> Result<Option<IndexScope>, String> {
         // 来源集合变化时，事件路径无法可靠匹配新旧来源，继续走增量更新
         // 会让旧目录的 records 残留（新旧会话混列、已删文件变幽灵会话），
         // 直接全量重建。
         if self.resolve_sources() {
             self.refresh_metadata()?;
-            return Ok(true);
+            return Ok(Some(IndexScope::All));
         }
-        // Gemini 会话可能跨文件，Claude 新旧布局也可能包含相同会话 ID。
-        // Codex 同名压缩副本的创建和原件删除可能分两批到达。
-        // 单路径更新无法可靠重建聚合结果或来源优先级，因此复用缓存全量刷新。
-        if paths.iter().any(|path| {
-            self.sources.iter().any(|source| {
-                let belongs_to_source = if matches!(source.format, SourceFormat::Gemini) {
-                    gemini::matches_path(&source.root, path)
-                } else if matches!(source.format, SourceFormat::ClaudeCowork) {
-                    super::claude_cowork::event_matches(&source.root, path)
-                } else if matches!(source.format, SourceFormat::Cursor) {
-                    cursor::matches_path(&source.root, path)
-                } else if matches!(source.format, SourceFormat::Devin) {
-                    devin::matches_path(&source.root, path)
-                } else if matches!(source.format, SourceFormat::Hermes) {
-                    hermes::matches_path(&source.root, path)
-                } else if matches!(source.format, SourceFormat::Antigravity) {
-                    antigravity::matches_path(&source.root, path)
-                } else if matches!(
-                    source.format,
-                    SourceFormat::OpenCode | SourceFormat::Kilo | SourceFormat::ZCode | SourceFormat::MiniMaxCode
-                ) {
-                    opencode_event_matches(&source.root, path)
-                } else {
-                    path.starts_with(&source.root)
-                };
-                (matches!(
-                    source.format,
-                    SourceFormat::Gemini
-                        | SourceFormat::Claude
-                        | SourceFormat::ClaudeCowork
-                        | SourceFormat::OpenCode
-                        | SourceFormat::Kilo
-                        | SourceFormat::ZCode
-                        | SourceFormat::Cursor
-                        | SourceFormat::Devin
-                        | SourceFormat::Hermes
-                        | SourceFormat::MiniMaxCode
-                        | SourceFormat::Antigravity
-                ) || matches!(source.format, SourceFormat::Codex)
-                    && (codex_rollout_counterpart(path).is_some_and(|other| other.is_file())
-                        || codex_rollout_name(path).is_some_and(|(_, _, generation)| generation.is_some())
-                        || self.records.values().any(|record| {
-                            matches!(&record.detail_locator, Some(DetailLocator::Codex(history))
-                                if history.error.is_some()
-                                    || history.paths().any(|segment| segment == path || segment.starts_with(path)))
-                        })
-                        || path.is_file() && source_matches_path(source, path)
-                            && codex_history::session_header(path).is_ok_and(|header| !header["history_base"].is_null())
-                        || codex_rollout_name(path).is_some_and(|(_, id, _)| {
-                            self.records
-                                .get(&format!("{}:{id}", source.kind))
-                                .is_some_and(|record| path != &record.path || !path.is_file())
-                        }))
-                    || matches!(source.format, SourceFormat::Grok)
-                        && (path.file_name().and_then(|value| value.to_str())
-                            == Some("summary.json")
-                            || path.is_dir()
-                            || !path.exists() && path.extension().is_none())
-                    || matches!(source.format, SourceFormat::JetBrainsAir)
-                        && (matches!(
-                            path.file_name().and_then(|value| value.to_str()),
-                            Some("summary.json") | Some("store.json")
-                        ) || path.is_dir()
-                            || !path.exists() && path.extension().is_none())
-                    || matches!(source.format, SourceFormat::Kimi)
-                        && path.file_name().and_then(|value| value.to_str()) != Some("wire.jsonl")
-                    || matches!(source.format, SourceFormat::Copilot)
-                        && path.file_name().and_then(|value| value.to_str())
-                            == Some("workspace.yaml")
-                    || matches!(source.format, SourceFormat::VsCodeCopilot)
-                        && (vscode_copilot::matches_path(&source.root, path)
-                            || path.is_dir()
-                            || !path.exists() && path.extension().is_none()
-                            || path.file_name().and_then(|value| value.to_str())
-                                == Some("workspace.json")))
-                    && belongs_to_source
-            })
-        }) {
-            self.refresh_metadata()?;
-            return Ok(true);
+        // 需要整来源重扫的路径按格式合并，其余格式继续按文件更新。
+        let mut group: Vec<SourceFormat> = Vec::new();
+        for path in paths {
+            for source in &self.sources {
+                if !group.contains(&source.format) && self.path_needs_source_refresh(source, path) {
+                    group.push(source.format);
+                }
+            }
         }
-
-        self.scan_diagnostics.touch();
+        let mut touched = if group.is_empty() {
+            self.scan_diagnostics.touch();
+            BTreeSet::new()
+        } else {
+            self.refresh_sources(&group)?
+        };
         let mut changed = false;
         for path in paths {
             let Some(source) = self
@@ -733,6 +895,9 @@ impl SessionStore {
             else {
                 continue;
             };
+            if group.contains(&source.format) {
+                continue;
+            }
             let diagnostic_kind = diagnostic_source_kind(source.kind);
             let affected = self
                 .records
@@ -747,6 +912,7 @@ impl SessionStore {
                     .remove_path(diagnostic_kind, path, !path.exists());
                 for (key, record_path) in affected {
                     self.records.remove(&key);
+                    touched.insert(key);
                     self.index_cache.remove(&record_path);
                     changed = true;
                 }
@@ -756,6 +922,7 @@ impl SessionStore {
             // 监听事件可能在文件写入到一半时触发；单个文件读取或解析失败
             // 只记录诊断并保留旧记录，等下次变更事件重试，不能让同批次
             // 其他文件的更新一起丢失。
+            self.index_cache.revisions.remove(path);
             let metadata = match fs::metadata(path) {
                 Ok(metadata) => metadata,
                 Err(error) => {
@@ -767,7 +934,7 @@ impl SessionStore {
                     continue;
                 }
             };
-            let (summary, search_text) = match parse_summary(path, &source) {
+            let (summary, search_text) = match self.index_cache.append.summary(path, &source) {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     self.scan_diagnostics
@@ -778,6 +945,7 @@ impl SessionStore {
             self.scan_diagnostics.clear_error(diagnostic_kind, path);
             for (key, record_path) in &affected {
                 self.records.remove(key);
+                touched.insert(key.clone());
                 self.index_cache.remove(record_path);
             }
             // 与全量刷新保持同一缓存指纹：Kimi/Copilot/Grok 的有效指纹
@@ -804,19 +972,41 @@ impl SessionStore {
                 continue;
             }
             let key = summary["_key"].as_str().unwrap_or_default().to_string();
-            self.records.entry(key).or_insert_with(|| StoredSession {
-                summary,
-                search_text,
-                source,
-                path: path.clone(),
-                detail_locator: None,
+            touched.insert(key.clone());
+            self.records.entry(key).or_insert_with(|| {
+                Arc::new(StoredSession {
+                    summary,
+                    search_text,
+                    source,
+                    path: path.clone(),
+                    detail_locator: None,
+                })
             });
             changed = true;
         }
-        if changed {
-            self.rebuild_summary_list();
+        if !touched.is_empty() {
+            self.summaries
+                .retain(|summary| !touched.contains(summary["_key"].as_str().unwrap_or_default()));
+            let mut additions = touched
+                .iter()
+                .filter_map(|key| self.records.get(key))
+                .map(|record| Self::list_entry(record))
+                .collect::<Vec<_>>();
+            if additions.len() == 1 {
+                let item = additions.pop().unwrap();
+                let stamp = timestamp_of(&item);
+                let at = self
+                    .summaries
+                    .partition_point(|other| timestamp_of(other) >= stamp);
+                self.summaries.insert(at, item);
+            } else if !additions.is_empty() {
+                self.summaries.extend(additions);
+                self.summaries
+                    .sort_by(|a, b| timestamp_of(b).cmp(timestamp_of(a)));
+            }
+            self.detail_cache.invalidate(&touched);
         }
-        Ok(changed)
+        Ok((changed || !group.is_empty()).then_some(IndexScope::Keys(touched)))
     }
 
     /// 按当前配置重新解析来源，返回来源集合是否发生变化
@@ -835,6 +1025,10 @@ impl SessionStore {
     /// 只取当前配置来源下仍存在的文件；scanning() 保持 true，前端继续
     /// 显示扫描状态；扫描完成后 records 被全量结果整体替换。
     pub fn warm_from_cache(&mut self) {
+        self.warm_batch(false);
+    }
+
+    pub fn warm_batch(&mut self, preview: bool) {
         self.resolve_sources();
         let codex = codex_history::Catalog::new(&self.sources);
         let mut next = HashMap::new();
@@ -844,7 +1038,7 @@ impl SessionStore {
             .iter()
             .map(|source| path_identity(&source.root))
             .collect::<Vec<_>>();
-        for (kind, path, summary, search_text) in self.index_cache.load_cached_rows() {
+        for (kind, path, summary) in self.index_cache.load_cached_summaries(preview) {
             let path = PathBuf::from(path);
             let canonical_path = PathBuf::from(path_identity(&path));
             let Some((rank, source)) = self.sources.iter().enumerate().find(|(rank, source)| {
@@ -855,7 +1049,10 @@ impl SessionStore {
                 continue;
             };
             // 上次运行后已删除的文件不进热列表，避免出现幽灵会话。
-            if !path.is_file() {
+            let Ok(metadata) = fs::metadata(&path) else {
+                continue;
+            };
+            if !metadata.is_file() {
                 continue;
             }
             if matches!(source.format, SourceFormat::Codex)
@@ -881,7 +1078,7 @@ impl SessionStore {
                 && summary["codex_history_linked"] == true
             {
                 codex
-                    .history(&path)
+                    .history_cached(&self.index_cache, &path, &metadata)
                     .ok()
                     .flatten()
                     .filter(|history| {
@@ -899,7 +1096,10 @@ impl SessionStore {
                 key,
                 StoredSession {
                     summary,
-                    search_text,
+                    // 热记录不装载检索文本：它只参与索引指纹，首次全量扫描会
+                    // 整体替换热记录。替换前若被增量刷新引用，由
+                    // rebuild_search_index_with_progress 按路径从缓存补齐。
+                    search_text: String::new(),
                     source: source.clone(),
                     path,
                     detail_locator,
@@ -919,10 +1119,38 @@ impl SessionStore {
                 || record.summary["codex_history_linked"] != true
                 || record.detail_locator.is_some()
         });
+        let selected = preview.then(|| {
+            self.index_cache.preview_sources().unwrap_or_else(|error| {
+                eprintln!("读取首批来源失败：{error}");
+                HashMap::new()
+            })
+        });
         for source in &self.sources {
+            let keys = selected
+                .as_ref()
+                .and_then(|sources| sources.get(source.kind)?.get(&source.root));
+            if preview && keys.is_none() {
+                continue;
+            }
             // DB 型来源走整源缓存；指纹未变时直接反序列化，绝不触发全量解析。
             let sessions: Option<Vec<(Value, String, PathBuf, DetailLocator)>> = match source.format
             {
+                SourceFormat::Gemini => {
+                    gemini::cached_source(source, &self.index_cache).map(|parsed| {
+                        parsed
+                            .sessions
+                            .into_iter()
+                            .map(|session| {
+                                (
+                                    session.summary,
+                                    session.search_text,
+                                    session.path,
+                                    DetailLocator::Gemini(session.detail_locator),
+                                )
+                            })
+                            .collect()
+                    })
+                }
                 SourceFormat::OpenCode | SourceFormat::Kilo => {
                     opencode::cached_source(source, &self.index_cache).map(|parsed| {
                         parsed
@@ -1044,6 +1272,9 @@ impl SessionStore {
                     .and_then(|value| value.as_str())
                     .unwrap_or_default()
                     .to_string();
+                if keys.is_some_and(|keys| !keys.contains(&key)) {
+                    continue;
+                }
                 let record = StoredSession {
                     summary,
                     search_text,
@@ -1054,12 +1285,9 @@ impl SessionStore {
                 if matches!(source.format, SourceFormat::Antigravity) {
                     insert_antigravity_record(&mut next, key, record);
                 } else {
-                    next.entry(key).or_insert(record);
+                    next.entry(key).or_insert_with(|| Arc::new(record));
                 }
             }
-        }
-        if next.is_empty() {
-            return;
         }
         self.records = next;
         self.rebuild_summary_list();
@@ -1070,16 +1298,17 @@ impl SessionStore {
         self.rebuild_search_index()
     }
 
+    fn list_entry(record: &StoredSession) -> Arc<Value> {
+        let mut summary = record.summary.clone();
+        record.annotate_write_times(&mut summary);
+        Arc::new(summary)
+    }
+
     pub(crate) fn rebuild_summary_list(&mut self) {
         self.summaries = self
             .records
             .values()
-            .map(|record| {
-                let mut summary = record.summary.clone();
-                // 在列表构建时采集，避免把易变的文件时间写进摘要缓存。
-                record.annotate_write_times(&mut summary);
-                summary
-            })
+            .map(|record| Self::list_entry(record))
             .collect();
         self.summaries
             .sort_by(|left, right| timestamp_of(right).cmp(timestamp_of(left)));
@@ -1087,12 +1316,45 @@ impl SessionStore {
     }
 
     pub fn publish_metadata_from(&mut self, working: &Self) {
+        self.publish_scoped(working, &IndexScope::All);
+    }
+
+    pub fn publish_scoped(&mut self, working: &Self, scope: &IndexScope) {
         self.summaries = working.summaries.clone();
         self.records = working.records.clone();
         self.sources = working.sources.clone();
         self.sources_config = working.sources_config.clone();
         self.scan_diagnostics = working.scan_diagnostics.clone();
-        self.detail_cache.clear();
+        match scope {
+            IndexScope::All => self.detail_cache.clear(),
+            IndexScope::Keys(keys) => self.detail_cache.invalidate(keys),
+        }
+    }
+
+    pub fn inherit_append(&mut self, live: &mut Self) {
+        self.index_cache
+            .append
+            .inherit(&mut live.index_cache.append);
+    }
+
+    pub fn finish_publication(&mut self, mut working: Self) {
+        std::mem::swap(&mut self.detail_cache, &mut working.detail_cache);
+        // 同库继续使用原来的读取连接，后台补齐任务不随每次发布反复重启。
+        if self
+            .index_cache
+            .shares_search_storage_with(&working.index_cache)
+        {
+            working.index_cache.search = self.index_cache.search.clone();
+        }
+        *self = working;
+        self.index_cache.search.schedule_short_index();
+    }
+
+    /// 复制元数据不会复制全文索引，工作副本若使用独立索引库就需要重新核对全部会话。
+    pub(crate) fn inherit_refresh_metadata(&mut self, live: &Self) -> bool {
+        self.publish_metadata_from(live);
+        self.index_cache
+            .shares_search_storage_with(&live.index_cache)
     }
 
     pub fn rebuild_search_index(&mut self) -> Result<(), String> {
@@ -1104,12 +1366,38 @@ impl SessionStore {
     /// 调用方无需再次广播 sessions-changed，避免前端无谓的整表重拉。
     pub fn rebuild_search_index_with_progress(
         &mut self,
+        progress: impl FnMut(usize, usize) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        self.rebuild_search_index_scoped(&IndexScope::All, progress)
+    }
+
+    /// 只核对 `scope` 列出的会话；其余会话的来源没有变化，指纹必然命中，
+    /// 重新计算一遍（含检索文本的序列化与哈希）只是白花时间。过期索引的
+    /// 回收仍按全部会话键执行。
+    pub fn rebuild_search_index_scoped(
+        &mut self,
+        scope: &IndexScope,
         mut progress: impl FnMut(usize, usize) -> Result<(), String>,
     ) -> Result<bool, String> {
-        let total = self.records.len();
+        let scoped = match scope {
+            IndexScope::All => None,
+            IndexScope::Keys(keys) => Some(keys),
+        };
+        let in_scope = |key: &String| scoped.as_ref().is_none_or(|keys| keys.contains(key));
+        let total = scoped.map_or(self.records.len(), |keys| {
+            keys.iter()
+                .filter(|key| self.records.contains_key(*key))
+                .count()
+        });
+        let mut revisions = Vec::new();
         let mut reindexed = 0_usize;
         progress(0, total)?;
-        for (position, (key, record)) in self.records.iter().enumerate() {
+        for (position, (key, record)) in self
+            .records
+            .iter()
+            .filter(|(key, _)| in_scope(key))
+            .enumerate()
+        {
             let content_fingerprint = match &record.detail_locator {
                 Some(DetailLocator::OpenCode(locator)) => Some(&locator.content_fingerprint),
                 Some(DetailLocator::ZCode(locator)) => Some(&locator.content_fingerprint),
@@ -1186,16 +1474,39 @@ impl SessionStore {
                     ));
                 }
             }
-            let fingerprint = search_fingerprint(
+            let dependencies = serde_json::to_string(&stamps).map_err(error_text)?;
+            if let Some((expected, revision)) = self.index_cache.revisions.get(&record.path)
+                && *expected == dependencies
+                && self.index_cache.search.is_indexed_with(key, revision)?
+            {
+                progress(position + 1, total)?;
+                continue;
+            }
+            let mut search_text = record.search_text.as_str();
+            let mut fingerprint = search_fingerprint(
                 &record.summary,
-                &record.search_text,
+                search_text,
                 &stamps,
                 content_fingerprint.map(String::as_str),
             );
-            let result = self
-                .index_cache
-                .search
-                .refresh(key, &fingerprint, |visitor| {
+            // 热启动的记录不带检索文本（见 warm_from_cache）。指纹对不上且文本
+            // 缺席时先从缓存补齐再比对，未变化的会话不会因为文本缺席被重复重建。
+            if search_text.is_empty()
+                && content_fingerprint.is_none()
+                && !self.index_cache.search.is_indexed_with(key, &fingerprint)?
+                && let Some(text) = self.index_cache.load_search_text(&record.path)
+            {
+                search_text = &text;
+                fingerprint = search_fingerprint(&record.summary, search_text, &stamps, None);
+            }
+            let tail = self.index_cache.append.take(&record.path, &record.source);
+            let mut checkpoint = None;
+            let result = self.index_cache.search.refresh_from(
+                key,
+                &fingerprint,
+                tail.as_ref().map(|t| t.rows()),
+                total <= 8,
+                |visitor| {
                     match &record.detail_locator {
                         Some(DetailLocator::Codex(history)) => {
                             super::parse::visit_detail_with_history(
@@ -1229,13 +1540,48 @@ impl SessionStore {
                         Some(DetailLocator::Antigravity(locator)) => {
                             antigravity::visit_detail(&record.source, locator, visitor)
                         }
-                        None => visit_detail(&record.path, &record.source, visitor),
+                        None => {
+                            checkpoint =
+                                super::AppendCache::index(&record.path, &record.source, visitor)?;
+                            return Ok(());
+                        }
                     }
                     .map(|_| ())
-                });
+                },
+            );
             match result {
                 Ok(reparsed) => {
+                    if record.detail_locator.is_none()
+                        && !record.search_text.is_empty()
+                        && !matches!(
+                            record.source.format,
+                            SourceFormat::Kimi
+                                | SourceFormat::Copilot
+                                | SourceFormat::JetBrainsAir
+                                | SourceFormat::Grok
+                                | SourceFormat::VsCodeCopilot
+                                | SourceFormat::ClaudeCowork
+                        )
+                        && record.path.extension().is_some_and(|ext| ext != "json")
+                    {
+                        revisions.push((
+                            record.path.as_path(),
+                            &record.summary,
+                            record.search_text.as_str(),
+                            dependencies,
+                            fingerprint.clone(),
+                        ));
+                        if revisions.len() >= 128 {
+                            self.index_cache.save_revisions(&revisions)?;
+                            revisions.clear();
+                        }
+                    }
                     if reparsed {
+                        if let Some(state) = checkpoint.or_else(|| tail.map(|t| t.checkpoint)) {
+                            self.index_cache
+                                .append
+                                .commit(&record.path, state, fingerprint);
+                        }
                         reindexed += 1;
                     }
                 }
@@ -1252,6 +1598,27 @@ impl SessionStore {
             }
             progress(position + 1, total)?;
         }
+        self.index_cache.save_revisions(&revisions)?;
+        let mut preview = Vec::new();
+        if self.summaries.len() > 256 {
+            preview.extend(
+                self.summaries
+                    .iter()
+                    .filter_map(|s| self.records.get(s["_key"].as_str()?))
+                    .take(128)
+                    .map(|r| match r.detail_locator {
+                        None | Some(DetailLocator::Codex(_)) => {
+                            Value::String(r.path.to_string_lossy().into_owned())
+                        }
+                        _ => serde_json::json!([
+                            r.source.kind,
+                            r.source.root.to_string_lossy(),
+                            r.summary["_key"]
+                        ]),
+                    }),
+            );
+        }
+        self.index_cache.save_preview(&preview)?;
         let pruned = self
             .index_cache
             .search

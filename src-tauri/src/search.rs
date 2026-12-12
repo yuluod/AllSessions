@@ -279,6 +279,7 @@ impl SearchIndex {
         });
     }
 
+    #[cfg(test)]
     pub fn refresh(
         &self,
         key: &str,

@@ -22,6 +22,9 @@ use super::{
     workbuddy,
 };
 
+mod append;
+pub(crate) use append::AppendCache;
+
 pub(crate) struct ParseState {
     pub(crate) id: String,
     pub(crate) timestamp: String,
@@ -78,7 +81,13 @@ pub(crate) struct ParseState {
 pub(super) const MAX_COMPRESSED_LINE_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(super) fn rollout_reader(path: &Path) -> Result<Box<dyn BufRead>, String> {
-    let reader = BufReader::new(File::open(path).map_err(error_text)?);
+    rollout_reader_for(path, File::open(path).map_err(error_text)?)
+}
+
+/// 已打开的转录文件按扩展名选择解压方式；调用方可在交给读取器之前
+/// 从同一句柄取文件指纹。
+pub(super) fn rollout_reader_for(path: &Path, file: File) -> Result<Box<dyn BufRead>, String> {
+    let reader = BufReader::new(file);
     if !is_compressed_codex_rollout(path) {
         return Ok(Box::new(reader));
     }
@@ -851,6 +860,19 @@ pub(super) fn parse_summary_with_history(
     Ok((summary, search))
 }
 
+fn locate_message(message: &mut Value, index: usize, message_index: usize, fingerprint: &str) {
+    attach_message_delete_ref(
+        message,
+        json!({
+            "kind": "jsonl_record",
+            "line_number": index + 1,
+            "message_index": message_index,
+            "record_fingerprint": fingerprint,
+        }),
+    );
+    attach_attachment_locator(message, index + 1, fingerprint);
+}
+
 pub(crate) fn parse_detail(path: &Path, source: &Source) -> Result<Value, String> {
     match source.format {
         SourceFormat::Pi | SourceFormat::Omp => return pi::parse_detail(path, source),
@@ -944,16 +966,7 @@ pub(super) fn visit_detail_with_history(
                     state.accept(&record)
                 };
                 for (message_index, mut message) in visible.into_iter().enumerate() {
-                    attach_message_delete_ref(
-                        &mut message,
-                        json!({
-                            "kind": "jsonl_record",
-                            "line_number": index + 1,
-                            "message_index": message_index,
-                            "record_fingerprint": fingerprint.clone(),
-                        }),
-                    );
-                    attach_attachment_locator(&mut message, index + 1, &fingerprint);
+                    locate_message(&mut message, index, message_index, &fingerprint);
                     visitor(&message);
                     truncate_message(&mut message);
                     messages.push(message);
@@ -1076,6 +1089,16 @@ impl DetailCache {
             }
         }
     }
+    pub(crate) fn invalidate(&mut self, keys: &BTreeSet<String>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.order.retain(|key| !keys.contains(key));
+        for key in keys {
+            if let Some((_, size)) = self.values.remove(key) {
+                self.bytes -= size;
+            }
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.bytes = 0;

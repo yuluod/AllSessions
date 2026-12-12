@@ -1714,13 +1714,13 @@ mod tests {
         let mut store = SessionStore::with_index(&Default::default(), IndexCache::disabled());
         store.records.insert(
             key.into(),
-            crate::sessions::StoredSession {
+            std::sync::Arc::new(crate::sessions::StoredSession {
                 summary: session.summary,
                 search_text: session.search_text,
                 source,
                 path: session.path,
                 detail_locator: Some(crate::sessions::DetailLocator::Antigravity(locator.clone())),
-            },
+            }),
         );
         let detail = store.detail(key).unwrap();
         let messages = detail["conversation_messages"].as_array().unwrap();
@@ -1939,7 +1939,7 @@ mod tests {
                 .map(|session| {
                     (
                         session.summary["_key"].as_str().unwrap().to_owned(),
-                        crate::sessions::StoredSession {
+                        std::sync::Arc::new(crate::sessions::StoredSession {
                             summary: session.summary,
                             search_text: session.search_text,
                             source: source.clone(),
@@ -1947,7 +1947,7 @@ mod tests {
                             detail_locator: Some(crate::sessions::DetailLocator::Antigravity(
                                 session.detail_locator,
                             )),
-                        },
+                        }),
                     )
                 })
                 .collect::<std::collections::HashMap<_, _>>()
@@ -2007,7 +2007,7 @@ mod tests {
         let mut store = SessionStore {
             summaries: records
                 .values()
-                .map(|record| record.summary.clone())
+                .map(|record| std::sync::Arc::new(record.summary.clone()))
                 .collect(),
             records,
             sources: Vec::new(),

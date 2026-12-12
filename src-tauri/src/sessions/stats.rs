@@ -117,7 +117,7 @@ impl SessionStore {
             .collect::<HashMap<String, String>>();
         let mut projects: BTreeMap<String, ProjectFacet> = BTreeMap::new();
         let mut source_counts: BTreeMap<String, u64> = BTreeMap::new();
-        for summary in self.filtered(&display_query, workspace) {
+        for summary in self.filtered_shared(&display_query, workspace) {
             if let Some(kind) = summary["source_kind"]
                 .as_str()
                 .filter(|value| !value.is_empty())
@@ -381,6 +381,28 @@ impl SessionStore {
         })
     }
 
+    /// 未设置工作区属性的摘要可直接筛选，分页后再填充默认属性。
+    pub(super) fn filtered_shared(
+        &self,
+        query: &HashMap<String, String>,
+        workspace: &crate::workspace::WorkspaceSnapshot,
+    ) -> Vec<std::sync::Arc<Value>> {
+        self.summaries
+            .iter()
+            .cloned()
+            .map(|mut summary| {
+                if summary["_key"]
+                    .as_str()
+                    .is_some_and(|key| workspace.sessions.contains_key(key))
+                {
+                    workspace.decorate_summary(std::sync::Arc::make_mut(&mut summary));
+                }
+                summary
+            })
+            .filter(|s| matches_filters(s, query))
+            .collect()
+    }
+
     pub(crate) fn filtered(
         &self,
         query: &HashMap<String, String>,
@@ -388,7 +410,7 @@ impl SessionStore {
     ) -> Vec<Value> {
         self.summaries
             .iter()
-            .cloned()
+            .map(|summary| summary.as_ref().clone())
             .map(|mut summary| {
                 workspace.decorate_summary(&mut summary);
                 summary
@@ -427,7 +449,7 @@ impl SessionStore {
     ) -> Vec<Value> {
         self.summaries
             .iter()
-            .cloned()
+            .map(|summary| summary.as_ref().clone())
             .map(|mut summary| {
                 workspace.decorate_summary(&mut summary);
                 summary

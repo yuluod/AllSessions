@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -31,7 +31,11 @@ use serde_json::Value;
 /// 版本 19：重建 Devin 会话摘要以补齐终端恢复标记。
 const CACHE_VERSION: i32 = 20;
 
+type SummaryRow<'a> = (&'a Path, &'a str, (i64, i64), &'a Value, &'a str);
+
 pub struct IndexCache {
+    pub(crate) revisions: HashMap<PathBuf, (String, String)>,
+    pub(crate) append: crate::sessions::AppendCache,
     /// Arc 共享的全文索引：搜索在会话锁之外克隆句柄执行查询。
     pub search: Arc<crate::search::SearchIndex>,
     connection: Option<Connection>,
@@ -44,11 +48,13 @@ pub struct CachedSummary {
 }
 
 impl IndexCache {
-    #[cfg(feature = "mcp-prototype")]
+    #[cfg(any(test, feature = "mcp-prototype"))]
     pub(crate) fn open_isolated(path: &Path) -> Result<Self, String> {
         let connection = open_database_with_legacy(path, &[])?;
         let search = Arc::new(crate::search::SearchIndex::open(Some(path))?);
         Ok(Self {
+            append: Default::default(),
+            revisions: Default::default(),
             connection: Some(connection),
             path: Some(path.to_path_buf()),
             search,
@@ -58,6 +64,8 @@ impl IndexCache {
     #[cfg(test)]
     pub fn disabled() -> Self {
         Self {
+            append: Default::default(),
+            revisions: Default::default(),
             search: Arc::new(crate::search::SearchIndex::open(None).unwrap()),
             connection: None,
             path: None,
@@ -68,6 +76,8 @@ impl IndexCache {
     pub fn open_at(path: &Path) -> Self {
         match open_database(path) {
             Ok(connection) => Self {
+                append: Default::default(),
+                revisions: Default::default(),
                 search: Arc::new(crate::search::SearchIndex::open(Some(path)).unwrap()),
                 connection: Some(connection),
                 path: Some(path.to_path_buf()),
@@ -75,6 +85,8 @@ impl IndexCache {
             Err(error) => {
                 eprintln!("打开测试缓存失败：{error}");
                 Self {
+                    append: Default::default(),
+                    revisions: Default::default(),
                     search: Arc::new(crate::search::SearchIndex::open(None).unwrap()),
                     connection: None,
                     path: None,
@@ -88,6 +100,8 @@ impl IndexCache {
             == Some(std::ffi::OsStr::new("1"))
         {
             return Ok(Self {
+                append: Default::default(),
+                revisions: Default::default(),
                 search: Arc::new(crate::search::SearchIndex::open(None)?),
                 connection: None,
                 path: None,
@@ -105,10 +119,20 @@ impl IndexCache {
         };
         let search = Arc::new(crate::search::SearchIndex::open(path.as_deref())?);
         Ok(Self {
+            append: Default::default(),
+            revisions: Default::default(),
             connection,
             path,
             search,
         })
+    }
+
+    pub(crate) fn shares_search_storage_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.search, &other.search)
+            || self
+                .path
+                .as_ref()
+                .is_some_and(|path| other.path.as_ref() == Some(path))
     }
 
     pub fn clear(&self) {
@@ -122,6 +146,12 @@ impl IndexCache {
             // 整源缓存一并清空：清缓存通常是想强制重建，留着会继续命中。
             if let Err(error) = connection.execute("delete from source_cache_v1", []) {
                 eprintln!("清空来源缓存失败：{error}");
+            }
+            if let Err(error) = connection.execute("delete from warm_list_v1", []) {
+                eprintln!("清空热启动路径失败：{error}");
+            }
+            if let Err(error) = connection.execute("delete from codex_history_v1", []) {
+                eprintln!("清空 Codex 历史缓存失败：{error}");
             }
         }
     }
@@ -169,6 +199,110 @@ impl IndexCache {
             summary: serde_json::from_str(&value.0).ok()?,
             search_text: value.1,
         })
+    }
+
+    /// 普通文件命中时只读摘要与已核对的依赖，避免取出大段正文。
+    pub fn scan_file(
+        &mut self,
+        path: &Path,
+        kind: &str,
+        metadata: &fs::Metadata,
+    ) -> Result<Option<CachedSummary>, String> {
+        let Some(db) = &self.connection else {
+            return Ok(None);
+        };
+        let Some((size, time)) = fingerprint(metadata) else {
+            return Ok(None);
+        };
+        let row = db.prepare_cached("select s.summary_json, case when r.revision is null then s.search_text else '' end,r.dependencies,r.revision
+            from sessions s left join file_revision_v1 r using(path)
+            where s.path=?1 and s.kind=?2 and s.size=?3 and s.modified_ns=?4")
+            .and_then(|mut stmt|stmt.query_row(params![path.to_string_lossy(),kind,size,time], |r|
+                Ok((r.get::<_,String>(0)?,r.get(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?))))
+            .optional().map_err(|e|e.to_string())?;
+        let Some((summary_json, search_text, deps, revision)) = row else {
+            return Ok(None);
+        };
+        let Ok(summary) = serde_json::from_str(&summary_json) else {
+            return Ok(None);
+        };
+        if let (Some(deps), Some(revision)) = (deps, revision) {
+            self.revisions.insert(path.into(), (deps, revision));
+        }
+        Ok(Some(CachedSummary {
+            summary,
+            search_text,
+        }))
+    }
+
+    /// 只为仍与解析结果完全一致的缓存行保存指纹，跨连接写入不会绑定到其他副本。
+    pub fn save_revisions(
+        &self,
+        entries: &[(&Path, &Value, &str, String, String)],
+    ) -> Result<(), String> {
+        let Some(db) = &self.connection else {
+            return Ok(());
+        };
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx.prepare_cached("insert or replace into file_revision_v1(path,dependencies,revision)
+                select path,?2,?3 from sessions where path=?1 and summary_json=?4 and search_text=?5").map_err(|e|e.to_string())?;
+            for (path, summary, text, deps, revision) in entries {
+                stmt.execute(params![
+                    path.to_string_lossy(),
+                    deps,
+                    revision,
+                    summary.to_string(),
+                    text
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn cached_paths(&self) -> Result<Option<std::collections::HashSet<PathBuf>>, String> {
+        let Some(db) = &self.connection else {
+            return Ok(None);
+        };
+        let mut stmt = db
+            .prepare("select path from sessions")
+            .map_err(|e| e.to_string())?;
+        stmt.query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn save_batch(&self, entries: &[SummaryRow<'_>]) -> Result<(), String> {
+        let Some(db) = &self.connection else {
+            return Ok(());
+        };
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "insert into sessions(path,kind,size,modified_ns,summary_json,search_text)
+                values(?1,?2,?3,?4,?5,?6) on conflict(path) do nothing",
+                )
+                .map_err(|e| e.to_string())?;
+            for (path, kind, (size, time), summary, text) in entries {
+                stmt.execute(params![
+                    path.to_string_lossy(),
+                    kind,
+                    size,
+                    time,
+                    summary.to_string(),
+                    text
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn put(
@@ -219,15 +353,55 @@ impl IndexCache {
         }
     }
 
-    /// 装载全部缓存行，用于热启动：窗口出现即可展示上次扫描的会话列表，
-    /// 后台扫描完成后再整体替换。无法解析的行直接跳过。
-    pub fn load_cached_rows(&self) -> Vec<(String, String, Value, String)> {
+    /// 文件沿用路径字符串；共享数据库的会话另存来源、根目录和会话键。
+    pub fn save_preview(&self, entries: &[Value]) -> Result<(), String> {
+        let Some(db) = &self.connection else {
+            return Ok(());
+        };
+        let paths = serde_json::to_string(entries).map_err(|e| e.to_string())?;
+        db.execute("insert into warm_list_v1 values(1,?1) on conflict(id) do update set paths=excluded.paths where paths<>excluded.paths",[paths]).map_err(|e|e.to_string())?;
+        Ok(())
+    }
+
+    pub fn preview_sources(
+        &self,
+    ) -> Result<HashMap<String, HashMap<PathBuf, BTreeSet<String>>>, String> {
+        let mut sources = HashMap::<String, HashMap<PathBuf, BTreeSet<String>>>::new();
+        let Some(db) = &self.connection else {
+            return Ok(sources);
+        };
+        let mut stmt = db.prepare("select value from json_each((select paths from warm_list_v1 where id=1)) where type='array' limit 128").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (kind, root, key): (String, PathBuf, String) =
+                serde_json::from_str(&row.map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            sources
+                .entry(kind)
+                .or_default()
+                .entry(root)
+                .or_default()
+                .insert(key);
+        }
+        Ok(sources)
+    }
+
+    /// 装载全部缓存行的摘要，用于热启动：窗口出现即可展示上次扫描的会话列表，
+    /// 后台扫描完成后再整体替换。检索文本不随行装载：它只参与索引指纹，
+    /// 体积却占缓存的绝大多数，需要时由 `load_search_text` 按路径补齐。
+    /// 无法解析的行直接跳过。
+    pub fn load_cached_summaries(&self, preview: bool) -> Vec<(String, String, Value)> {
         let Some(connection) = &self.connection else {
             return Vec::new();
         };
-        let Ok(mut statement) =
-            connection.prepare("select kind, path, summary_json, search_text from sessions")
-        else {
+        let sql = if preview {
+            "select kind,path,summary_json from sessions where path in (select value from json_each((select paths from warm_list_v1 where id=1)) where type='text' limit 128)"
+        } else {
+            "select kind,path,summary_json from sessions"
+        };
+        let Ok(mut statement) = connection.prepare(sql) else {
             return Vec::new();
         };
         let Ok(rows) = statement.query_map([], |row| {
@@ -235,40 +409,66 @@ impl IndexCache {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
             ))
         }) else {
             return Vec::new();
         };
         rows.filter_map(Result::ok)
-            .filter_map(|(kind, path, summary_json, search_text)| {
-                Some((
-                    kind,
-                    path,
-                    serde_json::from_str(&summary_json).ok()?,
-                    search_text,
-                ))
+            .filter_map(|(kind, path, summary_json)| {
+                Some((kind, path, serde_json::from_str(&summary_json).ok()?))
             })
             .collect()
+    }
+
+    pub fn load_search_text(&self, path: &Path) -> Option<String> {
+        let connection = self.connection.as_ref()?;
+        connection
+            .prepare_cached("select search_text from sessions where path = ?1")
+            .and_then(|mut statement| {
+                statement.query_row([path.to_string_lossy()], |row| row.get(0))
+            })
+            .optional()
+            .ok()
+            .flatten()
     }
 
     pub fn prune(&self, active_paths: &BTreeSet<String>) {
         let Some(connection) = &self.connection else {
             return;
         };
-        let Ok(mut statement) = connection.prepare("select path from sessions") else {
+        prune_paths(connection, "sessions", active_paths);
+        // Codex 历史解析缓存按转录路径存放，随摘要行一起回收。
+        prune_paths(connection, "codex_history_v1", active_paths);
+    }
+
+    /// Codex 历史引用的解析结果，按转录路径存放；负载格式与指纹校验由调用方负责。
+    pub fn get_codex_history(&self, path: &Path) -> Option<String> {
+        let connection = self.connection.as_ref()?;
+        match connection
+            .prepare_cached("select payload from codex_history_v1 where path = ?1")
+            .and_then(|mut statement| {
+                statement.query_row([path.to_string_lossy()], |row| row.get(0))
+            })
+            .optional()
+        {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("读取 Codex 历史缓存失败：{error}");
+                None
+            }
+        }
+    }
+
+    pub fn put_codex_history(&self, path: &Path, payload: &str) {
+        let Some(connection) = &self.connection else {
             return;
         };
-        let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) else {
-            return;
-        };
-        let stale = rows
-            .filter_map(Result::ok)
-            .filter(|path| !active_paths.contains(path))
-            .collect::<Vec<_>>();
-        drop(statement);
-        for path in stale {
-            let _ = connection.execute("delete from sessions where path = ?1", [path]);
+        if let Err(error) = connection.execute(
+            "insert into codex_history_v1(path, payload) values(?1, ?2)
+             on conflict(path) do update set payload=excluded.payload",
+            params![path.to_string_lossy(), payload],
+        ) {
+            eprintln!("写入 Codex 历史缓存失败：{error}");
         }
     }
 
@@ -347,6 +547,24 @@ impl IndexCache {
     }
 }
 
+/// 删除 `table`（须有 `path` 列）中路径不再活跃的行。
+fn prune_paths(connection: &Connection, table: &str, active_paths: &BTreeSet<String>) {
+    let Ok(mut statement) = connection.prepare(&format!("select path from {table}")) else {
+        return;
+    };
+    let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) else {
+        return;
+    };
+    let stale = rows
+        .filter_map(Result::ok)
+        .filter(|path| !active_paths.contains(path))
+        .collect::<Vec<_>>();
+    drop(statement);
+    for path in stale {
+        let _ = connection.execute(&format!("delete from {table} where path = ?1"), [path]);
+    }
+}
+
 fn cache_database_paths() -> Option<(PathBuf, Vec<PathBuf>)> {
     if let Some(root) = std::env::var_os("SESSION_VIEWER_CACHE_DIR").map(PathBuf::from) {
         return Some((
@@ -396,12 +614,24 @@ fn open_database_with_legacy(path: &Path, legacy_paths: &[PathBuf]) -> Result<Co
                summary_json text not null,
                search_text text not null
              );
+             create table if not exists warm_list_v1(id integer primary key, paths text not null);
+             create table if not exists file_revision_v1(
+                path text primary key, dependencies text not null, revision text not null
+             );
+             create trigger if not exists drop_file_revision_update after update on sessions
+               begin delete from file_revision_v1 where path=old.path; end;
+             create trigger if not exists drop_file_revision_delete after delete on sessions
+               begin delete from file_revision_v1 where path=old.path; end;
              create table if not exists source_cache_v1(
                kind text not null,
                path text not null,
                stamp text not null,
                payload text not null,
                primary key(kind, path)
+             );
+             create table if not exists codex_history_v1(
+               path text primary key,
+               payload text not null
              );",
         )
         .map_err(|error| error.to_string())?;
@@ -518,7 +748,7 @@ fn modified_millis(metadata: &fs::Metadata) -> Option<i64> {
     i64::try_from(modified).ok()
 }
 
-fn fingerprint(metadata: &fs::Metadata) -> Option<(i64, i64)> {
+pub(crate) fn fingerprint(metadata: &fs::Metadata) -> Option<(i64, i64)> {
     let size = i64::try_from(metadata.len()).ok()?;
     let modified = metadata
         .modified()

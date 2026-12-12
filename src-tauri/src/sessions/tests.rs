@@ -1579,7 +1579,8 @@ fn 删除或修改记录后拒绝旧详情回填() {
         panic!();
     };
     let (detail, size) = plan.read().unwrap();
-    store.records.get_mut(&key).unwrap().summary["title"] = json!("已改变");
+    std::sync::Arc::make_mut(store.records.get_mut(&key).unwrap()).summary["title"] =
+        json!("已改变");
     assert!(!store.cache_detail(&plan, &detail, size));
     store.records.remove(&key);
     assert!(!store.cache_detail(&plan, &detail, size));
@@ -1672,7 +1673,7 @@ fn 列表摘要附带文件最近写入时间且不写回缓存摘要() {
 #[test]
 fn 会话按独立文件写入时间排序后分页且未知时间排末尾() {
     let (_directory, mut store) = structured_search_store();
-    let base = &store.summaries[0];
+    let base = store.summaries[0].as_ref();
     store.summaries = [
         ("opencode:shared", "opencode", None),
         ("codex:older-write", "codex", Some(1_000)),
@@ -1688,7 +1689,7 @@ fn 会话按独立文件写入时间排序后分页且未知时间排末尾() {
         summary["last_timestamp"] = json!(format!("2026-03-01T12:00:0{}Z", 9 - index));
         summary["file_mtime_ms"] = json!(3_000);
         summary["session_write_ms"] = json!(write);
-        summary
+        std::sync::Arc::new(summary)
     })
     .collect();
     let workspace = crate::workspace::WorkspaceSnapshot::default();
@@ -1715,7 +1716,7 @@ fn 会话按独立文件写入时间排序后分页且未知时间排末尾() {
 #[test]
 fn 相关会话按范围用量排序稳定分页且保留未知状态() {
     let (_directory, mut store) = structured_search_store();
-    let base = store.summaries[0].clone();
+    let base = store.summaries[0].as_ref().clone();
     store.summaries = (0..3).map(|index| {
         let mut summary = base.clone();
         summary["_key"] = json!(format!("codex:related-{index}"));
@@ -1726,7 +1727,7 @@ fn 相关会话按范围用量排序稳定分页且保留未知状态() {
             "known": true, "totals": {"input": ([1010, 30][index])},
             "by_date": {"2026-03-01": {"input": ([10, 30][index])}, "2026-03-02": {"input": ([1000, 0][index])}}
         }) };
-        summary
+        std::sync::Arc::new(summary)
     }).collect();
     let workspace = crate::workspace::WorkspaceSnapshot::default();
     let prices = ModelPrices::default();
@@ -1763,7 +1764,7 @@ fn 相关会话按范围用量排序稳定分页且保留未知状态() {
 #[test]
 fn 自定义成本在活动范围内的汇总每日和相关会话中一致() {
     let (_directory, mut store) = structured_search_store();
-    let base = store.summaries[0].clone();
+    let base = store.summaries[0].as_ref().clone();
     let usage = json!({"input": 1_000_000, "output": 1_000_000, "cache_read": 1_000_000, "cache_write": 1_000_000});
     store.summaries = [
         ("provider/custom-paid-20260301", "2026-03-01"),
@@ -1783,7 +1784,7 @@ fn 自定义成本在活动范围内的汇总每日和相关会话中一致() {
             "by_date": {date: usage},
             "by_model": {model: {"totals": usage, "by_date": {date: usage}}}
         });
-        summary
+        std::sync::Arc::new(summary)
     })
     .collect();
     let workspace = crate::workspace::WorkspaceSnapshot::default();
@@ -1965,20 +1966,20 @@ fn 编辑内容归一化为file_edit且兼容多段与新建() {
 #[test]
 fn 父子会话遵守来源边界并排除本地移除记录() {
     let (_directory, mut store) = structured_search_store();
-    let base = store.summaries[0].clone();
+    let base = store.summaries[0].as_ref().clone();
     for index in 0..40 {
         let mut child = base.clone();
         child["id"] = json!(format!("child-{index}"));
         child["_key"] = json!(format!("codex:child-{index}"));
         child["parent_session_id"] = json!("structured");
         child["hidden"] = json!(true);
-        store.summaries.push(child);
+        store.summaries.push(child.into());
     }
     let mut unrelated = base;
     unrelated["source_kind"] = json!("claude_code");
     unrelated["_key"] = json!("claude_code:child");
     unrelated["parent_session_id"] = json!("structured");
-    store.summaries.push(unrelated);
+    store.summaries.push(unrelated.into());
     let mut workspace = crate::workspace::WorkspaceSnapshot::default();
     workspace.sessions.insert(
         "codex:child-0".into(),
@@ -1996,7 +1997,7 @@ fn 父子会话遵守来源边界并排除本地移除记录() {
 #[test]
 fn 项目回顾保留用户整理并限制条数且遵守可见性() {
     let (_directory, mut store) = structured_search_store();
-    let base = store.summaries[0].clone();
+    let base = store.summaries[0].as_ref().clone();
     store.summaries = (0..60)
         .map(|index| {
             let mut summary = base.clone();
@@ -2016,7 +2017,7 @@ fn 项目回顾保留用户整理并限制条数且遵守可见性() {
                 summary["display_source"] = json!("Claude Code");
                 summary["last_timestamp"] = json!("2026-02-04T00:00:00+13:30");
             }
-            summary
+            std::sync::Arc::new(summary)
         })
         .collect();
     let mut workspace = crate::workspace::WorkspaceSnapshot::default();
@@ -2336,7 +2337,7 @@ fn 统计按_agent_归并归档和兼容来源() {
             json!({ "source_kind": "codex_archived", "archived": true, "archive_source": "codex", "message_count": 5, "tool_count": 2, "input_tokens": 30, "output_tokens": 5, "cached_input_tokens": 0 }),
             json!({ "source_kind": "claude_code", "archived": false, "message_count": 4, "tool_count": 1 }),
             json!({ "source_kind": "opencode", "archived": false, "message_count": 7, "tool_count": 4, "input_tokens": 10, "output_tokens": 0, "cached_input_tokens": 0 }),
-        ],
+        ].into_iter().map(std::sync::Arc::new).collect(),
         records: HashMap::new(),
         sources: Vec::new(),
         sources_config: codex_roots_config(&[]),
@@ -2427,7 +2428,10 @@ fn 最近会话沿用默认可见口径并限制条数() {
             json!({ "_key": "archived", "archived": true, "archive_source": "codex" }),
             json!({ "_key": "second" }),
             json!({ "_key": "third" }),
-        ],
+        ]
+        .into_iter()
+        .map(std::sync::Arc::new)
+        .collect(),
         records: HashMap::new(),
         sources: Vec::new(),
         sources_config: codex_roots_config(&[]),
@@ -2451,7 +2455,10 @@ fn 收藏会话只含默认可见口径下的收藏项() {
             json!({ "_key": "plain" }),
             json!({ "_key": "fav" }),
             json!({ "_key": "fav-archived" }),
-        ],
+        ]
+        .into_iter()
+        .map(std::sync::Arc::new)
+        .collect(),
         records: HashMap::new(),
         sources: Vec::new(),
         sources_config: codex_roots_config(&[]),
@@ -2756,7 +2763,7 @@ fn 统计日图使用用量日期并明确无日期用量() {
                 "by_date": { "2026-09-01": { "input": 10, "cache_read": 30, "cache_write": 5, "output": 2 } },
                 "undated": { "input": 10, "cache_read": 30, "cache_write": 5, "output": 2 }
             }
-        })],
+        })].into_iter().map(std::sync::Arc::new).collect(),
         records: HashMap::new(),
         sources: Vec::new(),
         sources_config: codex_roots_config(&[]),
@@ -3812,6 +3819,56 @@ fn 删除混合记录中的文本时同步移除关联工具结果() {
 }
 
 #[test]
+fn 旧版历史变动更新索引且整组刷新补齐缺失索引() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("claude");
+    let sessions = root.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::create_dir_all(root.join("projects")).unwrap();
+    std::fs::write(
+        sessions.join("s1.json"),
+        r#"{"sessionId":"s1","cwd":"/tmp/project","startedAt":1767225600000}"#,
+    )
+    .unwrap();
+    let history = root.join("history.jsonl");
+    let write = |text: &str| {
+        std::fs::write(
+            &history,
+            json!({"sessionId":"s1","display":text,"timestamp":1767225601000_i64}).to_string(),
+        )
+        .unwrap()
+    };
+    write("旧版历史检索词");
+    let config = crate::config::AppConfig {
+        sources: claude_roots_config(std::slice::from_ref(&root)),
+        ..Default::default()
+    };
+    let watched = watch_roots_for(&config.sources);
+    assert_eq!(watched[&root], notify::RecursiveMode::NonRecursive);
+    assert_eq!(
+        watched[&root.join("sessions")],
+        notify::RecursiveMode::Recursive
+    );
+    let cache = crate::cache::IndexCache::open_at(&directory.path().join("index.sqlite"));
+    let mut store = SessionStore::with_index(&config, cache);
+    store.refresh().unwrap();
+    assert_eq!(message_hit_count(&store, "旧版历史检索词"), 1);
+    write("更新后的历史检索词");
+    let paths = BTreeSet::from([history]);
+    assert!(store.refresh_paths(&paths).unwrap());
+    assert_eq!(message_hit_count(&store, "旧版历史检索词"), 0);
+    assert_eq!(message_hit_count(&store, "更新后的历史检索词"), 1);
+    store
+        .index_cache
+        .search
+        .invalidate("claude_code:s1")
+        .unwrap();
+    assert_eq!(message_hit_count(&store, "更新后的历史检索词"), 0);
+    assert!(store.refresh_paths(&paths).unwrap());
+    assert_eq!(message_hit_count(&store, "更新后的历史检索词"), 1);
+}
+
+#[test]
 fn legacy_claude_metadata_reads_history() {
     let directory = tempdir().unwrap();
     let claude_root = directory.path().join(".claude");
@@ -4615,7 +4672,7 @@ fn 项目计数随显示开关变化() {
             json!({ "source_kind": "codex", "cwd": "/work/a", "hidden": true, "hidden_reason": "subagent", "last_timestamp": "2026-10-02T00:00:00Z" }),
             json!({ "source_kind": "codex_archived", "cwd": "/work/a", "archived": true, "archive_source": "codex", "last_timestamp": "2026-10-03T00:00:00Z" }),
             json!({ "source_kind": "claude_code", "cwd": "/work/b", "last_timestamp": "2026-10-04T00:00:00Z" }),
-        ],
+        ].into_iter().map(std::sync::Arc::new).collect(),
         records: HashMap::new(),
         sources: Vec::new(),
         sources_config: codex_roots_config(&[]),
@@ -5295,4 +5352,796 @@ fn 系统与开发者角色统一按上下文处理() {
     assert_eq!(user["synthetic_context"], false);
     let assistant = super::message_value("assistant", "回答", "", "test", "text", false);
     assert_eq!(assistant["synthetic_context"], false);
+}
+
+#[test]
+fn codex历史解析按文件指纹复用且文件变化后失效() {
+    use super::codex_history::Catalog;
+
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("sessions");
+    std::fs::create_dir_all(&root).unwrap();
+    let thread = "11111111-1111-4111-8111-111111111111";
+    let generation = "22222222-2222-4222-8222-222222222222";
+    // 真实的分页链：首段以线程号命名，后续段以「线程号_世代号」命名。
+    let prefix = root.join(format!("rollout-2026-01-01T00-00-00-{thread}.jsonl"));
+    let newest = root.join(format!(
+        "rollout-2026-01-02T00-00-00-{thread}_{generation}.jsonl"
+    ));
+    let lines = |records: &[Value]| {
+        records
+            .iter()
+            .map(|record| format!("{record}\r\n"))
+            .collect::<String>()
+    };
+    let header = |ordinal: u64, base: Value| json!({"ordinal":ordinal,"type":"session_meta","payload":{"id":thread,"history_mode":"paginated","history_base":base}});
+    let record = |ordinal: u64, text: &str| json!({"ordinal":ordinal,"type":"event_msg","payload":{"type":"user_message","message":text}});
+    let prefix_text = lines(&[header(0, Value::Null), record(1, "历史前缀消息")]);
+    std::fs::write(&prefix, &prefix_text).unwrap();
+    std::fs::write(
+        &newest,
+        lines(&[
+            header(
+                2,
+                json!({"thread_id":thread,"end_ordinal_exclusive":2,"end_byte_offset":prefix_text.len()}),
+            ),
+            record(3, "最新消息"),
+        ]),
+    )
+    .unwrap();
+    let cache_path = directory.path().join("index.db");
+    let build_store = || SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: codex_roots_config(std::slice::from_ref(&root)),
+        index_cache: crate::cache::IndexCache::open_at(&cache_path),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    let mut store = build_store();
+    store.refresh_metadata().unwrap();
+    // 不带缓存的解析作为对照。
+    let uncached = |path: &std::path::Path| {
+        Catalog::new(&store.sources)
+            .history_cached(
+                &crate::cache::IndexCache::disabled(),
+                path,
+                &std::fs::metadata(path).unwrap(),
+            )
+            .unwrap()
+            .expect("分页转录应有历史引用")
+            .stamp()
+    };
+    let stamp = |cache: &crate::cache::IndexCache| {
+        Catalog::new(&store.sources)
+            .history_cached(cache, &newest, &std::fs::metadata(&newest).unwrap())
+            .unwrap()
+            .expect("分页转录应有历史引用")
+            .stamp()
+    };
+    assert!(store.index_cache.get_codex_history(&newest).is_some());
+    assert_eq!(stamp(&store.index_cache), uncached(&newest));
+
+    // 篡改缓存里的行数：随后的结果跟着变，证明确实复用了缓存而没有重读文件。
+    let mut tampered: Value =
+        serde_json::from_str(&store.index_cache.get_codex_history(&newest).unwrap()).unwrap();
+    let count = &mut tampered["history"]["segments"][0]["lines"];
+    *count = json!(count.as_u64().unwrap() + 1);
+    store
+        .index_cache
+        .put_codex_history(&newest, &tampered.to_string());
+    let tampered = stamp(&store.index_cache);
+    assert_ne!(tampered, uncached(&newest));
+    // 重新打开缓存库仍能复用。
+    let reopened = crate::cache::IndexCache::open_at(&cache_path);
+    assert_eq!(stamp(&reopened), tampered);
+
+    // 历史段文件变化后指纹对不上，回到重新解析，缓存恢复为真实结果。
+    let grown_prefix = || format!("{prefix_text}{}", lines(&[record(2, "前缀之后的记录")]));
+    std::fs::write(&prefix, grown_prefix()).unwrap();
+    // 调用方传入的始终是刚取到的文件指纹，所以每次核对都重新取。
+    let resolve = |cache: &crate::cache::IndexCache| {
+        Catalog::new(&store.sources)
+            .history_cached(cache, &newest, &std::fs::metadata(&newest).unwrap())
+            .unwrap()
+            .expect("分页转录应有历史引用")
+    };
+    assert_eq!(resolve(&reopened).stamp(), uncached(&newest));
+    assert_ne!(resolve(&reopened).stamp(), tampered);
+
+    // 带错误的解析结果不缓存：历史段缺失时如实报错，补回后下一次解析即恢复。
+    std::fs::remove_file(&prefix).unwrap();
+    assert!(resolve(&reopened).error.is_some());
+    std::fs::write(&prefix, grown_prefix()).unwrap();
+    assert!(resolve(&reopened).error.is_none());
+
+    // 转录自身变化同样让缓存失效。只往尾部追加并不会改变历史引用，新旧结果
+    // 等价；这里改写首行的历史引用，让前缀边界前移一行，沿用旧结果会少读。
+    let before = resolve(&reopened).stamp();
+    std::fs::write(
+        &newest,
+        lines(&[
+            header(
+                3,
+                json!({"thread_id":thread,"end_ordinal_exclusive":3,"end_byte_offset":grown_prefix().len()}),
+            ),
+            record(4, "历史引用更新后的最新消息"),
+        ]),
+    )
+    .unwrap();
+    assert_ne!(resolve(&reopened).stamp(), before);
+    assert_eq!(resolve(&reopened).stamp(), uncached(&newest));
+
+    // 原前缀仍在，但出现优先级更高的未压缩副本。
+    let packed = prefix.with_added_extension("zst");
+    let prefix_bytes = std::fs::read(&prefix).unwrap();
+    std::fs::write(
+        &packed,
+        zstd::stream::encode_all(prefix_bytes.as_slice(), 0).unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_file(&prefix).unwrap();
+    assert_eq!(resolve(&reopened).paths().next(), Some(packed.as_path()));
+    std::fs::write(&prefix, prefix_bytes).unwrap();
+    assert_eq!(resolve(&reopened).paths().next(), Some(prefix.as_path()));
+    assert_eq!(resolve(&reopened).stamp(), uncached(&newest));
+}
+
+#[test]
+fn 共享日志按会话预览且发布后无需查询即补建短词() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("gemini");
+    let logs = root.join("tmp/project/logs.json");
+    std::fs::create_dir_all(logs.parent().unwrap()).unwrap();
+    let entries = (0..257).map(|id| {
+        json!({"sessionId":format!("g{id}"),"messageId":1,"type":"user","message":"测试预览 error"})
+    }).collect::<Vec<_>>();
+    std::fs::write(&logs, serde_json::to_vec(&entries).unwrap()).unwrap();
+    let mut sources = codex_roots_config(&[]);
+    sources.gemini = Some(vec![root.to_string_lossy().into_owned()]);
+    let config = crate::config::AppConfig {
+        sources,
+        ..Default::default()
+    };
+    let db = dir.path().join("cache.db");
+    let open = || SessionStore::with_index(&config, crate::cache::IndexCache::open_at(&db));
+    let mut working = open();
+    working.refresh().unwrap();
+    assert_eq!(working.records.len(), 257);
+    let mut live = open();
+    live.warm_batch(true);
+    assert_eq!(live.records.len(), 128);
+    for summary in &working.summaries[..128] {
+        assert!(live.records.contains_key(summary["_key"].as_str().unwrap()));
+    }
+    live.warm_from_cache();
+    assert_eq!(live.records.len(), 257);
+    let reader = rusqlite::Connection::open(&db).unwrap();
+    let ready = || {
+        reader
+            .query_row("select count(*) from search_short_ready_v1", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(ready(), 0);
+    live.finish_publication(working);
+    let start = std::time::Instant::now();
+    while ready() == 0 {
+        assert!(start.elapsed() < std::time::Duration::from_secs(15));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // 保持前台读取快照，后台必须能独立提交剩余批次，快照内不能漏读或重复命中。
+    live.index_cache
+        .search
+        .read_snapshot(|snapshot| {
+            let before = snapshot.query_hits("预览", |_, _| true)?;
+            assert_eq!(before.len(), 257);
+            while ready() != 257 {
+                assert!(start.elapsed() < std::time::Duration::from_secs(15));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(before, snapshot.query_hits("预览", |_, _| true)?);
+            Ok(())
+        })
+        .unwrap();
+    let ws = crate::workspace::WorkspaceSnapshot::default();
+    let mut query = HashMap::from([("q".into(), "error".into()), ("limit".into(), "128".into())]);
+    let mut seen = BTreeSet::new();
+    loop {
+        let page = live.search(&query, &ws).unwrap();
+        assert_eq!(page["total"], 257);
+        for row in page["sessions"].as_array().unwrap() {
+            assert!(seen.insert(row["_key"].as_str().unwrap().to_owned()));
+            assert!(row["search_snippet"].as_str().unwrap().contains("error"));
+        }
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            break;
+        };
+        query.insert("cursor".into(), cursor.into());
+    }
+    assert_eq!(seen.len(), 257);
+    std::fs::write(&logs, "[]").unwrap();
+    live.warm_batch(true);
+    assert!(live.records.is_empty());
+}
+
+#[test]
+fn 大文件追加与全量结果一致且覆写和回退会丢弃检查点() {
+    for (claude, paginated) in [(false, false), (false, true), (true, false)] {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("root");
+        let logs = if claude {
+            root.join("projects")
+        } else {
+            root.clone()
+        };
+        std::fs::create_dir_all(&logs).unwrap();
+        let config = crate::config::AppConfig {
+            sources: if claude {
+                claude_roots_config(&[root])
+            } else {
+                codex_roots_config(&[root])
+            },
+            ..Default::default()
+        };
+        let file = logs.join("active.jsonl");
+        let paths = BTreeSet::from([file.clone()]);
+        let line = |text: &str| {
+            let event = if claude {
+                json!({"sessionId":"active","type":"user","message":{"role":"user","content":text}})
+            } else {
+                json!({"type":"event_msg","payload":{"type":"user_message","message":text}})
+            };
+            format!("{event}\n")
+        };
+        let mut content = if claude {
+            String::new()
+        } else if paginated {
+            format!(
+                "{}\n",
+                json!({"type":"session_meta","payload":{"id":"active","history_mode":"paginated","history_base":null}})
+            )
+        } else {
+            format!(
+                "{}\n",
+                json!({"type":"session_meta","payload":{"id":"active"}})
+            )
+        };
+        content.push_str(&line("原始前缀词"));
+        content.push_str(&format!(
+            "{}\n",
+            json!({"type":"padding","padding":"x".repeat(140_000)})
+        ));
+        std::fs::write(&file, &content).unwrap();
+        let db = dir.path().join("cache.db");
+        let open = || SessionStore::with_index(&config, crate::cache::IndexCache::open_at(&db));
+        let mut store = open();
+        store.refresh().unwrap();
+        let compare = |store: &SessionStore| {
+            let mut oracle =
+                SessionStore::with_index(&config, crate::cache::IndexCache::disabled());
+            oracle.refresh().unwrap();
+            let key = oracle.records.keys().next().unwrap();
+            assert_eq!(store.records[key].summary, oracle.records[key].summary);
+            assert_eq!(
+                store.records[key].search_text,
+                oracle.records[key].search_text
+            );
+            for text in ["原始前缀词", "替换前缀词", "追加检索词", "最后一条消息"]
+            {
+                let q = HashMap::from([("q".to_string(), text.to_string())]);
+                let ws = crate::workspace::WorkspaceSnapshot::default();
+                assert_eq!(
+                    store.search(&q, &ws).unwrap(),
+                    oracle.search(&q, &ws).unwrap()
+                );
+            }
+        };
+        if paginated {
+            content.push_str("{\"type\":\"compacted\",\"payload\":{\"message\":\"压缩摘要\"}}\n");
+        }
+        content.push_str(&line("追加检索词"));
+        std::fs::write(&file, &content).unwrap();
+        let mut next = open();
+        next.inherit_append(&mut store);
+        assert!(next.inherit_refresh_metadata(&store));
+        let scope = next.refresh_paths_metadata(&paths).unwrap().unwrap();
+        assert_eq!(next.index_cache.append.pending_start(&file), Some(1));
+        next.rebuild_search_index_scoped(&scope, |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(message_hit_count(&next, "追加检索词"), 1);
+        compare(&next);
+        content = content.replace("原始前缀词", "替换前缀词");
+        content.push_str(&line("最后一条消息"));
+        std::fs::write(&file, &content).unwrap();
+        next.refresh_paths(&paths).unwrap();
+        compare(&next);
+        if !claude {
+            content.push_str(&format!(
+                "{}\n",
+                json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}})
+            ));
+            std::fs::write(&file, &content).unwrap();
+            next.refresh_paths(&paths).unwrap();
+            compare(&next);
+        }
+        std::fs::write(&file, line("截断后唯一消息")).unwrap();
+        next.refresh_paths(&paths).unwrap();
+        compare(&next);
+    }
+}
+
+#[test]
+fn 持久指纹命中不加载正文且发布后保留未变详情() {
+    let dir = tempdir().unwrap();
+    let config = crate::config::AppConfig {
+        sources: codex_roots_config(&[dir.path().into()]),
+        ..Default::default()
+    };
+    let db = dir.path().join("cache.db");
+    let open = || SessionStore::with_index(&config, crate::cache::IndexCache::open_at(&db));
+    let write = |id: &str, text: &str| {
+        let path = dir.path().join(format!("{id}.jsonl"));
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                json!({"type":"session_meta","payload":{"id":id}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":text}})
+            ),
+        )
+        .unwrap();
+        path
+    };
+    write("first", "不变会话专有词");
+    write("second", "旧内容");
+    open().refresh().unwrap();
+    let mut store = open();
+    store.refresh_metadata().unwrap();
+    assert!(store.records["codex:first"].search_text.is_empty());
+    assert!(
+        !store
+            .rebuild_search_index_with_progress(|_, _| Ok(()))
+            .unwrap()
+    );
+    store.detail("codex:first").unwrap();
+    store.detail("codex:second").unwrap();
+    let mut working = open();
+    working.inherit_refresh_metadata(&store);
+    assert!(std::sync::Arc::ptr_eq(
+        &store.records["codex:first"],
+        &working.records["codex:first"]
+    ));
+    let scope = working
+        .refresh_paths_metadata(&BTreeSet::from([write("second", "新增变动内容")]))
+        .unwrap()
+        .unwrap();
+    store.publish_scoped(&working, &scope);
+    working
+        .rebuild_search_index_scoped(&scope, |_, _| Ok(()))
+        .unwrap();
+    store.finish_publication(working);
+    assert!(matches!(
+        store.prepare_detail("codex:first").unwrap(),
+        super::DetailRead::Cached(_)
+    ));
+    assert!(matches!(
+        store.prepare_detail("codex:second").unwrap(),
+        super::DetailRead::Pending(_)
+    ));
+    assert_eq!(message_hit_count(&store, "不变会话专有词"), 1);
+    assert_eq!(message_hit_count(&store, "新增变动内容"), 1);
+}
+
+#[test]
+fn 局部刷新只重扫受影响来源且与全量刷新结果一致() {
+    let directory = tempdir().unwrap();
+    let codex_root = directory.path().join("codex");
+    let claude_root = directory.path().join(".claude");
+    let claude_sessions = claude_root.join("sessions");
+    std::fs::create_dir_all(&codex_root).unwrap();
+    std::fs::create_dir_all(&claude_sessions).unwrap();
+    let codex_session = |id: &str| {
+        format!(
+            "{}\n{}\n",
+            json!({"type":"session_meta","payload":{"id":id}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":format!("{id}专有词")}})
+        )
+    };
+    for id in ["alpha", "beta"] {
+        std::fs::write(codex_root.join(format!("{id}.jsonl")), codex_session(id)).unwrap();
+    }
+    let claude_path = claude_sessions.join("gamma.json");
+    let claude_session = |texts: &[&str]| {
+        json!({"sessionId":"gamma","entries": texts
+            .iter()
+            .map(|text| json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":text}]}}))
+            .collect::<Vec<_>>()})
+        .to_string()
+    };
+    std::fs::write(&claude_path, claude_session(&["初始提问"])).unwrap();
+    let mut config = codex_roots_config(std::slice::from_ref(&codex_root));
+    config.claude = Some(vec![claude_root.to_string_lossy().into_owned()]);
+    let build_store = |cache: crate::cache::IndexCache| SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: config.clone(),
+        index_cache: cache,
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    let mut store = build_store(crate::cache::IndexCache::open_at(
+        &directory.path().join("index.db"),
+    ));
+    store.refresh().unwrap();
+    let search = |store: &SessionStore, text: &str| message_hit_count(store, text);
+    assert_eq!(search(&store, "初始提问"), 1);
+
+    // Claude 文件变化；与此同时 Codex 目录出现了新文件，局部刷新不应扫到它。
+    std::fs::write(&claude_path, claude_session(&["初始提问", "追加提问"])).unwrap();
+    std::fs::write(codex_root.join("delta.jsonl"), codex_session("delta")).unwrap();
+    let scope = store
+        .refresh_paths_metadata(&BTreeSet::from([claude_path.clone()]))
+        .unwrap()
+        .expect("来源有变化");
+    let super::IndexScope::Keys(keys) = &scope else {
+        panic!("局部刷新应返回会话范围");
+    };
+    assert_eq!(keys, &BTreeSet::from(["claude_code:gamma".to_string()]));
+    assert!(!store.records.contains_key("codex:delta"));
+    assert!(
+        store
+            .rebuild_search_index_scoped(&scope, |_, _| Ok(()))
+            .unwrap()
+    );
+    assert_eq!(search(&store, "追加提问"), 1);
+
+    std::fs::write(&claude_path, claude_session(&["初始提问", "同批更新"])).unwrap();
+    let scope = store
+        .refresh_paths_metadata(&BTreeSet::from([
+            claude_path,
+            codex_root.join("delta.jsonl"),
+        ]))
+        .unwrap()
+        .unwrap();
+    let super::IndexScope::Keys(keys) = &scope else {
+        panic!("局部刷新应返回会话范围");
+    };
+    assert_eq!(
+        keys,
+        &BTreeSet::from(["claude_code:gamma".into(), "codex:delta".into()])
+    );
+    assert!(
+        store
+            .rebuild_search_index_scoped(&scope, |_, _| Ok(()))
+            .unwrap()
+    );
+    assert_eq!(search(&store, "同批更新"), 1);
+    assert_eq!(search(&store, "delta专有词"), 1);
+    assert_eq!(search(&store, "追加提问"), 0);
+
+    // 与不带缓存的全量刷新对照：重扫过的 Claude 记录完全一致；未受牵连的
+    // Codex 记录保持原样。
+    let mut oracle = build_store(crate::cache::IndexCache::disabled());
+    oracle.refresh_metadata().unwrap();
+    for key in [
+        "claude_code:gamma",
+        "codex:alpha",
+        "codex:beta",
+        "codex:delta",
+    ] {
+        assert_eq!(store.records[key].summary, oracle.records[key].summary);
+        assert_eq!(
+            store.records[key].search_text,
+            oracle.records[key].search_text
+        );
+    }
+    assert_eq!(store.records.len(), oracle.records.len());
+}
+
+#[test]
+fn codex局部刷新覆盖同格式的全部根目录() {
+    let directory = tempdir().unwrap();
+    let sessions = directory.path().join("sessions");
+    let archive = directory.path().join("archived_sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::create_dir_all(&archive).unwrap();
+    let thread = "11111111-1111-4111-8111-111111111111";
+    let generation = "22222222-2222-4222-8222-222222222222";
+    let archived = "33333333-3333-4333-8333-333333333333";
+    let rollout = |root: &std::path::Path, stamp: &str, file_id: &str, id: &str| {
+        let path = root.join(format!("rollout-{stamp}-{file_id}.jsonl"));
+        std::fs::write(
+            &path,
+            format!("{}\n", json!({"type":"session_meta","payload":{"id":id}})),
+        )
+        .unwrap();
+        path
+    };
+    rollout(&archive, "2026-01-01T00-00-00", archived, archived);
+    let mut store = SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: {
+            let mut config = codex_roots_config(std::slice::from_ref(&sessions));
+            config.codex_archived = Some(vec![archive.to_string_lossy().into_owned()]);
+            config
+        },
+        index_cache: crate::cache::IndexCache::disabled(),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    store.refresh_metadata().unwrap();
+    assert_eq!(store.records.len(), 1);
+
+    // 带世代后缀的转录触发 Codex 格式的整组刷新：归档目录里同时出现的新文件
+    // 也应被发现，两个根目录的去重结果与全量刷新一致。
+    let newest = rollout(
+        &sessions,
+        "2026-01-03T00-00-00",
+        &format!("{thread}_{generation}"),
+        thread,
+    );
+    rollout(
+        &archive,
+        "2026-01-02T00-00-00",
+        "44444444-4444-4444-8444-444444444444",
+        "44444444-4444-4444-8444-444444444444",
+    );
+    let scope = store
+        .refresh_paths_metadata(&BTreeSet::from([newest]))
+        .unwrap()
+        .expect("来源有变化");
+    assert!(matches!(scope, super::IndexScope::Keys(_)));
+    assert!(store.records.contains_key(&format!("codex:{thread}")));
+    assert!(
+        store
+            .records
+            .contains_key("codex_archived:44444444-4444-4444-8444-444444444444")
+    );
+    let scoped = store
+        .records
+        .iter()
+        .map(|(key, record)| (key.clone(), record.summary.clone()))
+        .collect::<HashMap<_, _>>();
+    store.refresh_metadata().unwrap();
+    let full = store
+        .records
+        .iter()
+        .map(|(key, record)| (key.clone(), record.summary.clone()))
+        .collect::<HashMap<_, _>>();
+    assert_eq!(scoped, full);
+}
+
+#[test]
+fn codex回退到已有摘要的副本后切换全文索引() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("sessions");
+    std::fs::create_dir(&root).unwrap();
+    let thread = "11111111-1111-4111-8111-111111111111";
+    let generation = "22222222-2222-4222-8222-222222222222";
+    let older = root.join(format!("rollout-2026-01-01T00-00-00-{thread}.jsonl"));
+    let newer = root.join(format!(
+        "rollout-2026-01-02T00-00-00-{thread}_{generation}.jsonl"
+    ));
+    for (path, content) in [(&older, "旧副本正文"), (&newer, "新副本正文")] {
+        std::fs::write(
+            path,
+            format!(
+                "{}\n{}\n",
+                json!({"type":"session_meta","payload":{"id":thread}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":content}})
+            ),
+        )
+        .unwrap();
+    }
+    let config = crate::config::AppConfig {
+        sources: codex_roots_config(&[root]),
+        ..Default::default()
+    };
+    let mut store = SessionStore::with_index(
+        &config,
+        crate::cache::IndexCache::open_at(&directory.path().join("index.db")),
+    );
+    store.refresh().unwrap();
+    let key = format!("codex:{thread}");
+    assert_eq!(store.records[&key].path, newer);
+    assert_eq!(message_hit_count(&store, "新副本正文"), 1);
+
+    std::fs::remove_file(&newer).unwrap();
+    assert!(store.refresh_paths(&BTreeSet::from([newer])).unwrap());
+    assert_eq!(store.records[&key].path, older);
+    assert_eq!(message_hit_count(&store, "旧副本正文"), 1);
+    assert_eq!(message_hit_count(&store, "新副本正文"), 0);
+}
+
+#[test]
+fn 热启动不带检索文本时索引核对按路径补齐且不重建未变会话() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("codex");
+    std::fs::create_dir_all(&root).unwrap();
+    let session = |id: &str, texts: &[&str]| {
+        let mut content = format!("{}\n", json!({"type":"session_meta","payload":{"id":id}}));
+        for text in texts {
+            content.push_str(&format!(
+                "{}\n",
+                json!({"type":"event_msg","payload":{"type":"user_message","message":text}})
+            ));
+        }
+        std::fs::write(root.join(format!("{id}.jsonl")), content).unwrap();
+        root.join(format!("{id}.jsonl"))
+    };
+    let first = session("first", &["首个会话开场白", "首个会话专有词"]);
+    session("second", &["另一会话开场白", "另一会话专有词"]);
+    let cache_path = directory.path().join("index.db");
+    let build_store = || SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: codex_roots_config(std::slice::from_ref(&root)),
+        index_cache: crate::cache::IndexCache::open_at(&cache_path),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    let mut built = build_store();
+    built.refresh().unwrap();
+    assert!(!built.records["codex:first"].search_text.is_empty());
+    let mut warmed = build_store();
+    warmed.warm_from_cache();
+    assert!(warmed.records["codex:first"].search_text.is_empty());
+    // 指纹对不上时按路径补齐检索文本再比对：未变化的会话不会被重复重建。
+    assert!(
+        !warmed
+            .rebuild_search_index_with_progress(|_, _| Ok(()))
+            .unwrap()
+    );
+    let search = |store: &SessionStore, text: &str| message_hit_count(store, text);
+    assert_eq!(search(&warmed, "首个会话专有词"), 1);
+    assert_eq!(search(&warmed, "另一会话专有词"), 1);
+
+    // 沿用热记录的增量刷新同样只核对变化的文件，未变化的会话保持已建索引。
+    session(
+        "first",
+        &["首个会话开场白", "首个会话专有词", "热启动后新增词"],
+    );
+    let scope = warmed
+        .refresh_paths_metadata(&BTreeSet::from([first]))
+        .unwrap()
+        .expect("文件有变化");
+    let super::IndexScope::Keys(keys) = &scope else {
+        panic!("增量刷新应返回会话范围");
+    };
+    assert_eq!(keys, &BTreeSet::from(["codex:first".to_string()]));
+    assert!(
+        warmed
+            .rebuild_search_index_scoped(&scope, |_, _| Ok(()))
+            .unwrap()
+    );
+    assert_eq!(search(&warmed, "热启动后新增词"), 1);
+    assert_eq!(search(&warmed, "另一会话专有词"), 1);
+}
+
+#[test]
+fn 索引核对只重建列出的会话且不影响其余会话() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("codex");
+    std::fs::create_dir_all(&root).unwrap();
+    let session = |id: &str, texts: &[&str]| {
+        let mut content = format!("{}\n", json!({"type":"session_meta","payload":{"id":id}}));
+        for text in texts {
+            content.push_str(&format!(
+                "{}\n",
+                json!({"type":"event_msg","payload":{"type":"user_message","message":text}})
+            ));
+        }
+        std::fs::write(root.join(format!("{id}.jsonl")), content).unwrap();
+        root.join(format!("{id}.jsonl"))
+    };
+    let first = session("first", &["首会话开场白", "首会话专有词"]);
+    session("second", &["次会话开场白", "次会话专有词"]);
+    let mut store = SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: codex_roots_config(std::slice::from_ref(&root)),
+        index_cache: crate::cache::IndexCache::disabled(),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    store.refresh().unwrap();
+    let search = |store: &SessionStore, text: &str| message_hit_count(store, text);
+    assert_eq!(search(&store, "次会话专有词"), 1);
+    // 模拟未变化会话的索引条目缺失：局部核对不该碰它，全量核对负责补齐。
+    store.index_cache.search.invalidate("codex:second").unwrap();
+    assert_eq!(search(&store, "次会话专有词"), 0);
+    session("first", &["首会话开场白", "首会话专有词", "首会话新增词"]);
+    let scope = store
+        .refresh_paths_metadata(&BTreeSet::from([first]))
+        .unwrap()
+        .expect("来源有变化");
+    let super::IndexScope::Keys(keys) = &scope else {
+        panic!("增量刷新应返回会话范围");
+    };
+    assert_eq!(keys, &BTreeSet::from(["codex:first".to_string()]));
+    assert!(
+        store
+            .rebuild_search_index_scoped(&scope, |_, _| Ok(()))
+            .unwrap()
+    );
+    assert_eq!(search(&store, "首会话新增词"), 1);
+    assert_eq!(search(&store, "次会话专有词"), 0);
+    assert!(
+        store
+            .rebuild_search_index_with_progress(|_, _| Ok(()))
+            .unwrap()
+    );
+    assert_eq!(search(&store, "次会话专有词"), 1);
+}
+
+#[test]
+fn 局部刷新使用新建内存索引时保留其余会话的搜索结果() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("codex");
+    std::fs::create_dir(&root).unwrap();
+    let write = |id: &str, content: &str| {
+        let path = root.join(format!("{id}.jsonl"));
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                json!({"type":"session_meta","payload":{"id":id}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":content}})
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let config = crate::config::AppConfig {
+        sources: codex_roots_config(std::slice::from_ref(&root)),
+        ..Default::default()
+    };
+    write("first", "初始正文");
+    write("second", "未变会话正文");
+    let mut live = SessionStore::with_index(&config, crate::cache::IndexCache::disabled());
+    live.refresh().unwrap();
+    assert_eq!(message_hit_count(&live, "未变会话正文"), 1);
+
+    let changed = write("first", "更新后的正文");
+    let mut working = SessionStore::with_index(&config, crate::cache::IndexCache::disabled());
+    assert!(!working.inherit_refresh_metadata(&live));
+    let scope = working
+        .refresh_paths_metadata(&BTreeSet::from([changed]))
+        .unwrap();
+    assert!(matches!(&scope, Some(super::IndexScope::Keys(keys)) if keys.len() == 1));
+    working.rebuild_search_index().unwrap();
+    assert_eq!(message_hit_count(&working, "更新后的正文"), 1);
+    assert_eq!(message_hit_count(&working, "未变会话正文"), 1);
+}
+
+/// 只统计消息正文级的命中：标题、路径等摘要字段的命中不算，用来确认结果
+/// 确实来自消息索引而不是摘要字段。
+fn message_hit_count(store: &SessionStore, text: &str) -> usize {
+    let result = store
+        .search(
+            &HashMap::from([("q".into(), text.into())]),
+            &crate::workspace::WorkspaceSnapshot::default(),
+        )
+        .unwrap();
+    result["sessions"]
+        .as_array()
+        .map(|sessions| {
+            sessions
+                .iter()
+                .filter(|item| {
+                    item["search_hits"]
+                        .as_array()
+                        .is_some_and(|hits| hits.iter().any(|hit| hit["ordinal"].is_i64()))
+                })
+                .count()
+        })
+        .unwrap_or(0)
 }

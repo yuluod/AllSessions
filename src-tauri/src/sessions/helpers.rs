@@ -176,14 +176,23 @@ pub(crate) fn bool_query(query: &HashMap<String, String>, key: &str) -> bool {
     matches!(query.get(key).map(String::as_str), Some("1" | "true"))
 }
 pub(crate) fn paginate(
-    mut sessions: Vec<Value>,
+    sessions: Vec<Value>,
+    query: &HashMap<String, String>,
+    base: Value,
+) -> Value {
+    paginate_with(sessions, query, base, std::convert::identity)
+}
+
+pub(super) fn paginate_with<T: std::borrow::Borrow<Value>>(
+    mut sessions: Vec<T>,
     query: &HashMap<String, String>,
     mut base: Value,
+    materialize: impl Fn(T) -> Value,
 ) -> Value {
     if let Some(cursor) = query.get("cursor")
         && let Some(index) = sessions
             .iter()
-            .position(|summary| summary["_key"].as_str() == Some(cursor))
+            .position(|summary| summary.borrow()["_key"].as_str() == Some(cursor))
     {
         sessions = sessions.into_iter().skip(index + 1).collect();
     }
@@ -194,6 +203,7 @@ pub(crate) fn paginate(
         .clamp(1, 200);
     let has_more = sessions.len() > limit;
     sessions.truncate(limit);
+    let mut sessions = sessions.into_iter().map(materialize).collect::<Vec<_>>();
     // 用量账本只供聚合使用，列表和搜索结果沿用轻量摘要。
     for summary in &mut sessions {
         if let Some(object) = summary.as_object_mut() {

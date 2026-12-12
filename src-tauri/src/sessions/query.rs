@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 #[cfg(feature = "mcp-prototype")]
 use super::helpers::matches_filters;
-use super::helpers::{bool_query, paginate, scan_timestamp, timestamp_of};
+use super::helpers::{bool_query, paginate_with, scan_timestamp, timestamp_of};
 use super::parse::parse_detail;
 use super::{
     DetailLocator, EXPORT_MESSAGE_LIMIT, EXPORT_MESSAGE_OVERHEAD, EXPORT_TOTAL_LIMIT, SessionStore,
@@ -73,7 +73,7 @@ impl SessionStore {
         query: &HashMap<String, String>,
         workspace: &crate::workspace::WorkspaceSnapshot,
     ) -> Value {
-        let mut sessions = self.filtered(query, workspace);
+        let mut sessions = self.filtered_shared(query, workspace);
         if query.get("sort").is_some_and(|sort| sort == "last_write") {
             sessions.sort_by(|a, b| {
                 b["session_write_ms"]
@@ -84,10 +84,15 @@ impl SessionStore {
             });
         }
         let total = sessions.len();
-        paginate(
+        super::helpers::paginate_with(
             sessions,
             query,
             json!({ "session_roots": self.session_roots(), "scanning": self.scanning(), "total": total }),
+            |summary| {
+                let mut value = std::sync::Arc::unwrap_or_clone(summary);
+                workspace.decorate_summary(&mut value);
+                value
+            },
         )
     }
 
@@ -100,7 +105,7 @@ impl SessionStore {
     ) -> SearchPlan {
         SearchPlan {
             index: self.index_cache.search.clone(),
-            summaries: self.filtered(query, workspace),
+            summaries: self.filtered_shared(query, workspace),
             scanning: self.scanning(),
             session_roots: self.session_roots(),
         }
@@ -261,7 +266,7 @@ impl SessionStore {
     pub(crate) fn attachment_record(
         &self,
         key: &str,
-    ) -> Result<StoredSession, crate::error::ApiError> {
+    ) -> Result<std::sync::Arc<StoredSession>, crate::error::ApiError> {
         use crate::error::ApiError;
         let missing = || ApiError::new(ApiError::SESSION_NOT_FOUND, "会话不存在");
         let resolved = self.resolve_record_key(key).ok_or_else(missing)?;
@@ -448,9 +453,21 @@ fn match_workspace_keys<'a>(
 /// 从会话锁内取出的搜索输入；耗时的全文查询可在会话锁外执行。
 pub(crate) struct SearchPlan {
     index: std::sync::Arc<crate::search::SearchIndex>,
-    summaries: Vec<Value>,
+    summaries: Vec<std::sync::Arc<Value>>,
     scanning: bool,
     session_roots: Vec<String>,
+}
+
+struct SearchResult {
+    summary: std::sync::Arc<Value>,
+    score: f64,
+    hits: Vec<Value>,
+}
+
+impl std::borrow::Borrow<Value> for SearchResult {
+    fn borrow(&self) -> &Value {
+        &self.summary
+    }
 }
 
 impl SearchPlan {
@@ -497,6 +514,7 @@ impl SearchPlan {
             .map(String::as_str)
             .filter(|value| !value.is_empty());
         let in_range = |summary: &Value| {
+            if from.is_none() && to.is_none() {return true;}
             let date = match super::helpers::local_date_key(timestamp_of(summary)) {
                 Some(date) => date,
                 None => return from.is_none() && to.is_none(),
@@ -504,27 +522,23 @@ impl SearchPlan {
             from.map(|start| date.as_str() >= start).unwrap_or(true)
                 && to.map(|end| date.as_str() <= end).unwrap_or(true)
         };
-        let keys: BTreeSet<String> = self
+        let keys: std::collections::HashSet<String> = self
             .summaries
             .iter()
             .filter(|summary| in_range(summary))
             .filter_map(|summary| summary["_key"].as_str().map(String::from))
             .collect();
         let filters = crate::search::SearchFilters::from_query(query);
+        let show_removed = bool_query(query, "show_removed");
+        let include = |key: &str, message: &str| keys.contains(key) && (show_removed || !workspace.message_removed(key, message));
         let mut indexed = if keys.is_empty() {
             Default::default()
         } else if let Some(pattern) = &pattern {
-            snapshot.query_regex(pattern, &filters, |key, message| {
-                keys.contains(key)
-                    && (bool_query(query, "show_removed") || !workspace.message_removed(key, message))
-            })?
+            snapshot.query_regex(pattern, &filters, include)?
         } else {
-            snapshot.query_hits_filtered(&needle, &filters, |key, message| {
-                keys.contains(key)
-                    && (bool_query(query, "show_removed") || !workspace.message_removed(key, message))
-            })?
+            snapshot.query_hits_filtered(&needle, &filters, include)?
         };
-        let mut filtered: Vec<Value> = self
+        let mut filtered: Vec<SearchResult> = self
             .summaries
             .into_iter()
             .filter_map(|summary| {
@@ -535,7 +549,6 @@ impl SearchPlan {
                     return None;
                 }
                 let mut hits = indexed.remove(key).unwrap_or_default();
-                hits.retain(|hit| bool_query(query,"show_removed") || !workspace.message_removed(key,hit["message_key"].as_str().unwrap_or_default()));
                 // 指定了角色或工具筛选时，只在消息正文里匹配；标题等摘要字段
                 // 的命中不参与，避免“只搜用户提问”被标题匹配绕过。
                 let augment_fields = filters.roles.is_empty() && filters.tool.is_none() && !filters.activity_only();
@@ -572,28 +585,28 @@ impl SearchPlan {
                 hits.truncate(2);
                 if !hits.iter().any(|hit| hit["ordinal"].is_i64())
                     && let Some(hit) = message_hit { hits.truncate(1); hits.push(hit); }
-                let mut result = summary;
-                result["search_snippet"] = hits.first().map(|hit|hit["snippet"].clone()).unwrap_or_default();
-                result["search_hits"] = json!(hits);
-                result["search_score"] = json!(score);
-                Some(result)
+                Some(SearchResult { summary, score, hits })
             })
             .collect();
         if query.get("sort").map(String::as_str) != Some("recent") {
             filtered.sort_by(|a, b| {
-                b["search_score"]
-                    .as_f64()
-                    .unwrap_or_default()
-                    .total_cmp(&a["search_score"].as_f64().unwrap_or_default())
-                    .then_with(|| timestamp_of(b).cmp(timestamp_of(a)))
-                    .then_with(|| a["_key"].as_str().cmp(&b["_key"].as_str()))
+                b.score.total_cmp(&a.score)
+                    .then_with(|| timestamp_of(&b.summary).cmp(timestamp_of(&a.summary)))
+                    .then_with(|| a.summary["_key"].as_str().cmp(&b.summary["_key"].as_str()))
             });
         }
         let total = filtered.len();
-        let mut page = paginate(
+        let mut page = paginate_with(
             filtered,
             query,
             json!({ "session_roots": self.session_roots, "total":total, "scanning":self.scanning, "query": query.get("q").cloned().unwrap_or_default() }),
+            |entry| {
+                let mut result = std::sync::Arc::unwrap_or_clone(entry.summary);
+                workspace.decorate_summary(&mut result);
+                result["search_hits"] = Value::Array(entry.hits);
+                result["search_score"] = json!(entry.score);
+                result
+            },
         );
         if let Some(sessions) = page["sessions"].as_array_mut() {
             for summary in sessions {

@@ -85,6 +85,7 @@ pub(crate) use roots::{
 };
 
 const PAGE_LIMIT: usize = 50;
+pub(crate) type WatchRoots = BTreeMap<PathBuf, notify::RecursiveMode>;
 const SEARCH_TEXT_LIMIT: usize = 64_000;
 const DETAIL_MESSAGE_LIMIT: usize = 800;
 const DETAIL_EVENT_LIMIT: usize = 1_200;
@@ -419,7 +420,7 @@ impl SessionStore {
         })
     }
 
-    pub fn watch_roots(&self) -> Vec<PathBuf> {
+    pub fn watch_roots(&self) -> WatchRoots {
         watch_roots_for(&self.sources_config)
     }
 

@@ -872,13 +872,25 @@ pub(crate) fn existing_watch_root_within(path: &Path, blocked: &[PathBuf]) -> Op
     }
 }
 
-pub(crate) fn watch_roots_for(config: &crate::config::SourceRoots) -> Vec<PathBuf> {
-    configured_sources(config)
-        .iter()
-        .filter_map(|source| existing_watch_root(&source.root))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+pub(crate) fn watch_roots_for(config: &crate::config::SourceRoots) -> super::WatchRoots {
+    use notify::RecursiveMode::{NonRecursive, Recursive};
+    let mut roots = BTreeMap::new();
+    for source in configured_sources(config) {
+        // 父目录只需观察 history.jsonl 和会话目录的创建、删除。
+        if source.format == SourceFormat::Claude
+            && let Some(parent) = source.root.parent()
+            && parent.is_dir()
+            && existing_watch_root(parent).is_some()
+        {
+            roots.entry(parent.to_owned()).or_insert(NonRecursive);
+            if source.root.is_dir() {
+                roots.insert(source.root, Recursive);
+            }
+        } else if let Some(root) = existing_watch_root(&source.root) {
+            roots.insert(root, Recursive);
+        }
+    }
+    roots
 }
 
 pub(crate) fn is_compressed_codex_rollout(path: &Path) -> bool {

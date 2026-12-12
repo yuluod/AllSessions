@@ -6,7 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use crate::sessions::WatchRoots;
+use notify::{RecommendedWatcher, Watcher};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Manager};
 
@@ -14,6 +15,10 @@ use crate::backend::BackendState;
 
 const DEBOUNCE: Duration = Duration::from_millis(350);
 const MAX_BATCH_WAIT: Duration = Duration::from_secs(2);
+/// 刷新收尾时已有事件排队的，等出现这么长的安静窗口再刷新下一次。
+const QUIET_WINDOW: Duration = Duration::from_secs(2);
+/// 持续写入等不到安静窗口时的上限：会话活跃期间刷新至多每隔这么久一次。
+const MAX_QUIET_WAIT: Duration = Duration::from_secs(15);
 
 // 保留去抖，但连续写入也必须定期交付，不能无限等待安静窗口。
 fn collect_paths(
@@ -37,9 +42,31 @@ fn collect_paths(
     paths
 }
 
+/// 刷新期间积压的事件先攒着：写入还在继续时等待，出现安静窗口再交付，
+/// 持续写入则最多等 `MAX_QUIET_WAIT`。没有这一步，活跃会话的每次写入都会让
+/// 刷新背靠背地排下去。
+fn wait_for_quiet(
+    first: PathBuf,
+    mut receive: impl FnMut(Duration) -> Option<PathBuf>,
+    mut elapsed: impl FnMut() -> Duration,
+) -> BTreeSet<PathBuf> {
+    let mut paths = BTreeSet::from([first]);
+    loop {
+        let remaining = MAX_QUIET_WAIT.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        let Some(path) = receive(QUIET_WINDOW.min(remaining)) else {
+            break;
+        };
+        paths.insert(path);
+    }
+    paths
+}
+
 pub struct WatcherState {
     sender: mpsc::Sender<PathBuf>,
-    watcher: Mutex<Option<(RecommendedWatcher, Vec<PathBuf>)>>,
+    watcher: Mutex<Option<(RecommendedWatcher, WatchRoots)>>,
     last_error: Mutex<Option<String>>,
 }
 
@@ -47,13 +74,13 @@ impl WatcherState {
     /// 重新注册监听目录。新 watcher 注册成功后才替换旧 watcher，
     /// 失败时保留原有监听不变。
     /// 目录与当前一致时直接跳过，避免重复重建 watcher。
-    pub fn rewatch(&self, roots: &[PathBuf]) -> Result<(), String> {
+    pub fn rewatch(&self, roots: &WatchRoots) -> Result<(), String> {
         let mut guard = self
             .watcher
             .lock()
             .map_err(|_| "文件监听状态已损坏".to_string())?;
         if let Some((_, watched)) = guard.as_ref()
-            && watched.as_slice() == roots
+            && watched == roots
         {
             *self
                 .last_error
@@ -98,8 +125,8 @@ impl WatcherState {
 
 fn arm_watcher(
     sender: &mpsc::Sender<PathBuf>,
-    roots: &[PathBuf],
-) -> Result<(RecommendedWatcher, Vec<PathBuf>), String> {
+    roots: &WatchRoots,
+) -> Result<(RecommendedWatcher, WatchRoots), String> {
     let event_sender = sender.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         if let Ok(event) = event {
@@ -109,14 +136,12 @@ fn arm_watcher(
         }
     })
     .map_err(|error| error.to_string())?;
-    let mut watched = Vec::new();
-    for root in roots {
+    for (root, mode) in roots {
         watcher
-            .watch(root, RecursiveMode::Recursive)
+            .watch(root, *mode)
             .map_err(|error| format!("无法监听会话目录 {}：{error}", root.display()))?;
-        watched.push(root.clone());
     }
-    Ok((watcher, watched))
+    Ok((watcher, roots.clone()))
 }
 
 /// 启动监听。注册失败只记录告警并返回未 armed 的状态（应用仍可启动，
@@ -127,7 +152,7 @@ pub fn start(app: &AppHandle) -> WatcherState {
         .watch_roots()
         .unwrap_or_else(|error| {
             eprintln!("获取会话监听目录失败：{error}");
-            Vec::new()
+            WatchRoots::new()
         });
     let (sender, receiver) = mpsc::channel();
     let (watcher, last_error) = match arm_watcher(&sender, &roots) {
@@ -140,18 +165,36 @@ pub fn start(app: &AppHandle) -> WatcherState {
 
     let app_handle = app.clone();
     thread::spawn(move || {
-        while let Ok(first_path) = receiver.recv() {
-            let started = Instant::now();
-            let paths = collect_paths(
-                first_path,
-                |timeout| receiver.recv_timeout(timeout).ok(),
-                || started.elapsed(),
-            );
+        let mut pending = None;
+        loop {
+            let paths = match pending.take() {
+                Some(paths) => paths,
+                None => match receiver.recv() {
+                    Ok(path) => {
+                        let started = Instant::now();
+                        collect_paths(
+                            path,
+                            |timeout| receiver.recv_timeout(timeout).ok(),
+                            || started.elapsed(),
+                        )
+                    }
+                    Err(_) => break,
+                },
+            };
             if let Err(error) = app_handle
                 .state::<BackendState>()
                 .refresh_paths_and_emit(&app_handle, &paths)
             {
                 eprintln!("刷新会话失败：{error}");
+            }
+            // 刷新期间积压的事件不紧接着再扫：等写入安静下来。
+            if let Ok(next) = receiver.try_recv() {
+                let waited = Instant::now();
+                pending = Some(wait_for_quiet(
+                    next,
+                    |timeout| receiver.recv_timeout(timeout).ok(),
+                    || waited.elapsed(),
+                ));
             }
         }
     });
@@ -200,5 +243,37 @@ mod tests {
             || Duration::ZERO,
         );
         assert_eq!(paths, BTreeSet::from([PathBuf::from("first")]));
+    }
+
+    #[test]
+    fn 刷新后写入安静即交付积压的首个事件() {
+        let next = wait_for_quiet(
+            PathBuf::from("first"),
+            |timeout| {
+                assert_eq!(timeout, QUIET_WINDOW);
+                None
+            },
+            || Duration::ZERO,
+        );
+        assert_eq!(next, BTreeSet::from([PathBuf::from("first")]));
+    }
+
+    #[test]
+    fn 刷新后持续写入时最多等待上限并保留每条不同路径() {
+        let clock = Cell::new(Duration::ZERO);
+        let next = wait_for_quiet(
+            PathBuf::from("first"),
+            |timeout| {
+                assert!(timeout <= QUIET_WINDOW);
+                clock.set(clock.get() + Duration::from_secs(1));
+                Some(PathBuf::from("later"))
+            },
+            || clock.get(),
+        );
+        assert_eq!(
+            next,
+            BTreeSet::from([PathBuf::from("first"), PathBuf::from("later")])
+        );
+        assert_eq!(clock.get(), MAX_QUIET_WAIT);
     }
 }

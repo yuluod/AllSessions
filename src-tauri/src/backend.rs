@@ -324,7 +324,7 @@ impl BackendState {
         }
     }
 
-    pub fn watch_roots(&self) -> Result<Vec<std::path::PathBuf>, String> {
+    pub fn watch_roots(&self) -> Result<crate::sessions::WatchRoots, String> {
         Ok(self.store.lock().map_err(lock_error)?.watch_roots())
     }
 

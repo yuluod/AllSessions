@@ -3046,7 +3046,10 @@ fn watch_roots_fall_back_to_parent_but_never_home() {
 
     assert_eq!(
         watch_roots_for(&codex_roots_config(std::slice::from_ref(&child))),
-        vec![base.path()]
+        std::collections::BTreeMap::from([(
+            base.path().to_owned(),
+            notify::RecursiveMode::Recursive
+        )])
     );
 }
 

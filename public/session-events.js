@@ -68,6 +68,10 @@ export async function bindTauriSessionEvents(options) {
   const unlisten = await listen("sessions-changed", (event) => {
     const payload =
       event.payload && typeof event.payload === "object" ? event.payload : {};
+    if (payload.type === "index-progress-changed") {
+      options.onIndexProgress?.();
+      return;
+    }
     const type = EVENT_TYPES.includes(payload.type)
       ? payload.type
       : "session-updated";

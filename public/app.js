@@ -274,6 +274,7 @@ async function bindTauriSessionEventsOnce() {
   if (state.tauriEventsBound) return;
   try {
     await bindTauriSessionEvents({
+      onIndexProgress: () => void indexProgressPoller.refresh(),
       refresh: async () => {
         void indexProgressPoller.refresh();
         await refreshWorkspace(["facets", "diagnostics", "sessions", "stats"]);

@@ -7,6 +7,7 @@ import {
   nextPaint,
 } from "../public/async-coordinator.js";
 import { DESKTOP_RUNTIME_REQUIRED, fetchJson } from "../public/api-client.js";
+import { createIndexProgressPoller } from "../public/index-progress.js";
 import {
   bindSessionEvents,
   bindTauriSessionEvents,
@@ -277,13 +278,29 @@ test("Tauri sessions-changed 事件会进入统一去抖刷新流程", async (t)
   });
   let refreshCount = 0;
   const added = [];
+  let phase = "ready";
+  const phases = [];
+  const poller = createIndexProgressPoller({
+    read: async () => ({ phase }),
+    render: (status) => phases.push(status.phase),
+    isVisible: () => true,
+    schedule: () => {},
+    cancel: () => {},
+  });
+  await poller.refresh();
   const dispose = await bindTauriSessionEvents({
     debounceMs: 5,
+    onIndexProgress: () => poller.refresh(),
     refresh: () => {
       refreshCount += 1;
     },
     onSessionAdded: (summary) => added.push(summary),
   });
+  phase = "scanning";
+  listener({ payload: { type: "index-progress-changed" } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(phases, ["ready", "scanning"]);
+  assert.equal(refreshCount, 0);
   listener({ payload: { type: "session-added", summary: { id: "new" } } });
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(refreshCount, 1);

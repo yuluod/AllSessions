@@ -42,6 +42,8 @@ mod workbuddy;
 mod zcode;
 
 #[cfg(test)]
+mod bench;
+#[cfg(test)]
 mod tests;
 #[cfg(all(test, feature = "mcp-prototype"))]
 pub(crate) use tests::codex_roots_config;

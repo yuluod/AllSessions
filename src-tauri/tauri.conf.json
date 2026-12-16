@@ -52,7 +52,7 @@
       }
     },
     "macOS": {
-      "bundleVersion": "5002",
+      "bundleVersion": "5003",
       "signingIdentity": "-"
     }
   },

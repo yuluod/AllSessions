@@ -1,4 +1,4 @@
-//! WorkBuddy 桌面版会话日志的只读回放。
+//! WorkBuddy 与 CodeBuddy Code 共用事件回放，Qoder 仅复用项目路径发现与校验。
 //! 会话正文为 `~/.workbuddy/projects/<工作区 slug>/<会话 id>.jsonl`，逐行
 //! 事件流：`message`（input_text/output_text 块）、`reasoning`（思考正文在
 //! rawContent）、`function_call`/`function_call_result`（工具调用与结果）与
@@ -25,6 +25,14 @@ pub(super) fn sessions_root(root: &Path) -> PathBuf {
         root.into()
     } else {
         root.join("projects")
+    }
+}
+
+pub(super) fn source_kind(root: &Path) -> &'static str {
+    if sessions_root(root).ends_with(".workbuddy-ai/projects") {
+        "workbuddy_ai"
+    } else {
+        "workbuddy"
     }
 }
 
@@ -55,16 +63,16 @@ pub(super) fn discover_files(source: &Source) -> Vec<PathBuf> {
 }
 
 /// 增量监听和详情读取也遵守扫描时不跟随符号链接的边界。
-fn validate_path(path: &Path, source: &Source) -> Result<(), String> {
+pub(super) fn validate_path(path: &Path, source: &Source) -> Result<(), String> {
     let root = sessions_root(&source.root);
     let relative = path.strip_prefix(&root).map_err(error_text)?;
     if !matches_path(&source.root, path) {
-        return Err("WorkBuddy 会话路径无效".into());
+        return Err("项目会话路径无效".into());
     }
     let mut current = root;
     for component in relative.components() {
         if !matches!(component, std::path::Component::Normal(_)) {
-            return Err("WorkBuddy 会话路径无效".into());
+            return Err("项目会话路径无效".into());
         }
         current.push(component);
         if std::fs::symlink_metadata(&current)
@@ -72,7 +80,7 @@ fn validate_path(path: &Path, source: &Source) -> Result<(), String> {
             .file_type()
             .is_symlink()
         {
-            return Err("WorkBuddy 会话路径不能包含符号链接".into());
+            return Err("项目会话路径不能包含符号链接".into());
         }
     }
     Ok(())
@@ -124,7 +132,7 @@ fn attach_blob_images(message: &mut Value, content: &Value, base: &[Value]) {
     }
 }
 
-fn user_message(record: &Value, timestamp: &str) -> Vec<Value> {
+fn user_message(record: &Value, timestamp: &str, source: &Source) -> Vec<Value> {
     let content = &record["content"];
     let text = if let Some(text) = content.as_str() {
         text.to_string()
@@ -144,7 +152,13 @@ fn user_message(record: &Value, timestamp: &str) -> Vec<Value> {
     if text.trim().is_empty() {
         return Vec::new();
     }
-    match user_query_text(&text) {
+    let query = user_query_text(&text).or_else(|| {
+        (source.kind == "codebuddy"
+            && record["providerData"]["isMeta"] != true
+            && !text.trim_start().starts_with("<system-reminder"))
+        .then(|| text.clone())
+    });
+    match query {
         Some(query) => {
             let mut value =
                 message_value("user", &query, timestamp, "message", "input_text", false);
@@ -343,7 +357,7 @@ fn parse(
                 }
                 record_usage(&mut state, &record, &time, &model);
                 match record["role"].as_str() {
-                    Some("user") => user_message(&record, &time),
+                    Some("user") => user_message(&record, &time, source),
                     Some("assistant") => assistant_messages(&record, &time),
                     _ => Vec::new(),
                 }
@@ -524,7 +538,7 @@ pub(super) fn read_attachment(
 fn validate_blob_path(root: &Path, blob: &Path) -> Result<(), String> {
     let link_free = |path: &Path| match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            Err("WorkBuddy 图片副本路径不能包含符号链接".into())
+            Err("图片副本路径不能包含符号链接".into())
         }
         Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -535,7 +549,7 @@ fn validate_blob_path(root: &Path, blob: &Path) -> Result<(), String> {
     let mut current = root.to_path_buf();
     for component in relative.components() {
         if !matches!(component, std::path::Component::Normal(_)) {
-            return Err("WorkBuddy 图片副本路径无效".into());
+            return Err("图片副本路径无效".into());
         }
         current.push(component);
         link_free(&current)?;

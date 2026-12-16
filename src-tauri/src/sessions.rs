@@ -33,8 +33,10 @@ mod pricing;
 pub(crate) use pricing::ModelPrices;
 mod query;
 pub(crate) use query::DetailRead;
+mod qoder_db;
 mod roots;
 mod scan;
+mod session_db;
 mod stats;
 mod usage;
 mod vscode_copilot;
@@ -75,8 +77,6 @@ pub(crate) use parse::{
 };
 #[cfg(test)]
 pub(crate) use parse::{generic_conversation_message, parse_detail, parse_summary};
-#[cfg(feature = "mcp-prototype")]
-pub(crate) use roots::minimax_data_home;
 #[cfg(test)]
 pub(crate) use roots::{
     configured_sources, describe_protected_source_roots, existing_watch_root,
@@ -86,6 +86,8 @@ pub(crate) use roots::{
     describe_inherited_sources, describe_protected_sources, describe_sources, expand_tilde,
     opencode_event_matches, path_identity, root_lists, watch_roots_for,
 };
+#[cfg(feature = "mcp-prototype")]
+pub(crate) use roots::{minimax_data_home, qoder_data_home};
 
 const PAGE_LIMIT: usize = 50;
 pub(crate) type WatchRoots = BTreeMap<PathBuf, notify::RecursiveMode>;
@@ -123,6 +125,7 @@ pub(crate) enum SourceFormat {
     OpenCode,
     Kilo,
     ZCode,
+    QoderDb,
     Cursor,
     Devin,
     Copilot,
@@ -134,6 +137,8 @@ pub(crate) enum SourceFormat {
     JetBrainsAir,
     /// WorkBuddy 桌面版会话日志；事件日志回放，只读。
     WorkBuddy,
+    CodeBuddy,
+    Qoder,
     /// Antigravity 桌面版/IDE 与 CLI 会话；转录 JSONL 优先，回退索引库 FTS，只读。
     Antigravity,
 }
@@ -143,7 +148,7 @@ pub(crate) enum DetailLocator {
     Codex(codex_history::History),
     Gemini(gemini::DetailLocator),
     OpenCode(opencode::DetailLocator),
-    ZCode(zcode::DetailLocator),
+    SessionDb(session_db::DetailLocator),
     Cursor(cursor::DetailLocator),
     Devin(devin::DetailLocator),
     Hermes(hermes::DetailLocator),
@@ -321,6 +326,29 @@ impl SessionStore {
     pub fn cache_storage(&self) -> Value {
         self.index_cache.storage_info()
     }
+    #[cfg(feature = "mcp-prototype")]
+    pub(crate) fn available_mcp_sources(&self) -> BTreeSet<String> {
+        let mut detected: BTreeSet<String> = self.diagnostics()["sources"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, entry)| entry["available_roots"].as_u64().unwrap_or_default() > 0)
+            .map(|(kind, _)| kind.clone())
+            .collect();
+        // 设置页合并了两个版本的根，MCP 的配置文件需要分别检测。
+        if detected.remove("workbuddy") {
+            for root in root_lists(&self.sources_config)
+                .0
+                .workbuddy
+                .into_iter()
+                .filter(|path| path.is_dir())
+            {
+                detected.insert(workbuddy::source_kind(&root).into());
+            }
+        }
+        detected
+    }
+
     pub fn diagnostics(&self) -> Value {
         let mut sources = BTreeMap::<String, Value>::new();
         for kind in [
@@ -345,6 +373,11 @@ impl SessionStore {
             "deepseek",
             "jetbrains_air",
             "workbuddy",
+            "codebuddy",
+            "qoder",
+            "qoder_cn",
+            "qoder_ide",
+            "qoder_desktop",
             "antigravity",
         ] {
             let enabled = self
@@ -390,6 +423,11 @@ impl SessionStore {
             ("deepseek", lists.deepseek.as_slice()),
             ("jetbrains_air", lists.jetbrains_air.as_slice()),
             ("workbuddy", lists.workbuddy.as_slice()),
+            ("codebuddy", lists.codebuddy.as_slice()),
+            ("qoder", lists.qoder.as_slice()),
+            ("qoder_cn", lists.qoder_cn.as_slice()),
+            ("qoder_ide", lists.qoder_ide.as_slice()),
+            ("qoder_desktop", lists.qoder_desktop.as_slice()),
             ("antigravity", lists.antigravity.as_slice()),
         ] {
             let entry = sources.entry(kind.to_string()).or_insert_with(|| json!({}));
@@ -398,7 +436,8 @@ impl SessionStore {
                 roots
                     .iter()
                     .filter(|root| match kind {
-                        "opencode" | "kilo" | "zcode" => root.is_file(),
+                        "opencode" | "kilo" | "zcode" | "qoder_ide" | "qoder_desktop" =>
+                            root.is_file(),
                         "cursor" => root.is_file() || root.is_dir(),
                         _ => root.is_dir(),
                     })

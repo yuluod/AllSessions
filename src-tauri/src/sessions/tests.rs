@@ -4,6 +4,286 @@ pub(super) const TEST_IMAGE: &str = "data:image/png;base64,iVBORw0KGgo=";
 pub(super) const TEST_IMAGE_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 #[test]
+fn codebuddy和qoder同名会话独立只读且排除附属文件() {
+    let dir = tempdir().unwrap();
+    let mut config = codex_roots_config(&[]);
+    for (kind, question, answer) in [
+        (
+            "codebuddy",
+            json!({"type":"message","role":"user","content":[{"type":"input_text","text":"检查代码"}],"timestamp":1793967347000_i64}),
+            json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"代码正常"}]}),
+        ),
+        (
+            "qoder",
+            json!({"type":"user","sessionId":"same","message":{"role":"user","content":"检查项目"},"timestamp":"2026-11-01T00:00:00Z"}),
+            json!({"type":"assistant","sessionId":"same","message":{"role":"assistant","content":[{"type":"text","text":"项目正常"}]}}),
+        ),
+    ] {
+        let home = dir.path().join(kind);
+        let project = home.join("projects/demo");
+        std::fs::create_dir_all(project.join("same")).unwrap();
+        let body = format!("{question}\n{answer}\n");
+        for path in [
+            "same.jsonl",
+            "same.file-rollback.ndjson",
+            "same/state.json",
+            "same/nested.jsonl",
+        ] {
+            std::fs::write(project.join(path), &body).unwrap();
+        }
+        std::fs::write(project.join("empty.jsonl"), "{}").unwrap();
+        if kind == "codebuddy" {
+            config.codebuddy = Some(vec![home.display().to_string()]);
+        } else {
+            config.qoder = Some(vec![home.join("projects").display().to_string()]);
+            let cn = dir.path().join(".qoder-cn");
+            std::fs::create_dir_all(cn.join("projects/demo")).unwrap();
+            std::fs::write(cn.join("projects/demo/same.jsonl"), &body).unwrap();
+            config.qoder_cn = Some(vec![cn.display().to_string()]);
+        }
+    }
+    let mut store = SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: config,
+        index_cache: crate::cache::IndexCache::disabled(),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    store.refresh().unwrap();
+    assert_eq!(store.summaries.len(), 3);
+    let workspace = crate::workspace::WorkspaceSnapshot::default();
+    for (kind, count) in [("qoder", 2), ("codebuddy", 1)] {
+        let query = HashMap::from([
+            ("source_kind".into(), kind.into()),
+            ("q".into(), "正常".into()),
+        ]);
+        assert_eq!(store.search(&query, &workspace).unwrap()["total"], count);
+    }
+    for (key, text) in [
+        ("codebuddy:same", "代码正常"),
+        ("qoder:same", "项目正常"),
+        ("qoder_cn:same", "项目正常"),
+    ] {
+        let summary = store.summary_for_key(key).unwrap();
+        assert_eq!(summary["source_read_only"], true);
+        assert_eq!(summary["message_count"], 2);
+        assert!(crate::resume::session_resume_supported(&summary));
+        let detail = store.detail(key).unwrap();
+        assert_eq!(detail["conversation_messages"][1]["text"], text);
+        let export = store.prepare_export(key).unwrap().read(&workspace).unwrap();
+        assert_eq!(
+            export["conversation_messages"],
+            detail["conversation_messages"]
+        );
+        assert_eq!(
+            store
+                .delete_session_with_backup(key, |_, _, _| panic!("不应写入"))
+                .unwrap_err()
+                .code,
+            crate::error::ApiError::READ_ONLY_SOURCE
+        );
+    }
+}
+
+#[cfg(feature = "mcp-prototype")]
+#[test]
+fn mcp分别检测workbuddy国内版和国际版目录() {
+    let dir = tempdir().unwrap();
+    let mut config = codex_roots_config(&[]);
+    let ai = dir.path().join(".workbuddy-ai");
+    let cn = dir.path().join(".workbuddy");
+    config.workbuddy = Some(vec![cn.display().to_string(), ai.display().to_string()]);
+    let store = SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: config,
+        index_cache: crate::cache::IndexCache::disabled(),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    std::fs::create_dir(&ai).unwrap();
+    assert_eq!(
+        store.available_mcp_sources(),
+        std::collections::BTreeSet::from(["workbuddy_ai".into()])
+    );
+    std::fs::create_dir(&cn).unwrap();
+    assert_eq!(
+        store.available_mcp_sources(),
+        std::collections::BTreeSet::from(["workbuddy_ai".into(), "workbuddy".into()])
+    );
+}
+
+#[test]
+fn qoder桌面版按序读取两种消息且不覆盖同名命令行会话() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("main.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(r#"create table chat_sessions(session_id text primary key,title text,cwd text,created_at integer,updated_at integer,archived integer,deleted_at integer,registration_json text,session_kind text);
+ create table chat_session_messages(session_id text, turn_id text,message_id text,role text,payload_json text,created_at integer,payload_schema_version integer,sequence integer);
+ insert into chat_sessions values ('same','桌面测试','/demo',1760514473000,1760514480000,0,null,null,'standard'),
+ ('deleted','已删除','',0,0,0,1,null,'standard'),('side','旁支','',0,0,0,null,null,'sideChat');
+ insert into chat_session_messages values ('same','t','b','assistant','{"parts":[{"type":"text","text":"第一段"},{"type":"tool","text":"跳过"},{"type":"text","text":"第二段"}]}',1760514473000,2,2),
+ ('same','t','a',null,'{"role":"user","text":"旧版提问"}',1760514473000,1,1);"#).unwrap();
+    let project = dir.path().join("projects/demo");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("same.jsonl"),r#"{"type":"user","sessionId":"same","message":{"role":"user","content":"终端提问"},"timestamp":"2026-11-01T00:00:00Z"}"#).unwrap();
+    let mut config = codex_roots_config(&[]);
+    config.qoder_desktop = Some(vec![path.display().to_string()]);
+    config.qoder = Some(vec![dir.path().display().to_string()]);
+    let mut store = SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: config,
+        index_cache: crate::cache::IndexCache::disabled(),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    store.refresh().unwrap();
+    assert_eq!(store.summaries.len(), 2);
+    let key = "qoder_desktop:same";
+    let summary = store.summary_for_key(key).unwrap();
+    assert_eq!(summary["source_read_only"], true);
+    assert!(!crate::resume::session_resume_supported(&summary));
+    assert!(crate::resume::session_resume_supported(
+        &store.summary_for_key("qoder:same").unwrap()
+    ));
+    let detail = store.detail(key).unwrap();
+    assert_eq!(detail["conversation_messages"][0]["text"], "旧版提问");
+    assert_eq!(detail["conversation_messages"][1]["text"], "第一段\n第二段");
+    let query = HashMap::from([
+        ("source_kind".into(), "qoder".into()),
+        ("q".into(), "提问".into()),
+    ]);
+    assert_eq!(
+        store
+            .search(&query, &crate::workspace::WorkspaceSnapshot::default())
+            .unwrap()["total"],
+        2
+    );
+    db.execute_batch(r#"
+        insert into chat_sessions values ('broken','异常消息','/demo',1760514473000,1760514480000,0,null,null,'standard');
+        insert into chat_session_messages values
+            ('broken','t','c','user',null,1760514473000,2,1),
+            ('broken','t','d','assistant','{bad json',1760514473001,2,2),
+            ('broken','t','e','assistant','{"text":"未知格式不能显示"}',1760514473002,3,3),
+            ('broken','t','f','tool','{"parts":[{"type":"text","text":"工具输出"}]}',1760514473003,2,4),
+            ('broken','t','g','assistant','{"parts":[{"type":"text","text":"后续正常回答"}]}',1760514473004,2,5);
+    "#).unwrap();
+    store.refresh().unwrap();
+    assert_eq!(store.summaries.len(), 3);
+    assert_eq!(
+        store.detail(key).unwrap()["conversation_messages"],
+        detail["conversation_messages"]
+    );
+    let broken = store.detail("qoder_desktop:broken").unwrap();
+    let messages = broken["conversation_messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 5);
+    assert!(messages[..3].iter().all(|m| m["text"] == "[正文不可用]"));
+    assert_eq!(messages[3]["role"], "tool");
+    assert_eq!(messages[3]["text"], "工具输出");
+    assert_eq!(messages[4]["text"], "后续正常回答");
+    assert!(!broken.to_string().contains("未知格式不能显示"));
+    let workspace = crate::workspace::WorkspaceSnapshot::default();
+    let export = store
+        .prepare_export("qoder_desktop:broken")
+        .unwrap()
+        .read(&workspace)
+        .unwrap();
+    assert_eq!(
+        export["conversation_messages"],
+        broken["conversation_messages"]
+    );
+    let query = HashMap::from([("q".into(), "后续正常回答".into())]);
+    assert_eq!(store.search(&query, &workspace).unwrap()["total"], 1);
+    db.execute("drop table chat_session_messages", []).unwrap();
+    let source = store
+        .sources
+        .iter()
+        .find(|s| s.kind == "qoder_desktop")
+        .unwrap();
+    assert!(super::qoder_db::parse_source(source).is_err());
+}
+
+#[test]
+fn qoder_ide只读合并问答并跟踪写前日志() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("local.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let mut config = codex_roots_config(&[]);
+    config.qoder_ide = Some(vec![path.display().to_string()]);
+    let mut store = SessionStore {
+        summaries: Vec::new(),
+        records: HashMap::new(),
+        sources: Vec::new(),
+        sources_config: config,
+        index_cache: crate::cache::IndexCache::open_at(&dir.path().join("index.db")),
+        detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+        scan_diagnostics: ScanDiagnostics::default(),
+    };
+    store.refresh().unwrap();
+    assert!(store.summaries.is_empty());
+    db.execute_batch("pragma journal_mode=wal; pragma wal_autocheckpoint=0;
+ create table chat_session(session_id text primary key,session_title text,project_uri text,gmt_create integer,gmt_modified integer);
+ create table chat_message(id text primary key,session_id text,request_id text,role text,content text,gmt_create integer);
+ create table chat_record(request_id text primary key,session_id text,question text,answer text,gmt_create integer,gmt_modified integer);
+ insert into chat_session values('same','检查项目','file:///demo%20app',1760514473000,1760514480000);
+ insert into chat_record values('r','same','重复提问','补充回答',1760514473000,1760514475000);
+ insert into chat_message values(1,'same','r','user','原始提问',1760514473000);
+ insert into chat_message values(2,'same','r','assistant',hex(zeroblob(70)),1760514474000);
+ insert into chat_message values(3,'same','next','assistant',hex(zeroblob(70)),1760514480000);
+ insert into chat_message values(4,'other','r','assistant','其他会话',1760514480000);").unwrap();
+    store.refresh().unwrap();
+    let key = "qoder_ide:same";
+    let summary = store.summary_for_key(key).unwrap();
+    assert_eq!(summary["source_read_only"], true);
+    assert!(!crate::resume::session_resume_supported(&summary));
+    assert_eq!(summary["message_count"], 3);
+    let workspace = crate::workspace::WorkspaceSnapshot::default();
+    let query = HashMap::from([
+        ("source_kind".into(), "qoder".into()),
+        ("q".into(), "补充回答".into()),
+    ]);
+    assert_eq!(store.search(&query, &workspace).unwrap()["total"], 1);
+    let detail = store.detail(key).unwrap();
+    assert_eq!(detail["conversation_messages"][0]["text"], "原始提问");
+    assert_eq!(detail["conversation_messages"][1]["text"], "补充回答");
+    assert_eq!(detail["conversation_messages"][2]["text"], "[正文不可用]");
+    for excluded in ["重复提问", "其他会话", &"0".repeat(80)] {
+        assert!(!detail.to_string().contains(excluded));
+    }
+    let export = store.prepare_export(key).unwrap().read(&workspace).unwrap();
+    assert_eq!(
+        export["conversation_messages"],
+        detail["conversation_messages"]
+    );
+    assert_eq!(
+        store
+            .delete_session_with_backup(key, |_, _, _| panic!("不应写入"))
+            .unwrap_err()
+            .code,
+        crate::error::ApiError::READ_ONLY_SOURCE
+    );
+    db.execute("update chat_record set answer='更新回答'", [])
+        .unwrap();
+    store.refresh().unwrap();
+    assert_eq!(
+        store.detail(key).unwrap()["conversation_messages"][1]["text"],
+        "更新回答"
+    );
+    db.execute("drop table chat_message", []).unwrap();
+    let source = store
+        .sources
+        .iter()
+        .find(|s| s.kind == "qoder_ide")
+        .unwrap();
+    assert!(super::qoder_db::parse_source(source).is_err());
+}
+
+#[test]
 fn minimax_code会话从展示库进入列表搜索详情和导出() {
     let directory = tempdir().unwrap();
     let database = super::minimax_code::database_path(directory.path());
@@ -280,12 +560,131 @@ fn hermes显示压缩历史并去重且过滤撤回行() {
 }
 
 #[test]
+fn workbuddy双版本自动发现并隔离相同会话编号() {
+    const CHILD: &str = "ALLSESSIONS_WORKBUDDY_TEST_HOME";
+    if let Some(home) = std::env::var_os(CHILD) {
+        let home = PathBuf::from(home);
+        let mut config = codex_roots_config(&[]);
+        config.workbuddy = None;
+        let (roots, origins) = super::roots::root_lists(&config);
+        let default_home = dirs::home_dir().unwrap();
+        assert_eq!(
+            roots.workbuddy,
+            [
+                default_home.join(".workbuddy"),
+                default_home.join(".workbuddy-ai")
+            ]
+        );
+        assert_eq!(origins["workbuddy"]["origin"], "default");
+        // Windows 的系统用户目录不一定随子进程环境改变，扫描仅使用临时副本。
+        if default_home != home {
+            config.workbuddy = Some(
+                roots
+                    .workbuddy
+                    .iter()
+                    .map(|path| home.join(path.file_name().unwrap()).display().to_string())
+                    .collect(),
+            );
+        }
+        for folder in [".workbuddy", ".workbuddy-ai"] {
+            let project = home.join(folder).join("projects/demo");
+            std::fs::create_dir_all(&project).unwrap();
+            let record = json!({"type":"message","role":"user","content":[{"type":"input_text","text":format!("<user_query>{folder}</user_query>")}],"timestamp":1793967347000_i64});
+            std::fs::write(project.join("same.jsonl"), record.to_string()).unwrap();
+        }
+        let mut store = SessionStore {
+            summaries: Vec::new(),
+            records: HashMap::new(),
+            sources: Vec::new(),
+            sources_config: config.clone(),
+            index_cache: crate::cache::IndexCache::open_at(&home.join("cache.sqlite")),
+            detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+            scan_diagnostics: ScanDiagnostics::default(),
+        };
+        for _ in 0..2 {
+            store.refresh().unwrap();
+            let mut query = HashMap::from([("source_kind".into(), "workbuddy".into())]);
+            let workspace = crate::workspace::WorkspaceSnapshot::default();
+            assert_eq!(store.list(&query, &workspace)["total"], 2);
+            query.insert("q".into(), "workbuddy".into());
+            assert_eq!(store.search(&query, &workspace).unwrap()["total"], 2);
+            assert_eq!(
+                store.diagnostics()["sources"]["workbuddy"]["indexed_sessions"],
+                2
+            );
+            for (key, text) in [
+                ("workbuddy:same", ".workbuddy"),
+                ("workbuddy_ai:same", ".workbuddy-ai"),
+            ] {
+                let detail = store.detail(key).unwrap();
+                assert_eq!(detail["conversation_messages"][0]["text"], text);
+                assert_eq!(detail["summary"]["source_read_only"], true);
+            }
+        }
+        config.workbuddy = Some(vec![
+            home.join(".workbuddy-ai/projects").display().to_string(),
+        ]);
+        let sources = configured_sources(&config);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].kind, "workbuddy_ai");
+        config.workbuddy = Some(vec![]);
+        assert!(configured_sources(&config).is_empty());
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sessions::tests::workbuddy双版本自动发现并隔离相同会话编号",
+        ])
+        .env(CHILD, dir.path())
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .env_remove("WORKBUDDY_SESSIONS_DIR")
+        .env_remove("WORKBUDDY_CONFIG_DIR")
+        .env_remove("WORKBUDDY_HOME")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn zcode新版环境变量按上游遍历顺序解析() {
+    let vars = [
+        ("ZCODE_SESSION_DB_PATH".into(), "first.sqlite".into()),
+        ("ZCODE_SESSION_DB".into(), "second.sqlite".into()),
+        ("ZCODE_DB".into(), "legacy.sqlite".into()),
+    ];
+    assert_eq!(
+        super::roots::zcode_session_db(vars.clone().into_iter()),
+        Some(PathBuf::from("second.sqlite"))
+    );
+    assert_eq!(
+        super::roots::zcode_session_db(vars.into_iter().rev()),
+        Some(PathBuf::from("first.sqlite"))
+    );
+}
+
+#[test]
 fn 官方环境变量采用自定义来源根且保留其他项目历史() {
     const CHILD_ROOT: &str = "ALLSESSIONS_SOURCE_ROOTS_TEST_TMP";
     if let Some(root) = std::env::var_os(CHILD_ROOT) {
         let root = PathBuf::from(root);
         let (roots, origins) = super::roots::root_lists(&crate::config::SourceRoots::default());
         assert_eq!(roots.claude, [root.join("claude")]);
+        assert_eq!(roots.workbuddy, [root.join("workbuddy")]);
+        assert_eq!(roots.zcode, [root.join("new.sqlite")]);
+        assert_eq!(origins["workbuddy"]["origin"], "env");
+        assert_eq!(origins["zcode"]["origin"], "env");
+        let mut custom = codex_roots_config(&[]);
+        custom.zcode = Some(vec![root.join("custom.sqlite").display().to_string()]);
+        let (configured, _) = super::roots::root_lists(&custom);
+        assert_eq!(configured.zcode, [root.join("custom.sqlite")]);
+        assert!(configured.workbuddy.is_empty());
         assert_eq!(
             roots.gemini.first(),
             Some(&root.join("gemini-home/.gemini"))
@@ -339,6 +738,12 @@ fn 官方环境变量采用自定义来源根且保留其他项目历史() {
         ])
         .env(CHILD_ROOT, root)
         .env("CLAUDE_CONFIG_DIR", root.join("claude"))
+        .env_remove("WORKBUDDY_SESSIONS_DIR")
+        .env("WORKBUDDY_CONFIG_DIR", root.join("workbuddy"))
+        .env("WORKBUDDY_HOME", root.join("legacy"))
+        .env_remove("ZCODE_SESSION_DB")
+        .env("ZCODE_SESSION_DB_PATH", root.join("new.sqlite"))
+        .env("ZCODE_DB", "legacy.sqlite")
         .env("CLAUDE_CODE_PROJECT_DIR_NAME", "named")
         .env("GEMINI_CLI_HOME", root.join("gemini-home"))
         .env("XDG_DATA_HOME", root.join("xdg"))
@@ -1046,6 +1451,11 @@ pub(crate) fn codex_roots_config(roots: &[PathBuf]) -> crate::config::SourceRoot
         deepseek: Some(Vec::new()),
         jetbrains_air: Some(Vec::new()),
         workbuddy: Some(Vec::new()),
+        codebuddy: Some(Vec::new()),
+        qoder: Some(Vec::new()),
+        qoder_cn: Some(Vec::new()),
+        qoder_ide: Some(Vec::new()),
+        qoder_desktop: Some(Vec::new()),
         antigravity: Some(Vec::new()),
     }
 }
@@ -2611,6 +3021,11 @@ fn refresh_records_source_errors_without_blocking_valid_sessions() {
             deepseek: Some(Vec::new()),
             jetbrains_air: Some(Vec::new()),
             workbuddy: Some(Vec::new()),
+            codebuddy: Some(Vec::new()),
+            qoder: Some(Vec::new()),
+            qoder_cn: Some(Vec::new()),
+            qoder_ide: Some(Vec::new()),
+            qoder_desktop: Some(Vec::new()),
             antigravity: Some(Vec::new()),
         },
         index_cache: crate::cache::IndexCache::disabled(),
@@ -2882,6 +3297,11 @@ fn 增量刷新单文件失败不丢弃同批其他变更() {
             deepseek: Some(Vec::new()),
             jetbrains_air: Some(Vec::new()),
             workbuddy: Some(Vec::new()),
+            codebuddy: Some(Vec::new()),
+            qoder: Some(Vec::new()),
+            qoder_cn: Some(Vec::new()),
+            qoder_ide: Some(Vec::new()),
+            qoder_desktop: Some(Vec::new()),
             antigravity: Some(Vec::new()),
         },
         index_cache: crate::cache::IndexCache::disabled(),
@@ -2949,6 +3369,11 @@ fn 缺失的_opencode_数据库属于不可用而不是扫描错误() {
             deepseek: Some(Vec::new()),
             jetbrains_air: Some(Vec::new()),
             workbuddy: Some(Vec::new()),
+            codebuddy: Some(Vec::new()),
+            qoder: Some(Vec::new()),
+            qoder_cn: Some(Vec::new()),
+            qoder_ide: Some(Vec::new()),
+            qoder_desktop: Some(Vec::new()),
             antigravity: Some(Vec::new()),
         },
         index_cache: crate::cache::IndexCache::disabled(),
@@ -3019,6 +3444,11 @@ fn refresh_paths_rebuilds_claude_priority_after_layout_change() {
             deepseek: Some(Vec::new()),
             jetbrains_air: Some(Vec::new()),
             workbuddy: Some(Vec::new()),
+            codebuddy: Some(Vec::new()),
+            qoder: Some(Vec::new()),
+            qoder_cn: Some(Vec::new()),
+            qoder_ide: Some(Vec::new()),
+            qoder_desktop: Some(Vec::new()),
             antigravity: Some(Vec::new()),
         },
         index_cache: crate::cache::IndexCache::disabled(),
@@ -4237,6 +4667,11 @@ fn claude_modern_and_legacy_sessions_are_scanned_together() {
             deepseek: Some(Vec::new()),
             jetbrains_air: Some(Vec::new()),
             workbuddy: Some(Vec::new()),
+            codebuddy: Some(Vec::new()),
+            qoder: Some(Vec::new()),
+            qoder_cn: Some(Vec::new()),
+            qoder_ide: Some(Vec::new()),
+            qoder_desktop: Some(Vec::new()),
             antigravity: Some(Vec::new()),
         },
         index_cache: crate::cache::IndexCache::disabled(),

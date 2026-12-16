@@ -40,7 +40,7 @@ export function summarizeSourceSupport(payload) {
       return diagnostic?.enabled && (diagnostic.available_roots || 0) > 0;
     }).map(({ agent }) => agent)
   ).size;
-  return { supported, detected };
+  return { supported, detected, sources: SOURCE_KINDS.length };
 }
 
 // 路径数组必须复制，避免编辑草稿同时改变已保存的基线。
@@ -89,10 +89,16 @@ export function sortedSourceKinds(payload) {
     .map(({ entry }) => entry);
 }
 
+const DATABASE_SOURCES = new Set([
+  "opencode",
+  "kilo",
+  "zcode",
+  "qoder_ide",
+  "qoder_desktop",
+]);
+
 function sourceText(key, directoryKey, databaseKey) {
-  return t(
-    ["opencode", "kilo", "zcode"].includes(key) ? databaseKey : directoryKey
-  );
+  return t(DATABASE_SOURCES.has(key) ? databaseKey : directoryKey);
 }
 
 function formatBytes(bytes) {
@@ -308,7 +314,7 @@ export function createSettingsController({
       setStatus(t("settingsDesktopPreview"));
       return null;
     }
-    const database = ["opencode", "kilo", "zcode"].includes(key);
+    const database = DATABASE_SOURCES.has(key);
     try {
       return await openPathDialog({
         title: sourceText(key, "settingsChooseRoot", "settingsChooseDatabase"),
@@ -392,6 +398,7 @@ export function createSettingsController({
       const supported = document.createElement("strong");
       supported.textContent = t("settingsSupportedAgents", {
         n: overview.supported,
+        sources: overview.sources,
       });
       const detected = document.createElement("span");
       detected.textContent = t("settingsDetectedAgents", {

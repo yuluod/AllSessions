@@ -278,7 +278,10 @@ impl StoredSession {
     pub(crate) fn read_attachment(&self, request: &Value) -> Result<Value, crate::error::ApiError> {
         use crate::error::ApiError;
         let result = match &self.detail_locator {
-            Some(DetailLocator::ZCode(locator)) => zcode::read_attachment(locator, request),
+            Some(DetailLocator::SessionDb(_)) if self.source.format == SourceFormat::QoderDb => {
+                Err("Qoder 暂不支持读取附件".into())
+            }
+            Some(DetailLocator::SessionDb(locator)) => zcode::read_attachment(locator, request),
             Some(DetailLocator::Devin(locator)) => devin::read_attachment(locator, request),
             Some(DetailLocator::Antigravity(locator)) => {
                 antigravity::read_attachment(locator, request)
@@ -298,7 +301,7 @@ impl StoredSession {
                 SourceFormat::JetBrainsAir => {
                     jetbrains_air::read_attachment(&self.path, &self.source, request)
                 }
-                SourceFormat::WorkBuddy => {
+                SourceFormat::WorkBuddy | SourceFormat::CodeBuddy => {
                     workbuddy::read_attachment(&self.path, &self.source, request)
                 }
                 SourceFormat::VsCodeCopilot => vscode_copilot::read_attachment(&self.path, request),
@@ -697,7 +700,9 @@ impl DetailPlan {
                 DetailLocator::OpenCode(locator) => {
                     opencode::parse_detail(&self.record.source, locator)
                 }
-                DetailLocator::ZCode(locator) => zcode::parse_detail(&self.record.source, locator),
+                DetailLocator::SessionDb(locator) => {
+                    super::session_db::visit_detail(&self.record.source, locator, &mut |_| {})
+                }
                 DetailLocator::Cursor(locator) => {
                     cursor::visit_detail(&self.record.source, locator, &mut |_| {})
                 }
@@ -787,8 +792,8 @@ impl ExportPlan {
                 Some(DetailLocator::OpenCode(locator)) => {
                     opencode::visit_detail(&self.record.source, locator, visitor)
                 }
-                Some(DetailLocator::ZCode(locator)) => {
-                    zcode::visit_detail(&self.record.source, locator, visitor)
+                Some(DetailLocator::SessionDb(locator)) => {
+                    super::session_db::visit_detail(&self.record.source, locator, visitor)
                 }
                 Some(DetailLocator::Cursor(locator)) => {
                     cursor::visit_detail(&self.record.source, locator, visitor)

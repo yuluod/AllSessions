@@ -1581,6 +1581,14 @@ body.is-resizing {
   background: color-mix(in srgb, var(--src-omp) 13%, var(--surface));
 }
 
+.session-source-kind[data-source-kind="qoder_desktop"],
+.detail-tag.tag-source[data-source-kind="qoder_desktop"],
+.session-source-kind[data-source-kind="qoder_ide"],
+.detail-tag.tag-source[data-source-kind="qoder_ide"],
+.session-source-kind[data-source-kind="qoder_cn"],
+.detail-tag.tag-source[data-source-kind="qoder_cn"],
+.session-source-kind[data-source-kind="qoder"],
+.detail-tag.tag-source[data-source-kind="qoder"],
 .session-source-kind[data-source-kind="kimi"],
 .detail-tag.tag-source[data-source-kind="kimi"] {
   border-color: color-mix(in srgb, var(--src-kimi) 42%, var(--surface));
@@ -1601,6 +1609,8 @@ body.is-resizing {
   background: color-mix(in srgb, var(--src-opencode) 13%, var(--surface));
 }
 
+.session-source-kind[data-source-kind="codebuddy"],
+.detail-tag.tag-source[data-source-kind="codebuddy"],
 .session-source-kind[data-source-kind="zcode"],
 .detail-tag.tag-source[data-source-kind="zcode"] {
   border-color: color-mix(in srgb, var(--src-zcode) 42%, var(--surface));
@@ -1608,6 +1618,8 @@ body.is-resizing {
   background: color-mix(in srgb, var(--src-zcode) 13%, var(--surface));
 }
 
+.session-source-kind[data-source-kind="workbuddy_ai"],
+.detail-tag.tag-source[data-source-kind="workbuddy_ai"],
 .session-source-kind[data-source-kind="workbuddy"],
 .detail-tag.tag-source[data-source-kind="workbuddy"] {
   border-color: color-mix(in srgb, var(--src-workbuddy) 42%, var(--surface));
@@ -4148,6 +4160,16 @@ body.is-resizing {
 [data-source-agent="workbuddy"] .source-tree__dot {
   mask: none;
   background: url("../assets/agents/workbuddy.png") center / contain no-repeat;
+}
+
+[data-source-agent="codebuddy"] .source-tree__dot {
+  mask: none;
+  background: url("../assets/agents/codebuddy.svg") center / contain no-repeat;
+}
+
+[data-source-agent="qoder"] .source-tree__dot {
+  mask: none;
+  background: url("../assets/agents/qoder.svg") center / contain no-repeat;
 }
 
 [data-source-agent="antigravity"] .source-tree__dot {

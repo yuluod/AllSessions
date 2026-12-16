@@ -4,6 +4,8 @@
 const SOURCE_KIND_GROUPS = {
   codex: ["codex", "codex_archived"],
   copilot: ["copilot", "vscode_copilot"],
+  qoder: ["qoder", "qoder_cn", "qoder_ide", "qoder_desktop"],
+  workbuddy: ["workbuddy", "workbuddy_ai"],
 };
 
 function sourceKindGroup(sourceKind) {

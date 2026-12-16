@@ -7,6 +7,8 @@
 - Oh My Pi：来自官方 https://omp.sh/favicon.svg ，去除深色底板仅保留字形，供 CSS mask 渲染；用于识别 Oh My Pi（Pi fork）。
 - ZCode：来自官方 https://zcode.z.ai/favicon-48x48.png ，用于识别来源。
 - WorkBuddy：取自本机官方应用 `WorkBuddy.app/Contents/Resources/icon.icns` 的 48×48 导出，用于识别来源。
+- CodeBuddy Code：取自 [CodeBuddy 官网](https://www.codebuddy.cn/) 的 [SVG 图标](https://download.codebuddy.cn/web/website/37074787358e851892c311c923d9665f46f8771f/assets/logo.svg)。
+- Qoder IDE、Desktop 与 CLI：取自 [Qoder 官网的 SVG 图标](https://qoder.com/favIcon.svg)，已为小尺寸显示简化路径，国内版和国际版共用。
 - Antigravity：来自官方 https://antigravity.google/assets/image/antigravity-logo.png ，裁去外围透明留白并缩放至 48×48，用于识别来源。
 - JetBrains：来自 simple-icons 的 JetBrains 单色标志（CC0 授权），用于识别 JetBrains Air 来源。
 - 全部 Agent：本项目绘制的集合图标。

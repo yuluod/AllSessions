@@ -18,7 +18,7 @@ use super::roots::{
 use super::{
     DetailLocator, IndexScope, ScanDiagnostics, SessionStore, Source, SourceFormat, StoredSession,
     antigravity, codex_history, copilot, cursor, devin, gemini, grok, hermes, jetbrains_air, kimi,
-    minimax_code, opencode, vscode_copilot, zcode,
+    minimax_code, opencode, vscode_copilot,
 };
 
 mod cold;
@@ -279,15 +279,15 @@ impl SessionStore {
                 }
                 continue;
             }
-            if matches!(source.format, SourceFormat::ZCode) {
+            if matches!(source.format, SourceFormat::ZCode | SourceFormat::QoderDb) {
                 if !source.root.exists() {
                     continue;
                 }
-                let parsed = match zcode::parse_source(source, &self.index_cache) {
+                let parsed = match super::session_db::parse_source(source, &self.index_cache) {
                     Ok(parsed) => parsed,
                     Err(error) => {
                         diagnostics.record_error(&diagnostic_kind, &source.root, &error);
-                        eprintln!("无法解析 ZCode 来源：{error}");
+                        eprintln!("无法解析 {} 来源：{error}", source.display_name);
                         continue;
                     }
                 };
@@ -307,7 +307,7 @@ impl SessionStore {
                             summary: session.summary,
                             source: source.clone(),
                             path: session.path,
-                            detail_locator: Some(DetailLocator::ZCode(session.detail_locator)),
+                            detail_locator: Some(DetailLocator::SessionDb(session.detail_locator)),
                         })
                     });
                 }
@@ -674,7 +674,9 @@ impl SessionStore {
                     SourceFormat::OpenCode | SourceFormat::Kilo => {
                         Some(opencode::cache_key(source))
                     }
-                    SourceFormat::ZCode => Some(zcode::cache_key(source)),
+                    SourceFormat::ZCode | SourceFormat::QoderDb => {
+                        Some(super::session_db::cache_key(source))
+                    }
                     SourceFormat::Cursor => Some(cursor::cache_key(source)),
                     SourceFormat::Devin => Some(devin::cache_key(source)),
                     SourceFormat::Hermes => Some(hermes::cache_key(source)),
@@ -781,6 +783,7 @@ impl SessionStore {
             SourceFormat::OpenCode
                 | SourceFormat::Kilo
                 | SourceFormat::ZCode
+                | SourceFormat::QoderDb
                 | SourceFormat::MiniMaxCode
         ) {
             opencode_event_matches(&source.root, path)
@@ -798,6 +801,7 @@ impl SessionStore {
             | SourceFormat::OpenCode
             | SourceFormat::Kilo
             | SourceFormat::ZCode
+            | SourceFormat::QoderDb
             | SourceFormat::Cursor
             | SourceFormat::Devin
             | SourceFormat::Hermes
@@ -883,6 +887,7 @@ impl SessionStore {
                             | SourceFormat::OpenCode
                             | SourceFormat::Kilo
                             | SourceFormat::ZCode
+                            | SourceFormat::QoderDb
                             | SourceFormat::Cursor
                             | SourceFormat::Devin
                             | SourceFormat::Hermes
@@ -1167,8 +1172,8 @@ impl SessionStore {
                             .collect()
                     })
                 }
-                SourceFormat::ZCode => {
-                    zcode::cached_source(source, &self.index_cache).map(|parsed| {
+                SourceFormat::ZCode | SourceFormat::QoderDb => {
+                    super::session_db::cached_source(source, &self.index_cache).map(|parsed| {
                         parsed
                             .sessions
                             .into_iter()
@@ -1177,7 +1182,7 @@ impl SessionStore {
                                     session.summary,
                                     session.search_text,
                                     session.path,
-                                    DetailLocator::ZCode(session.detail_locator),
+                                    DetailLocator::SessionDb(session.detail_locator),
                                 )
                             })
                             .collect()
@@ -1400,7 +1405,7 @@ impl SessionStore {
         {
             let content_fingerprint = match &record.detail_locator {
                 Some(DetailLocator::OpenCode(locator)) => Some(&locator.content_fingerprint),
-                Some(DetailLocator::ZCode(locator)) => Some(&locator.content_fingerprint),
+                Some(DetailLocator::SessionDb(locator)) => Some(&locator.content_fingerprint),
                 Some(DetailLocator::Cursor(locator)) => Some(&locator.content_fingerprint),
                 Some(DetailLocator::Devin(locator)) => Some(&locator.content_fingerprint),
                 Some(DetailLocator::Hermes(locator)) => Some(&locator.content_fingerprint),
@@ -1522,8 +1527,8 @@ impl SessionStore {
                         Some(DetailLocator::OpenCode(locator)) => {
                             opencode::visit_detail(&record.source, locator, visitor)
                         }
-                        Some(DetailLocator::ZCode(locator)) => {
-                            zcode::visit_detail(&record.source, locator, visitor)
+                        Some(DetailLocator::SessionDb(locator)) => {
+                            super::session_db::visit_detail(&record.source, locator, visitor)
                         }
                         Some(DetailLocator::Cursor(locator)) => {
                             cursor::visit_detail(&record.source, locator, visitor)

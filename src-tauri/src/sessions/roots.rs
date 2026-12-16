@@ -1,7 +1,7 @@
 //! 来源根目录解析(配置/环境变量/默认值三级回退)、路径发现与监听根计算。
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -36,6 +36,11 @@ pub(crate) struct RootLists {
     pub deepseek: Vec<PathBuf>,
     pub jetbrains_air: Vec<PathBuf>,
     pub workbuddy: Vec<PathBuf>,
+    pub codebuddy: Vec<PathBuf>,
+    pub qoder: Vec<PathBuf>,
+    pub qoder_cn: Vec<PathBuf>,
+    pub qoder_ide: Vec<PathBuf>,
+    pub qoder_desktop: Vec<PathBuf>,
 }
 
 pub(crate) fn resolve_kind(
@@ -66,6 +71,33 @@ fn inherited_home(key: &str) -> Option<PathBuf> {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .map(expand_tilde)
+}
+
+// CLI 的会话与用户级 MCP 配置必须解析到同一目录。目录名只能是单层名称。
+pub(crate) fn qoder_data_home(home: Option<&Path>, prefix: &str) -> (Option<PathBuf>, bool) {
+    if let Some(root) = inherited_home(&format!("{prefix}_CONFIG_DIR")) {
+        return (Some(root), true);
+    }
+    let base = inherited_home(&format!("{prefix}_CLI_HOME")).filter(|path| path.is_absolute());
+    let name = env::var_os(format!("{prefix}_CONFIG_DIR_NAME")).filter(|name| {
+        !name.to_string_lossy().trim().is_empty()
+            && !name.to_string_lossy().contains(['/', '\\'])
+            && matches!(
+                Path::new(name).components().next(),
+                Some(Component::Normal(_))
+            )
+    });
+    let overridden = base.is_some() || name.is_some();
+    let default = if prefix == "QODERCN" {
+        ".qoder-cn"
+    } else {
+        ".qoder"
+    };
+    let root = base
+        .as_deref()
+        .or(home)
+        .map(|dir| dir.join(name.as_deref().unwrap_or_else(|| OsStr::new(default))));
+    (root, overridden)
 }
 
 pub(crate) fn minimax_data_home(home: &Path) -> (PathBuf, bool) {
@@ -132,6 +164,17 @@ fn omp_session_roots(
         roots.extend(profiles);
     }
     roots
+}
+
+// 与 ZCode CLI 一致，两个别名同时存在时以环境中后出现的非空值为准。
+pub(super) fn zcode_session_db(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+) -> Option<PathBuf> {
+    vars.filter(|(key, value)| {
+        (key == "ZCODE_SESSION_DB_PATH" || key == "ZCODE_SESSION_DB") && !value.is_empty()
+    })
+    .last()
+    .map(|(_, value)| expand_tilde(PathBuf::from(value)))
 }
 
 pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Value) {
@@ -325,8 +368,9 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
                 .collect(),
             "config",
         )
-    } else if let Some(value) = env::var_os("ZCODE_DB") {
-        let path = expand_tilde(PathBuf::from(value));
+    } else if let Some(path) = zcode_session_db(env::vars_os()) {
+        (vec![path], "env")
+    } else if let Some(path) = inherited_home("ZCODE_DB") {
         (
             vec![if path.is_absolute() {
                 path
@@ -422,21 +466,61 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
         &["JETBRAINS_AIR_SESSIONS_DIR"],
         default_air_roots(),
     );
-    let workbuddy_home = env::var_os("WORKBUDDY_HOME")
-        .map(PathBuf::from)
-        .map(expand_tilde);
-    let (workbuddy, mut workbuddy_origin) = resolve_kind(
-        config.get("workbuddy"),
-        &["WORKBUDDY_SESSIONS_DIR"],
+    let project_roots = |kind: &str, sessions_env: &str, home_keys: &[&str]| {
+        let data_home = home_keys.iter().find_map(|key| inherited_home(key));
+        let (roots, origin) = resolve_kind(
+            config.get(kind),
+            &[sessions_env],
+            vec![
+                data_home
+                    .clone()
+                    .unwrap_or_else(|| home.join(format!(".{}", kind.replace('_', "-")))),
+            ],
+        );
+        (roots, inherited_origin(origin, data_home.is_some()))
+    };
+    let (mut workbuddy, workbuddy_origin) = project_roots(
+        "workbuddy",
+        "WORKBUDDY_SESSIONS_DIR",
+        &["WORKBUDDY_CONFIG_DIR", "WORKBUDDY_HOME"],
+    );
+    if workbuddy_origin == "default" {
+        workbuddy.push(home.join(".workbuddy-ai"));
+    }
+    let (codebuddy, codebuddy_origin) = project_roots(
+        "codebuddy",
+        "CODEBUDDY_SESSIONS_DIR",
+        &["CODEBUDDY_CONFIG_DIR", "CODEBUDDY_HOME"],
+    );
+    let (qoder_ide, qoder_ide_origin) = resolve_kind(
+        config.get("qoder_ide"),
+        &[],
         vec![
-            workbuddy_home
-                .clone()
-                .unwrap_or_else(|| home.join(".workbuddy")),
+            dirs::config_dir()
+                .unwrap_or_else(|| home.clone())
+                .join("Qoder/SharedClientCache/cache/db/local.db"),
         ],
     );
-    if workbuddy_origin == "default" && workbuddy_home.is_some() {
-        workbuddy_origin = "env";
-    }
+    let (qoder_desktop, qoder_desktop_origin) = resolve_kind(
+        config.get("qoder_desktop"),
+        &[],
+        vec![
+            dirs::config_dir()
+                .unwrap_or_else(|| home.clone())
+                .join("com.qoder.app.stable/main.sqlite"),
+        ],
+    );
+    let qoder_roots = |kind: &str, prefix: &str| {
+        let (root, overridden) = qoder_data_home(Some(&home), prefix);
+        let (roots, origin) = resolve_kind(
+            config.get(kind),
+            &[&format!("{prefix}_SESSIONS_DIR")],
+            root.into_iter().collect(),
+        );
+        (roots, inherited_origin(origin, overridden))
+    };
+    let (qoder, qoder_origin) = qoder_roots("qoder", "QODER");
+    let (qoder_cn, qoder_cn_origin) = qoder_roots("qoder_cn", "QODERCN");
     let (antigravity, antigravity_origin) = resolve_kind(
         config.get("antigravity"),
         &["ANTIGRAVITY_SESSIONS_DIR"],
@@ -465,6 +549,11 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
         "deepseek": { "roots": deepseek.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": deepseek_origin },
         "jetbrains_air": { "roots": jetbrains_air.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": jetbrains_air_origin },
         "workbuddy": { "roots": workbuddy.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": workbuddy_origin },
+        "codebuddy": { "roots": codebuddy.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": codebuddy_origin },
+        "qoder": { "roots": qoder.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": qoder_origin },
+        "qoder_cn": { "roots": qoder_cn.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": qoder_cn_origin },
+        "qoder_ide": { "roots": qoder_ide.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": qoder_ide_origin },
+        "qoder_desktop": { "roots": qoder_desktop.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": qoder_desktop_origin },
     });
     (
         RootLists {
@@ -490,6 +579,11 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
             deepseek,
             jetbrains_air,
             workbuddy,
+            codebuddy,
+            qoder,
+            qoder_cn,
+            qoder_ide,
+            qoder_desktop,
         },
         description,
     )
@@ -628,6 +722,11 @@ pub(crate) fn describe_protected_sources(config: &crate::config::SourceRoots) ->
         "deepseek": describe_protected_source_roots(config.deepseek.as_deref().unwrap_or_default(), &inherited.deepseek),
         "jetbrains_air": describe_protected_source_roots(config.jetbrains_air.as_deref().unwrap_or_default(), &inherited.jetbrains_air),
         "workbuddy": describe_protected_source_roots(config.workbuddy.as_deref().unwrap_or_default(), &inherited.workbuddy),
+        "codebuddy": describe_protected_source_roots(config.codebuddy.as_deref().unwrap_or_default(), &inherited.codebuddy),
+        "qoder": describe_protected_source_roots(config.qoder.as_deref().unwrap_or_default(), &inherited.qoder),
+        "qoder_cn": describe_protected_source_roots(config.qoder_cn.as_deref().unwrap_or_default(), &inherited.qoder_cn),
+        "qoder_ide": describe_protected_source_roots(config.qoder_ide.as_deref().unwrap_or_default(), &inherited.qoder_ide),
+        "qoder_desktop": describe_protected_source_roots(config.qoder_desktop.as_deref().unwrap_or_default(), &inherited.qoder_desktop),
         "antigravity": describe_protected_source_roots(config.antigravity.as_deref().unwrap_or_default(), &inherited.antigravity),
     })
 }
@@ -752,11 +851,54 @@ pub(crate) fn configured_sources(config: &crate::config::SourceRoots) -> Vec<Sou
         format: SourceFormat::JetBrainsAir,
         archived: false,
     }));
-    sources.extend(lists.workbuddy.iter().map(|root| Source {
-        kind: "workbuddy",
-        display_name: "WorkBuddy",
+    sources.extend(lists.workbuddy.iter().map(|root| {
+        let root = workbuddy::sessions_root(root);
+        let kind = workbuddy::source_kind(&root);
+        Source {
+            kind,
+            display_name: if kind == "workbuddy_ai" {
+                "WorkBuddy AI"
+            } else {
+                "WorkBuddy"
+            },
+            root,
+            format: SourceFormat::WorkBuddy,
+            archived: false,
+        }
+    }));
+    sources.extend(lists.codebuddy.iter().map(|root| Source {
+        kind: "codebuddy",
+        display_name: "CodeBuddy Code",
         root: workbuddy::sessions_root(root),
-        format: SourceFormat::WorkBuddy,
+        format: SourceFormat::CodeBuddy,
+        archived: false,
+    }));
+    sources.extend(lists.qoder_ide.iter().map(|root| Source {
+        kind: "qoder_ide",
+        display_name: "Qoder IDE",
+        root: root.clone(),
+        format: SourceFormat::QoderDb,
+        archived: false,
+    }));
+    sources.extend(lists.qoder_desktop.iter().map(|root| Source {
+        kind: "qoder_desktop",
+        display_name: "Qoder Desktop",
+        root: root.clone(),
+        format: SourceFormat::QoderDb,
+        archived: false,
+    }));
+    sources.extend(lists.qoder.iter().map(|root| Source {
+        kind: "qoder",
+        display_name: "Qoder CLI",
+        root: workbuddy::sessions_root(root),
+        format: SourceFormat::Qoder,
+        archived: false,
+    }));
+    sources.extend(lists.qoder_cn.iter().map(|root| Source {
+        kind: "qoder_cn",
+        display_name: "Qoder CLI CN",
+        root: workbuddy::sessions_root(root),
+        format: SourceFormat::Qoder,
         archived: false,
     }));
     sources.extend(lists.antigravity.iter().map(|root| Source {
@@ -987,6 +1129,7 @@ pub(crate) fn discover_files(source: &Source) -> Vec<PathBuf> {
         SourceFormat::OpenCode
             | SourceFormat::Kilo
             | SourceFormat::ZCode
+            | SourceFormat::QoderDb
             | SourceFormat::Devin
             | SourceFormat::Hermes
             | SourceFormat::MiniMaxCode
@@ -1014,7 +1157,10 @@ pub(crate) fn discover_files(source: &Source) -> Vec<PathBuf> {
     if matches!(source.format, SourceFormat::JetBrainsAir) {
         return jetbrains_air::discover_files(source);
     }
-    if matches!(source.format, SourceFormat::WorkBuddy) {
+    if matches!(
+        source.format,
+        SourceFormat::WorkBuddy | SourceFormat::CodeBuddy | SourceFormat::Qoder
+    ) {
         return workbuddy::discover_files(source);
     }
     let extension =
@@ -1066,6 +1212,7 @@ pub(crate) fn source_matches_path(source: &Source, path: &Path) -> bool {
         SourceFormat::OpenCode
             | SourceFormat::Kilo
             | SourceFormat::ZCode
+            | SourceFormat::QoderDb
             | SourceFormat::MiniMaxCode
     ) {
         return opencode_event_matches(&source.root, path);
@@ -1085,7 +1232,10 @@ pub(crate) fn source_matches_path(source: &Source, path: &Path) -> bool {
     if matches!(source.format, SourceFormat::JetBrainsAir) {
         return jetbrains_air::matches_path(&source.root, path);
     }
-    if matches!(source.format, SourceFormat::WorkBuddy) {
+    if matches!(
+        source.format,
+        SourceFormat::WorkBuddy | SourceFormat::CodeBuddy | SourceFormat::Qoder
+    ) {
         return workbuddy::matches_path(&source.root, path);
     }
     let extension =

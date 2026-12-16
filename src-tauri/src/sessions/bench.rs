@@ -9,7 +9,7 @@ use serde_json::json;
 
 use super::SessionStore;
 
-const KINDS: [&str; 22] = [
+const KINDS: [&str; 27] = [
     "codex",
     "codex_archived",
     "claude",
@@ -32,6 +32,11 @@ const KINDS: [&str; 22] = [
     "deepseek",
     "jetbrains_air",
     "workbuddy",
+    "codebuddy",
+    "qoder",
+    "qoder_cn",
+    "qoder_ide",
+    "qoder_desktop",
 ];
 
 #[test]

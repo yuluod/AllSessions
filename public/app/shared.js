@@ -452,6 +452,12 @@ export function resumeCommandForSession(summary) {
       return `copilot --resume ${sessionId}`;
     case "hermes":
       return `hermes --resume ${sessionId}`;
+    case "codebuddy":
+      return `codebuddy --resume ${sessionId}`;
+    case "qoder":
+      return `qodercli --resume ${sessionId}`;
+    case "qoder_cn":
+      return `qoderclicn --resume ${sessionId}`;
     case "antigravity":
       return `agy --resume ${sessionId}`;
     default:

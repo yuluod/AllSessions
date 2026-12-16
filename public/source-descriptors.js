@@ -173,8 +173,48 @@ export const SOURCE_DESCRIPTORS = [
     agent: "workbuddy",
     label: "WorkBuddy",
     railAgent: "workbuddy",
-    kinds: ["workbuddy"],
+    kinds: ["workbuddy", "workbuddy_ai"],
     colorToken: "--src-workbuddy",
+  },
+  {
+    key: "codebuddy",
+    agent: "codebuddy",
+    label: "CodeBuddy Code",
+    railAgent: "codebuddy",
+    kinds: ["codebuddy"],
+    colorToken: "--src-zcode",
+  },
+  {
+    key: "qoder",
+    agent: "qoder",
+    label: "Qoder CLI",
+    railAgent: "qoder",
+    kinds: ["qoder"],
+    colorToken: "--src-kimi",
+  },
+  {
+    key: "qoder_cn",
+    agent: "qoder",
+    label: "Qoder CLI CN",
+    railAgent: "qoder",
+    kinds: ["qoder_cn"],
+    colorToken: "--src-kimi",
+  },
+  {
+    key: "qoder_ide",
+    agent: "qoder",
+    label: "Qoder IDE",
+    railAgent: "qoder",
+    kinds: ["qoder_ide"],
+    colorToken: "--src-kimi",
+  },
+  {
+    key: "qoder_desktop",
+    agent: "qoder",
+    label: "Qoder Desktop",
+    railAgent: "qoder",
+    kinds: ["qoder_desktop"],
+    colorToken: "--src-kimi",
   },
 ];
 
@@ -193,7 +233,7 @@ export function agentPresentation(agent) {
       (source) => source.key === agent || source.kinds.includes(agent)
     ) || SOURCE_DESCRIPTORS.find((source) => source.agent === agent);
   return {
-    label: source?.label || agent,
+    label: agent === "workbuddy_ai" ? "WorkBuddy AI" : source?.label || agent,
     colorToken: source?.colorToken || "--line-strong",
   };
 }

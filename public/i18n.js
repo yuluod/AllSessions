@@ -847,7 +847,7 @@ const DICT = {
     settingsSources: "会话来源",
     settingsSourcesHint:
       "默认来源受保护。添加路径会保留原有扫描位置；停用来源会停止扫描和监听。保存后立即重建索引并更新监听。",
-    settingsSupportedAgents: "支持 {n} 种 Agent",
+    settingsSupportedAgents: "支持 {n} 种 Agent · {sources} 个来源",
     settingsDetectedAgents: "已检测到 {n} 种",
     settingsRecoveryTitle: "配置需要修复",
     settingsRecoveryHint:
@@ -1934,7 +1934,7 @@ const DICT = {
     settingsSources: "Session Sources",
     settingsSourcesHint:
       "Default sources are protected. Adding paths keeps the existing scan locations; disabling a source stops scanning and watching. Saving rebuilds the index and updates file watchers immediately.",
-    settingsSupportedAgents: "{n} supported agents",
+    settingsSupportedAgents: "{n} supported agents · {sources} sources",
     settingsDetectedAgents: "{n} detected",
     settingsRecoveryTitle: "Configuration needs repair",
     settingsRecoveryHint:

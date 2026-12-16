@@ -59,7 +59,7 @@ impl SessionStore {
                 }
                 DetailLocator::OpenCode(_) => return Err(read_only_source_error()),
                 DetailLocator::Codex(_)
-                | DetailLocator::ZCode(_)
+                | DetailLocator::SessionDb(_)
                 | DetailLocator::Cursor(_)
                 | DetailLocator::Devin(_)
                 | DetailLocator::Hermes(_)
@@ -115,7 +115,7 @@ impl SessionStore {
                 }
                 DetailLocator::OpenCode(_) => return Err(read_only_source_error()),
                 DetailLocator::Codex(_)
-                | DetailLocator::ZCode(_)
+                | DetailLocator::SessionDb(_)
                 | DetailLocator::Cursor(_)
                 | DetailLocator::Devin(_)
                 | DetailLocator::Hermes(_)
@@ -190,6 +190,7 @@ impl SessionStore {
                 | SourceFormat::OpenCode
                 | SourceFormat::Kilo
                 | SourceFormat::ZCode
+                | SourceFormat::QoderDb
                 | SourceFormat::Cursor
                 | SourceFormat::Devin
                 | SourceFormat::Copilot
@@ -199,6 +200,8 @@ impl SessionStore {
                 | SourceFormat::DeepSeek
                 | SourceFormat::JetBrainsAir
                 | SourceFormat::WorkBuddy
+                | SourceFormat::CodeBuddy
+                | SourceFormat::Qoder
                 | SourceFormat::Antigravity
         ) {
             return Err(read_only_source_error());
@@ -245,7 +248,7 @@ impl SessionStore {
                 }
                 DetailLocator::OpenCode(_) => return Err(read_only_source_error()),
                 DetailLocator::Codex(_)
-                | DetailLocator::ZCode(_)
+                | DetailLocator::SessionDb(_)
                 | DetailLocator::Cursor(_)
                 | DetailLocator::Devin(_)
                 | DetailLocator::Hermes(_)
@@ -280,7 +283,7 @@ impl SessionStore {
                 }
                 DetailLocator::OpenCode(_) => return Err(read_only_source_error()),
                 DetailLocator::Codex(_)
-                | DetailLocator::ZCode(_)
+                | DetailLocator::SessionDb(_)
                 | DetailLocator::Cursor(_)
                 | DetailLocator::Devin(_)
                 | DetailLocator::Hermes(_)

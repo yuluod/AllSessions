@@ -83,7 +83,7 @@ test("来源概览按 Agent 去重并统计当前检测结果", () => {
     },
   });
 
-  assert.deepEqual(result, { supported: 19, detected: 3 });
+  assert.deepEqual(result, { supported: 21, detected: 3, sources: 27 });
 });
 
 const {
@@ -143,6 +143,11 @@ test("设置页来源卡片按索引数据动态排序，同档保持静态顺�
       "vscode_copilot",
       "jetbrains_air",
       "workbuddy",
+      "codebuddy",
+      "qoder",
+      "qoder_cn",
+      "qoder_ide",
+      "qoder_desktop",
     ]
   );
   // 无诊断数据时保持静态顺序。

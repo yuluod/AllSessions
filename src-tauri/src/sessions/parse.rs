@@ -733,7 +733,7 @@ impl ParseState {
                 SourceFormat::Kimi => "unknown",
                 SourceFormat::OpenCode => "unknown",
                 SourceFormat::Kilo => "unknown",
-                SourceFormat::ZCode => "unknown",
+                SourceFormat::ZCode | SourceFormat::QoderDb => "unknown",
                 SourceFormat::Cursor => "unknown",
                 // Devin 的模型（如 swe-2-high、claude-opus-5-*）记录在消息库
                 // configOptions 里，未记录时不做推断。
@@ -753,7 +753,9 @@ impl ParseState {
                 SourceFormat::JetBrainsAir => "unknown",
                 // WorkBuddy 可切换多家模型；模型名记录在 providerData，
                 // 未记录时不做推断。
-                SourceFormat::WorkBuddy => "unknown",
+                SourceFormat::WorkBuddy | SourceFormat::CodeBuddy | SourceFormat::Qoder => {
+                    "unknown"
+                }
                 // Antigravity 默认调用 Google Gemini 系列模型。
                 SourceFormat::Antigravity => "google",
             }
@@ -773,6 +775,7 @@ impl ParseState {
                 SourceFormat::OpenCode => "opencode",
                 SourceFormat::Kilo => "kilo",
                 SourceFormat::ZCode => "zcode",
+                SourceFormat::QoderDb => source.kind,
                 SourceFormat::Cursor => "cursor",
                 SourceFormat::Devin => "devin",
                 SourceFormat::Copilot => "copilot_cli",
@@ -781,7 +784,9 @@ impl ParseState {
                 SourceFormat::VsCodeCopilot => "vscode_copilot_chat",
                 SourceFormat::DeepSeek => "deepseek_harness",
                 SourceFormat::JetBrainsAir => "jetbrains_air",
-                SourceFormat::WorkBuddy => "workbuddy",
+                SourceFormat::WorkBuddy | SourceFormat::CodeBuddy | SourceFormat::Qoder => {
+                    source.kind
+                }
                 SourceFormat::Antigravity => "antigravity",
             }
         } else {
@@ -808,11 +813,16 @@ pub(super) fn parse_summary_with_history(
         SourceFormat::VsCodeCopilot => return vscode_copilot::parse_summary(path, source),
         SourceFormat::DeepSeek => return deepseek::parse_summary(path, source),
         SourceFormat::JetBrainsAir => return jetbrains_air::parse_summary(path, source),
-        SourceFormat::WorkBuddy => return workbuddy::parse_summary(path, source),
+        SourceFormat::Qoder => workbuddy::validate_path(path, source)?,
+        SourceFormat::WorkBuddy | SourceFormat::CodeBuddy => {
+            return workbuddy::parse_summary(path, source);
+        }
         SourceFormat::OpenCode | SourceFormat::Kilo => {
             return Err("SQLite 数据库必须通过聚合来源解析".into());
         }
-        SourceFormat::ZCode => return Err("ZCode 数据库必须通过聚合来源解析".into()),
+        SourceFormat::ZCode | SourceFormat::QoderDb => {
+            return Err("会话数据库必须通过聚合来源解析".into());
+        }
         SourceFormat::Devin => return Err("Devin 消息库必须通过聚合来源解析".into()),
         SourceFormat::Hermes => return Err("Hermes 状态库必须通过聚合来源解析".into()),
         SourceFormat::MiniMaxCode => return Err("MiniMax Code 状态库必须通过聚合来源解析".into()),
@@ -847,6 +857,9 @@ pub(super) fn parse_summary_with_history(
         }
     }
     let mut summary = state.summary(path, source);
+    if source.format == SourceFormat::Qoder {
+        summary["source_read_only"] = Value::Bool(true);
+    }
     if let Some(replay) = replay {
         replay.apply_summary(&mut summary, path);
     }
@@ -885,7 +898,9 @@ pub(crate) fn parse_detail(path: &Path, source: &Source) -> Result<Value, String
         SourceFormat::VsCodeCopilot => return vscode_copilot::parse_detail(path, source),
         SourceFormat::DeepSeek => return deepseek::parse_detail(path, source),
         SourceFormat::JetBrainsAir => return jetbrains_air::parse_detail(path, source),
-        SourceFormat::WorkBuddy => return workbuddy::parse_detail(path, source),
+        SourceFormat::WorkBuddy | SourceFormat::CodeBuddy => {
+            return workbuddy::parse_detail(path, source);
+        }
         _ => {}
     }
     visit_detail(path, source, &mut |_| {})
@@ -916,11 +931,16 @@ pub(super) fn visit_detail_with_history(
         SourceFormat::JetBrainsAir => {
             return jetbrains_air::visit_detail(path, source, visitor);
         }
-        SourceFormat::WorkBuddy => return workbuddy::visit_detail(path, source, visitor),
+        SourceFormat::Qoder => workbuddy::validate_path(path, source)?,
+        SourceFormat::WorkBuddy | SourceFormat::CodeBuddy => {
+            return workbuddy::visit_detail(path, source, visitor);
+        }
         SourceFormat::OpenCode | SourceFormat::Kilo => {
             return Err("SQLite 数据库必须通过详情定位器解析".into());
         }
-        SourceFormat::ZCode => return Err("ZCode 数据库必须通过详情定位器解析".into()),
+        SourceFormat::ZCode | SourceFormat::QoderDb => {
+            return Err("会话数据库必须通过详情定位器解析".into());
+        }
         SourceFormat::Devin => return Err("Devin 消息库必须通过详情定位器解析".into()),
         SourceFormat::Hermes => return Err("Hermes 状态库必须通过详情定位器解析".into()),
         SourceFormat::MiniMaxCode => return Err("MiniMax Code 状态库必须通过详情定位器解析".into()),
@@ -998,6 +1018,9 @@ pub(super) fn visit_detail_with_history(
     }
     let (event_values, omitted_events, total_events) = events.finish(json!({ "line_number": Value::Null, "timestamp": Value::Null, "type": "viewer_truncation", "payload": { "omitted_events": 0 } }));
     let mut summary = state.summary(path, source);
+    if source.format == SourceFormat::Qoder {
+        summary["source_read_only"] = Value::Bool(true);
+    }
     if let Some(replay) = replay {
         replay.apply_summary(&mut summary, path);
     }

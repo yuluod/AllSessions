@@ -29,7 +29,7 @@
 
 </div>
 
-AllSessions 将 **Codex、Claude Code、Claude Cowork、Gemini CLI、Antigravity、Grok Build、Pi、Oh My Pi、Kimi Code CLI、MiniMax Code、OpenCode、Kilo、ZCode、Cursor、Devin、GitHub Copilot、Hermes Agent、VS Code Copilot Chat、DeepSeek Harness、JetBrains Air 和 WorkBuddy** 的本地会话集中到一个桌面应用中。
+AllSessions 将 **Codex、Claude Code、Claude Cowork、Gemini CLI、Antigravity、Grok Build、Pi、Oh My Pi、Kimi Code CLI、MiniMax Code、OpenCode、Kilo、ZCode、Cursor、Devin、GitHub Copilot、Hermes Agent、VS Code Copilot Chat、DeepSeek Harness、JetBrains Air、WorkBuddy、CodeBuddy Code、Qoder IDE、Qoder Desktop 和 Qoder CLI** 的本地会话集中到一个桌面应用中。
 
 无需在不同工具和目录之间来回查找历史记录，你可以在一个界面中浏览会话、全文搜索、查看工具调用、整理收藏与标签、统计使用情况，并按需导出会话。
 
@@ -134,7 +134,10 @@ AllSessions 基于 Tauri 2 构建。会话发现、解析、搜索、缓存、�
 | **VS Code Copilot Chat** | 系统配置目录下的 `Code/User` 与 `Code - Insiders/User`                          | 面板会话（`workspaceStorage`/`globalStorage` 下平铺 `.json` 与 1.109 起 `.jsonl` 追加日志）；消息、Thinking、工具、文件编辑、自定义标题、搜索、实时刷新、迁移副本去重；排除空占位会话；来源只读                                                                                                                              |
 | **DeepSeek Harness**     | `~/.dsh/sessions`                                                               | 每会话 `session[.vN].jsonl[.zstd]` 多帧事件日志，每个目录只读最新一代；消息、Thinking、工具、标题、Token 用量、原始事件、搜索、实时刷新；排除空占位会话；来源只读；[边界说明](./docs/sources/deepseek-harness.md)                                                                                                            |
 | **JetBrains Air**        | 系统本地数据目录与缓存目录下的 `JetBrains/<产品版本>/acp`                       | 每线程 `events.jsonl` 与 `summary.json`/`attachments/`；ACP 事件回放：消息、Thinking、工具、标题、逐轮 Token 用量、原始事件、图片附件、搜索、实时刷新；排除空线程；来源只读；[边界说明](./docs/sources/jetbrains-air.md)                                                                                                     |
-| **WorkBuddy**            | `~/.workbuddy`                                                                  | `projects/<工作区>/<会话>.jsonl` 事件回放：消息、Thinking、工具、AI 标题、逐次 Token 用量、图片附件（`blobs/` 内容寻址副本）、搜索、实时刷新；排除空占位会话；来源只读；[边界说明](./docs/sources/workbuddy.md)                                                                                                              |
+| **CodeBuddy Code**       | `~/.codebuddy`                                                                  | 只读项目日志，支持终端恢复。[兼容范围](./docs/sources/codebuddy-qoder.md)                                                                                                                                                                                                                                                    |
+| **Qoder IDE / Desktop**  | 应用数据目录下的 `local.db`、`main.sqlite`                                      | 只读本地会话库，与 CLI 共用侧栏。[兼容范围](./docs/sources/codebuddy-qoder.md)                                                                                                                                                                                                                                               |
+| **Qoder CLI**            | `~/.qoder`、`~/.qoder-cn`                                                       | 国际版和国内版分开读取，侧栏合并，支持终端恢复。[兼容范围](./docs/sources/codebuddy-qoder.md)                                                                                                                                                                                                                                |
+| **WorkBuddy**            | `~/.workbuddy`、`~/.workbuddy-ai`                                               | `projects/<工作区>/<会话>.jsonl` 事件回放：消息、Thinking、工具、AI 标题、逐次 Token 用量、图片附件（`blobs/` 内容寻址副本）、搜索、实时刷新；排除空占位会话；来源只读；[边界说明](./docs/sources/workbuddy.md)                                                                                                              |
 | **Antigravity**          | `~/.gemini/antigravity`、`~/.gemini/antigravity-cli`                            | 优先流式解析 `brain/<id>/.system_generated/logs/transcript_full.jsonl`（回退 `transcript.jsonl`）提取消息、Thinking、工具与 Token 用量，结合 `conversation_summaries.db` 补充标题、工作区与父子关系；历史无转录会话回退 `conversations_fts`/`preview`；不读取加密 `.pb`；来源只读；[边界说明](./docs/sources/antigravity.md) |
 
 JetBrains Air 会枚举本地数据目录与缓存目录下已存在的 `acp` 目录，包括 macOS 的 `~/Library/Caches/JetBrains/<产品版本>/acp` 和 Linux 的 `~/.cache/JetBrains/<产品版本>/acp`。
@@ -216,45 +219,56 @@ AllSessions/config.json
 
 环境变量需要在启动桌面应用之前设置，应用在启动时读取一次。
 
-| 变量                           | 说明                                        | 默认值                                                    |
-| ------------------------------ | ------------------------------------------- | --------------------------------------------------------- |
-| `CODEX_HOME`                   | Codex 数据根目录（单路径）                  | `~/.codex`                                                |
-| `CODEX_SESSIONS_DIR`           | Codex 会话根目录（路径列表）                | `$CODEX_HOME/sessions`                                    |
-| `CODEX_ARCHIVED_SESSIONS_DIR`  | Codex 归档根目录（路径列表）                | `$CODEX_HOME/archived_sessions`                           |
-| `CLAUDE_SESSIONS_DIR`          | Claude Code 根目录（路径列表）              | `$CLAUDE_CONFIG_DIR` 或 `~/.claude`                       |
-| `GEMINI_SESSIONS_DIR`          | Gemini CLI 根目录（路径列表）               | `$GEMINI_CLI_HOME/.gemini` 或 `~/.gemini`                 |
-| `CLAUDE_COWORK_SESSIONS_DIR`   | Claude Cowork 本地任务根目录（路径列表）    | Claude Desktop 数据目录下的 `local-agent-mode-sessions`   |
-| `GROK_SESSIONS_DIR`            | Grok Build 会话根目录（路径列表）           | `$GROK_HOME/sessions`                                     |
-| `GROK_HOME`                    | Grok 官方数据根目录（单路径）               | `~/.grok`                                                 |
-| `PI_SESSIONS_DIR`              | Pi 会话根目录（路径列表）                   | `~/.pi/agent/sessions`                                    |
-| `PI_CODING_AGENT_SESSION_DIR`  | Pi 官方会话目录                             | —                                                         |
-| `PI_CODING_AGENT_DIR`          | Pi 官方数据目录                             | `~/.pi/agent`                                             |
-| `OMP_SESSIONS_DIR`             | Oh My Pi 会话根目录（路径列表）             | `~/.omp/agent/sessions`                                   |
-| `OMP_AGENT_DIR`                | Oh My Pi 数据目录（单路径）                 | `~/.omp/agent`                                            |
-| `KIMI_SESSIONS_DIR`            | Kimi Code CLI 数据根目录（路径列表）        | `~/.kimi-code`、`~/.kimi`                                 |
-| `KIMI_CODE_HOME`               | Kimi Code CLI 数据根目录（单路径）          | `~/.kimi-code`                                            |
-| `KIMI_SHARE_DIR`               | Kimi Code CLI 官方数据目录                  | `~/.kimi`                                                 |
-| `OPENCODE_DB`                  | OpenCode 官方 SQLite 数据库路径             | `~/.local/share/opencode/opencode.db`                     |
-| `KILO_DB`                      | Kilo SQLite 数据库路径                      | `~/.local/share/kilo/kilo.db`                             |
-| `ZCODE_DB`                     | ZCode 官方 SQLite 数据库路径                | `~/.zcode/cli/db/db.sqlite`                               |
-| `DEVIN_SESSIONS_DIR`           | Devin 数据根目录（路径列表）                | `Devin/User` 与 `~/.local/share/devin/cli`                |
-| `COPILOT_SESSIONS_DIR`         | GitHub Copilot 会话根目录（路径列表）       | `~/.copilot/session-state`                                |
-| `HERMES_SESSIONS_DIR`          | Hermes Agent 数据根目录（路径列表）         | `%LOCALAPPDATA%\hermes`（Windows）或 `~/.hermes`          |
-| `HERMES_HOME`                  | Hermes 官方数据根目录（单路径）             | 同上                                                      |
-| `MINIMAX_CODE_SESSIONS_DIR`    | MiniMax Code 会话根（路径列表）             | `~/.minimax`                                              |
-| `MINIMAX_DATA_DIR`             | MiniMax Code 数据目录（单路径）             | `~/.minimax`                                              |
-| `MAVIS_DATA_DIR`               | `MINIMAX_DATA_DIR` 的回退值                 | 未设置                                                    |
-| `MINIMAX_PROFILE`              | MiniMax Code profile                        | `default`                                                 |
-| `VSCODE_COPILOT_SESSIONS_DIR`  | VS Code Copilot Chat 数据根目录（路径列表） | 系统配置目录下的 `Code/User` 与 `Code - Insiders/User`    |
-| `DSH_SESSIONS_DIR`             | DeepSeek Harness 数据根目录（路径列表）     | `$DSH_HOME` 或 `~/.dsh`                                   |
-| `DSH_HOME`                     | DeepSeek Harness 官方数据根目录（单路径）   | `~/.dsh`                                                  |
-| `JETBRAINS_AIR_SESSIONS_DIR`   | JetBrains Air `acp` 根目录（路径列表）      | 系统本地数据目录与缓存目录下的 `JetBrains/<产品版本>/acp` |
-| `WORKBUDDY_SESSIONS_DIR`       | WorkBuddy 数据根目录（路径列表）            | `$WORKBUDDY_HOME` 或 `~/.workbuddy`                       |
-| `WORKBUDDY_HOME`               | WorkBuddy 官方数据根目录（单路径）          | `~/.workbuddy`                                            |
-| `ANTIGRAVITY_SESSIONS_DIR`     | Antigravity 数据根目录（路径列表）          | `~/.gemini/antigravity`、`~/.gemini/antigravity-cli`      |
-| `SESSION_VIEWER_CACHE_DIR`     | Rust SQLite 索引缓存目录                    | 系统用户缓存目录下的 `AllSessions`                        |
-| `SESSION_VIEWER_DISABLE_CACHE` | 设为 `1` 时禁用持久缓存                     | 未设置                                                    |
-| `ALLSESSIONS_WORKSPACE_DB`     | AllSessions 用户数据 SQLite 路径            | 系统应用数据目录                                          |
+| 变量                                        | 说明                                        | 默认值                                                    |
+| ------------------------------------------- | ------------------------------------------- | --------------------------------------------------------- |
+| `CODEX_HOME`                                | Codex 数据根目录（单路径）                  | `~/.codex`                                                |
+| `CODEX_SESSIONS_DIR`                        | Codex 会话根目录（路径列表）                | `$CODEX_HOME/sessions`                                    |
+| `CODEX_ARCHIVED_SESSIONS_DIR`               | Codex 归档根目录（路径列表）                | `$CODEX_HOME/archived_sessions`                           |
+| `CLAUDE_SESSIONS_DIR`                       | Claude Code 根目录（路径列表）              | `$CLAUDE_CONFIG_DIR` 或 `~/.claude`                       |
+| `GEMINI_SESSIONS_DIR`                       | Gemini CLI 根目录（路径列表）               | `$GEMINI_CLI_HOME/.gemini` 或 `~/.gemini`                 |
+| `CLAUDE_COWORK_SESSIONS_DIR`                | Claude Cowork 本地任务根目录（路径列表）    | Claude Desktop 数据目录下的 `local-agent-mode-sessions`   |
+| `GROK_SESSIONS_DIR`                         | Grok Build 会话根目录（路径列表）           | `$GROK_HOME/sessions`                                     |
+| `GROK_HOME`                                 | Grok 官方数据根目录（单路径）               | `~/.grok`                                                 |
+| `PI_SESSIONS_DIR`                           | Pi 会话根目录（路径列表）                   | `~/.pi/agent/sessions`                                    |
+| `PI_CODING_AGENT_SESSION_DIR`               | Pi 官方会话目录                             | —                                                         |
+| `PI_CODING_AGENT_DIR`                       | Pi 官方数据目录                             | `~/.pi/agent`                                             |
+| `OMP_SESSIONS_DIR`                          | Oh My Pi 会话根目录（路径列表）             | `~/.omp/agent/sessions`                                   |
+| `OMP_AGENT_DIR`                             | Oh My Pi 数据目录（单路径）                 | `~/.omp/agent`                                            |
+| `KIMI_SESSIONS_DIR`                         | Kimi Code CLI 数据根目录（路径列表）        | `~/.kimi-code`、`~/.kimi`                                 |
+| `KIMI_CODE_HOME`                            | Kimi Code CLI 数据根目录（单路径）          | `~/.kimi-code`                                            |
+| `KIMI_SHARE_DIR`                            | Kimi Code CLI 官方数据目录                  | `~/.kimi`                                                 |
+| `OPENCODE_DB`                               | OpenCode 官方 SQLite 数据库路径             | `~/.local/share/opencode/opencode.db`                     |
+| `KILO_DB`                                   | Kilo SQLite 数据库路径                      | `~/.local/share/kilo/kilo.db`                             |
+| `ZCODE_SESSION_DB_PATH`、`ZCODE_SESSION_DB` | ZCode 会话数据库文件                        | `~/.zcode/cli/db/db.sqlite`                               |
+| `ZCODE_DB`                                  | ZCode 兼容变量，优先级低于新版变量          | 相对路径基于 `~/.zcode/cli/`                              |
+| `DEVIN_SESSIONS_DIR`                        | Devin 数据根目录（路径列表）                | `Devin/User` 与 `~/.local/share/devin/cli`                |
+| `COPILOT_SESSIONS_DIR`                      | GitHub Copilot 会话根目录（路径列表）       | `~/.copilot/session-state`                                |
+| `HERMES_SESSIONS_DIR`                       | Hermes Agent 数据根目录（路径列表）         | `%LOCALAPPDATA%\hermes`（Windows）或 `~/.hermes`          |
+| `HERMES_HOME`                               | Hermes 官方数据根目录（单路径）             | 同上                                                      |
+| `MINIMAX_CODE_SESSIONS_DIR`                 | MiniMax Code 会话根（路径列表）             | `~/.minimax`                                              |
+| `MINIMAX_DATA_DIR`                          | MiniMax Code 数据目录（单路径）             | `~/.minimax`                                              |
+| `MAVIS_DATA_DIR`                            | `MINIMAX_DATA_DIR` 的回退值                 | 未设置                                                    |
+| `MINIMAX_PROFILE`                           | MiniMax Code profile                        | `default`                                                 |
+| `VSCODE_COPILOT_SESSIONS_DIR`               | VS Code Copilot Chat 数据根目录（路径列表） | 系统配置目录下的 `Code/User` 与 `Code - Insiders/User`    |
+| `DSH_SESSIONS_DIR`                          | DeepSeek Harness 数据根目录（路径列表）     | `$DSH_HOME` 或 `~/.dsh`                                   |
+| `DSH_HOME`                                  | DeepSeek Harness 官方数据根目录（单路径）   | `~/.dsh`                                                  |
+| `JETBRAINS_AIR_SESSIONS_DIR`                | JetBrains Air `acp` 根目录（路径列表）      | 系统本地数据目录与缓存目录下的 `JetBrains/<产品版本>/acp` |
+| `WORKBUDDY_SESSIONS_DIR`                    | WorkBuddy 数据根目录列表，覆盖单路径变量    | `~/.workbuddy`、`~/.workbuddy-ai`                         |
+| `WORKBUDDY_CONFIG_DIR`、`WORKBUDDY_HOME`    | WorkBuddy 单个数据根，前者优先              | 未设置时扫描两个版本                                      |
+| `CODEBUDDY_SESSIONS_DIR`                    | CodeBuddy Code 会话根目录列表               | `~/.codebuddy`                                            |
+| `CODEBUDDY_CONFIG_DIR`、`CODEBUDDY_HOME`    | CodeBuddy Code 数据根，前者优先             | `~/.codebuddy`                                            |
+| `QODER_SESSIONS_DIR`                        | Qoder CLI 国际版会话根目录列表              | `~/.qoder`                                                |
+| `QODER_CONFIG_DIR`                          | Qoder CLI 国际版数据根，优先于目录名        | `~/.qoder`                                                |
+| `QODER_CONFIG_DIR_NAME`                     | Qoder CLI 国际版数据目录名                  | `.qoder`                                                  |
+| `QODER_CLI_HOME`                            | Qoder CLI 国际版数据目录的父目录            | `~`                                                       |
+| `QODERCN_SESSIONS_DIR`                      | Qoder CLI 国内版会话根目录列表              | `~/.qoder-cn`                                             |
+| `QODERCN_CONFIG_DIR`                        | Qoder CLI 国内版数据根，优先于目录名        | `~/.qoder-cn`                                             |
+| `QODERCN_CONFIG_DIR_NAME`                   | Qoder CLI 国内版数据目录名                  | `.qoder-cn`                                               |
+| `QODERCN_CLI_HOME`                          | Qoder CLI 国内版数据目录的父目录            | `~`                                                       |
+| `ANTIGRAVITY_SESSIONS_DIR`                  | Antigravity 数据根目录（路径列表）          | `~/.gemini/antigravity`、`~/.gemini/antigravity-cli`      |
+| `SESSION_VIEWER_CACHE_DIR`                  | Rust SQLite 索引缓存目录                    | 系统用户缓存目录下的 `AllSessions`                        |
+| `SESSION_VIEWER_DISABLE_CACHE`              | 设为 `1` 时禁用持久缓存                     | 未设置                                                    |
+| `ALLSESSIONS_WORKSPACE_DB`                  | AllSessions 用户数据 SQLite 路径            | 系统应用数据目录                                          |
 
 `*_SESSIONS_DIR` 变量支持配置多个路径，使用系统路径分隔符分隔：
 
@@ -303,7 +317,7 @@ AllSessions 处理的是本地 AI 会话数据，其中可能包含：
 
 Codex Provider 维护工具同样只有在用户主动启用维护模式并确认执行后才会修改 Codex 数据。
 
-Claude Cowork、Grok Build、Pi、Oh My Pi、Kimi Code CLI、MiniMax Code、OpenCode、Kilo、ZCode、Cursor、Devin、GitHub Copilot、Hermes Agent、VS Code Copilot Chat、DeepSeek Harness、JetBrains Air、WorkBuddy 和 Antigravity 当前保持只读。它们的会话可以从 AllSessions 中本地移除，但删除原始记录需要在对应 Agent 中完成。
+Claude Cowork、Grok Build、Pi、Oh My Pi、Kimi Code CLI、MiniMax Code、OpenCode、Kilo、ZCode、Cursor、Devin、GitHub Copilot、Hermes Agent、VS Code Copilot Chat、DeepSeek Harness、JetBrains Air、WorkBuddy、CodeBuddy Code、Qoder IDE、Qoder Desktop、Qoder CLI 和 Antigravity 当前保持只读。它们的会话可以从 AllSessions 中本地移除，但删除原始记录需要在对应 Agent 中完成。
 
 自定义名称、收藏、标签、备注、常用筛选以及本地归档 / 移除状态属于 AllSessions 自身的用户数据，独立保存在 `workspace.sqlite` 中。它们不会修改 Agent 的原始记录，也不会随着可重建的索引缓存一起清除。
 

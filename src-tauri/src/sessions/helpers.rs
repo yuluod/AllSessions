@@ -168,7 +168,12 @@ fn source_kind_matches(filter: &str, kind: &str) -> bool {
     kind == filter
         || matches!(
             (filter, kind),
-            ("codex", "codex_archived") | ("copilot", "vscode_copilot")
+            ("codex", "codex_archived")
+                | ("copilot", "vscode_copilot")
+                | ("qoder", "qoder_cn")
+                | ("qoder", "qoder_ide")
+                | ("qoder", "qoder_desktop")
+                | ("workbuddy", "workbuddy_ai")
         )
 }
 
@@ -261,6 +266,10 @@ pub(crate) fn agent_kind(source_kind: &Value) -> Option<&str> {
         "codex_archived" => Some("codex"),
         "claude_code" | "claude_cowork" => Some("claude"),
         "vscode_copilot" => Some("copilot"),
+        "qoder_cn" => Some("qoder"),
+        "qoder_ide" => Some("qoder"),
+        "qoder_desktop" => Some("qoder"),
+        "workbuddy_ai" => Some("workbuddy"),
         value => Some(value),
     }
 }
@@ -276,11 +285,14 @@ pub(crate) fn is_placeholder_session(source: &Source, summary: &Value) -> bool {
             | SourceFormat::DeepSeek
             | SourceFormat::JetBrainsAir
             | SourceFormat::WorkBuddy
+            | SourceFormat::CodeBuddy
+            | SourceFormat::Qoder
     ) && summary["message_count"].as_u64() == Some(0)
 }
 pub(crate) fn diagnostic_source_kind(kind: &str) -> &str {
     match kind {
         "claude_code" => "claude",
+        "workbuddy_ai" => "workbuddy",
         value => value,
     }
 }

@@ -24,6 +24,7 @@ AllSessions 按来源声明发现本地记录。若上游格式没有公开契�
 - [DeepSeek Harness](./sources/deepseek-harness.md)
 - [JetBrains Air](./sources/jetbrains-air.md)
 - [WorkBuddy](./sources/workbuddy.md)
+- [CodeBuddy Code 与 Qoder CLI](./sources/codebuddy-qoder.md)
 - [Antigravity](./sources/antigravity.md)
 
 [2026-10 来源兼容性核对](./source-compatibility-2026-10.md)记录了当时的上游版本和验证范围。

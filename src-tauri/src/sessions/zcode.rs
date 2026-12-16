@@ -8,38 +8,16 @@ use std::{
 use super::usage::{TokenUsage, UsageLedger};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
-use serde::{Deserialize, Serialize};
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::session_db::{DetailLocator, ParsedSession, ParsedSource};
 use super::{
     DETAIL_EVENT_LIMIT, DETAIL_MESSAGE_LIMIT, HeadTail, ParseState, SEARCH_TEXT_LIMIT, Source,
     append_limited, attach_message_key, message_value, summary_search_text, timestamp_from_millis,
     truncate_message,
 };
-use crate::cache::IndexCache;
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct ParsedSource {
-    pub sessions: Vec<ParsedSession>,
-    pub active_paths: BTreeSet<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct ParsedSession {
-    pub summary: Value,
-    pub search_text: String,
-    pub path: PathBuf,
-    pub detail_locator: DetailLocator,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct DetailLocator {
-    database_path: PathBuf,
-    session_id: String,
-    pub(super) content_fingerprint: String,
-}
-
 struct SessionRow {
     id: String,
     parent_id: Option<String>,
@@ -510,73 +488,7 @@ fn finish_summary(
     (summary, search_text)
 }
 
-/// 库文件指纹（size + mtime，含 -wal 边车）。WAL 模式下源应用提交只追加
-/// -wal 而不改主库，不看边车会让缓存命中过期内容；DB 未变时整个来源
-/// 直接复用上次解析结果。
-fn source_stamp(path: &Path) -> Option<String> {
-    let metadata = fs::metadata(path).ok()?;
-    let modified = metadata
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    let mut stamp = format!("{}:{}", metadata.len(), modified.as_nanos());
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push("-wal");
-    if let Ok(wal) = fs::metadata(&wal) {
-        let modified = wal
-            .modified()
-            .ok()
-            .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|value| value.as_nanos())
-            .unwrap_or(0);
-        stamp.push_str(&format!(":wal:{}:{}", wal.len(), modified));
-    }
-    Some(stamp)
-}
-
-/// 整源缓存的键路径。
-pub(super) fn cache_key(source: &Source) -> PathBuf {
-    database_path(&source.root)
-}
-
-/// 仅读缓存，指纹未命中返回 None。热启动路径使用。
-pub(super) fn cached_source(source: &Source, cache: &IndexCache) -> Option<ParsedSource> {
-    let path = cache_key(source);
-    let stamp = source_stamp(&path)?;
-    cached_at(source, cache, &path, &stamp)
-}
-
-fn cached_at(
-    source: &Source,
-    cache: &IndexCache,
-    path: &Path,
-    stamp: &str,
-) -> Option<ParsedSource> {
-    let payload = cache.get_source(source.kind, path, stamp)?;
-    serde_json::from_value::<ParsedSource>(payload).ok()
-}
-
-pub(super) fn parse_source(source: &Source, cache: &IndexCache) -> Result<ParsedSource, String> {
-    let path = cache_key(source);
-    // 指纹必须在解析前计算：解析期间库被写入时，用解析后的新指纹配
-    // 解析前的旧内容会把过期数据钉死在缓存里，直到库再次变化。
-    let stamp = source_stamp(&path);
-    if let Some(stamp) = &stamp
-        && let Some(cached) = cached_at(source, cache, &path, stamp)
-    {
-        return Ok(cached);
-    }
-    let parsed = parse_source_uncached(source)?;
-    if let Some(stamp) = stamp
-        && let Ok(payload) = serde_json::to_value(&parsed)
-    {
-        cache.put_source(source.kind, &path, &stamp, &payload);
-    }
-    Ok(parsed)
-}
-
-fn parse_source_uncached(source: &Source) -> Result<ParsedSource, String> {
+pub(super) fn parse_source_uncached(source: &Source) -> Result<ParsedSource, String> {
     let path = database_path(&source.root);
     let connection = open_database(&path)?;
     // 空库(常见于安装后尚未使用)直接按无数据处理,不作为格式错误上报。
@@ -679,6 +591,7 @@ fn raw_payload(message: &MessageRow, part: &PartRow) -> Value {
     }
 }
 
+#[cfg(test)]
 pub(super) fn parse_detail(source: &Source, locator: &DetailLocator) -> Result<Value, String> {
     visit_detail(source, locator, &mut |_| {})
 }
@@ -818,49 +731,9 @@ pub(super) fn visit_detail(
         }));
         Ok(())
     })?;
-    let (mut message_values, omitted_messages, total_messages) = messages.finish(json!({
-        "role": "system",
-        "text": "",
-        "timestamp": Value::Null,
-        "source_type": "viewer",
-        "source_subtype": "truncation",
-        "is_truncation_marker": true,
-    }));
-    if omitted_messages > 0
-        && let Some(marker) = message_values
-            .iter_mut()
-            .find(|value| value["is_truncation_marker"] == true)
-    {
-        marker["omitted_count"] = json!(omitted_messages);
-    }
-    let (mut event_values, omitted_events, total_events) = events.finish(json!({
-        "line_number": Value::Null,
-        "timestamp": Value::Null,
-        "type": "viewer_truncation",
-        "payload": { "omitted_events": 0 },
-    }));
-    if omitted_events > 0
-        && let Some(marker) = event_values
-            .iter_mut()
-            .find(|value| value["type"] == "viewer_truncation")
-    {
-        marker["payload"]["omitted_events"] = json!(omitted_events);
-    }
     // 详情路径只用于展示正文，token 以摘要扫描时的 turn_usage 聚合为准。
-    let (mut summary, _) = finish_summary(&state, &row, &locator.database_path, source, None);
-    if omitted_messages + omitted_events > 0 {
-        summary["detail_truncated"] = Value::Bool(true);
-    }
-    Ok(json!({
-        "summary": summary,
-        "conversation_messages": message_values,
-        "raw_events": event_values,
-        "truncation": {
-            "truncated": omitted_messages + omitted_events > 0,
-            "messages": { "total": total_messages, "omitted": omitted_messages },
-            "raw_events": { "total": total_events, "omitted": omitted_events },
-        },
-    }))
+    let (summary, _) = finish_summary(&state, &row, &locator.database_path, source, None);
+    super::session_db::finish_detail(summary, messages, events)
 }
 
 #[cfg(test)]
@@ -870,7 +743,8 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
-    use super::{parse_detail, parse_source};
+    use super::parse_detail;
+    use crate::sessions::session_db::parse_source;
     use crate::sessions::{Source, SourceFormat};
 
     fn fixture() -> (tempfile::TempDir, Source) {
@@ -1185,13 +1059,13 @@ mod tests {
     #[test]
     fn 空数据库按无数据处理而不是格式错误() {
         let directory = tempdir().unwrap();
-        let path = directory.path().join("kilo.db");
+        let path = directory.path().join("zcode.db");
         std::fs::File::create(&path).unwrap();
         let source = Source {
-            kind: "kilo",
-            display_name: "Kilo",
+            kind: "zcode",
+            display_name: "ZCode",
             root: path,
-            format: SourceFormat::Kilo,
+            format: SourceFormat::ZCode,
             archived: false,
         };
         let parsed = parse_source(&source, &IndexCache::disabled()).unwrap();

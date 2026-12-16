@@ -12,7 +12,7 @@ use crate::sessions::ModelPrices;
 
 const ROOT_LIMIT_PER_KIND: usize = 16;
 const ROOT_TEXT_LIMIT: usize = 1024;
-const SOURCE_KINDS: [&str; 22] = [
+const SOURCE_KINDS: [&str; 27] = [
     "codex",
     "codex_archived",
     "claude",
@@ -35,6 +35,11 @@ const SOURCE_KINDS: [&str; 22] = [
     "deepseek",
     "jetbrains_air",
     "workbuddy",
+    "codebuddy",
+    "qoder",
+    "qoder_cn",
+    "qoder_ide",
+    "qoder_desktop",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -130,6 +135,16 @@ pub struct SourceRoots {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workbuddy: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub codebuddy: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qoder: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qoder_cn: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qoder_ide: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qoder_desktop: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity: Option<Vec<String>>,
 }
 
@@ -158,6 +173,11 @@ impl SourceRoots {
             "deepseek" => self.deepseek.as_ref(),
             "jetbrains_air" => self.jetbrains_air.as_ref(),
             "workbuddy" => self.workbuddy.as_ref(),
+            "codebuddy" => self.codebuddy.as_ref(),
+            "qoder" => self.qoder.as_ref(),
+            "qoder_cn" => self.qoder_cn.as_ref(),
+            "qoder_ide" => self.qoder_ide.as_ref(),
+            "qoder_desktop" => self.qoder_desktop.as_ref(),
             _ => None,
         }
     }
@@ -186,6 +206,11 @@ impl SourceRoots {
             "deepseek" => self.deepseek = roots,
             "jetbrains_air" => self.jetbrains_air = roots,
             "workbuddy" => self.workbuddy = roots,
+            "codebuddy" => self.codebuddy = roots,
+            "qoder" => self.qoder = roots,
+            "qoder_cn" => self.qoder_cn = roots,
+            "qoder_ide" => self.qoder_ide = roots,
+            "qoder_desktop" => self.qoder_desktop = roots,
             _ => {}
         }
     }

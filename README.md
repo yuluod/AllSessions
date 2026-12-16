@@ -29,7 +29,7 @@ Browse, search, organize, and manage local sessions from multiple AI coding agen
 
 </div>
 
-AllSessions brings local sessions from **Codex, Claude Code, Claude Cowork, Gemini CLI, Antigravity, Grok Build, Pi, Oh My Pi, Kimi Code CLI, MiniMax Code, OpenCode, Kilo, ZCode, Cursor, Devin, GitHub Copilot, Hermes Agent, VS Code Copilot Chat, DeepSeek Harness, JetBrains Air, and WorkBuddy** into a single desktop app.
+AllSessions brings local sessions from **Codex, Claude Code, Claude Cowork, Gemini CLI, Antigravity, Grok Build, Pi, Oh My Pi, Kimi Code CLI, MiniMax Code, OpenCode, Kilo, ZCode, Cursor, Devin, GitHub Copilot, Hermes Agent, VS Code Copilot Chat, DeepSeek Harness, JetBrains Air, WorkBuddy, CodeBuddy Code, Qoder IDE, Qoder Desktop, and Qoder CLI** into a single desktop app.
 
 Instead of hunting through different tools and directories for past history, you can browse sessions, run full-text search, inspect tool calls, organize favorites and tags, review usage statistics, and export sessions — all in one interface.
 
@@ -134,7 +134,10 @@ Exports come in two scopes: overview exports contain the loaded session overview
 | **VS Code Copilot Chat** | `Code/User` and `Code - Insiders/User` under the OS config dir                 | Panel chat sessions (`workspaceStorage`/`globalStorage`, flat `.json` and 1.109+ `.jsonl` append logs); messages, thinking, tools, file edits, custom titles, search, live refresh, migration-copy deduplication; empty placeholder sessions excluded; read-only source                                                                                                                                           |
 | **DeepSeek Harness**     | `~/.dsh/sessions`                                                              | Per-session `session[.vN].jsonl[.zstd]` multi-frame event logs, newest generation per directory; messages, thinking, tools, titles, token usage, raw events, search, live refresh; empty placeholder sessions excluded; read-only source; [support boundaries](./docs/sources/deepseek-harness.md)                                                                                                                |
 | **JetBrains Air**        | `JetBrains/<product>/acp` under the OS local data and cache directories        | Per-thread `events.jsonl` plus `summary.json`/`attachments/`; ACP event replay with messages, thinking, tools, titles, per-turn token usage, raw events, image attachments, search, live refresh; empty threads excluded; read-only source; [support boundaries](./docs/sources/jetbrains-air.md)                                                                                                                 |
-| **WorkBuddy**            | `~/.workbuddy`                                                                 | `projects/<workspace>/<session>.jsonl` event replay with messages, thinking, tools, AI titles, per-call token usage, image attachments from the `blobs/` content-addressed store, search, live refresh; empty placeholder sessions excluded; read-only source; [support boundaries](./docs/sources/workbuddy.md)                                                                                                  |
+| **CodeBuddy Code**       | `~/.codebuddy`                                                                 | Read-only project logs and terminal resume. [Scope](./docs/sources/codebuddy-qoder.md)                                                                                                                                                                                                                                                                                                                            |
+| **Qoder IDE / Desktop**  | `local.db` and `main.sqlite` under application data                            | Read-only local databases with a shared Qoder sidebar entry. [Scope](./docs/sources/codebuddy-qoder.md)                                                                                                                                                                                                                                                                                                           |
+| **Qoder CLI**            | `~/.qoder`, `~/.qoder-cn`                                                      | Separate global and CN logs with a shared sidebar entry and terminal resume. [Scope](./docs/sources/codebuddy-qoder.md)                                                                                                                                                                                                                                                                                           |
+| **WorkBuddy**            | `~/.workbuddy`, `~/.workbuddy-ai`                                              | `projects/<workspace>/<session>.jsonl` event replay with messages, thinking, tools, AI titles, per-call token usage, image attachments from the `blobs/` content-addressed store, search, live refresh; empty placeholder sessions excluded; read-only source; [support boundaries](./docs/sources/workbuddy.md)                                                                                                  |
 | **Antigravity**          | `~/.gemini/antigravity`, `~/.gemini/antigravity-cli`                           | Prefers streaming `brain/<id>/.system_generated/logs/transcript_full.jsonl` (falling back to `transcript.jsonl`) for messages, thinking, tools, and token usage, enriched with `conversation_summaries.db` titles, workspaces, and parent links; legacy sessions fall back to `conversations_fts`/`preview`; encrypted `.pb` files skipped; read-only source; [support boundaries](./docs/sources/antigravity.md) |
 
 JetBrains Air discovery includes existing `acp` directories under both local data and cache roots, including `~/Library/Caches/JetBrains/<product>/acp` on macOS and `~/.cache/JetBrains/<product>/acp` on Linux.
@@ -225,45 +228,56 @@ Supply all four rates in USD per million tokens, with each rate between 0 and 1,
 
 Set environment variables before starting the desktop app; they are read once at startup.
 
-| Variable                       | Purpose                                            | Default                                                                 |
-| ------------------------------ | -------------------------------------------------- | ----------------------------------------------------------------------- |
-| `CODEX_HOME`                   | Codex data root (single path)                      | `~/.codex`                                                              |
-| `CODEX_SESSIONS_DIR`           | Codex session roots (path list)                    | `$CODEX_HOME/sessions`                                                  |
-| `CODEX_ARCHIVED_SESSIONS_DIR`  | Archived Codex session roots (path list)           | `$CODEX_HOME/archived_sessions`                                         |
-| `CLAUDE_SESSIONS_DIR`          | Claude Code roots (path list)                      | `$CLAUDE_CONFIG_DIR` or `~/.claude`                                     |
-| `GEMINI_SESSIONS_DIR`          | Gemini CLI roots (path list)                       | `$GEMINI_CLI_HOME/.gemini` or `~/.gemini`                               |
-| `CLAUDE_COWORK_SESSIONS_DIR`   | Claude Cowork local task roots (path list)         | `local-agent-mode-sessions` under Claude Desktop data directories       |
-| `GROK_SESSIONS_DIR`            | Grok Build session roots (path list)               | `$GROK_HOME/sessions`                                                   |
-| `GROK_HOME`                    | Grok official data root (single path)              | `~/.grok`                                                               |
-| `PI_SESSIONS_DIR`              | Pi session roots (path list)                       | `~/.pi/agent/sessions`                                                  |
-| `PI_CODING_AGENT_SESSION_DIR`  | Pi's official session directory                    | —                                                                       |
-| `PI_CODING_AGENT_DIR`          | Pi's official data directory                       | `~/.pi/agent`                                                           |
-| `OMP_SESSIONS_DIR`             | Oh My Pi session roots (path list)                 | `~/.omp/agent/sessions`                                                 |
-| `OMP_AGENT_DIR`                | Oh My Pi data directory (single path)              | `~/.omp/agent`                                                          |
-| `KIMI_SESSIONS_DIR`            | Kimi Code CLI data roots (path list)               | `~/.kimi-code`, `~/.kimi`                                               |
-| `KIMI_CODE_HOME`               | Kimi Code CLI data root (single path)              | `~/.kimi-code`                                                          |
-| `KIMI_SHARE_DIR`               | Kimi Code CLI's official data directory            | `~/.kimi`                                                               |
-| `OPENCODE_DB`                  | OpenCode's official SQLite database path           | `~/.local/share/opencode/opencode.db`                                   |
-| `KILO_DB`                      | Kilo's SQLite database path                        | `~/.local/share/kilo/kilo.db`                                           |
-| `ZCODE_DB`                     | ZCode's official SQLite database path              | `~/.zcode/cli/db/db.sqlite`                                             |
-| `DEVIN_SESSIONS_DIR`           | Devin data roots (path list)                       | `Devin/User` and `~/.local/share/devin/cli`                             |
-| `COPILOT_SESSIONS_DIR`         | GitHub Copilot session roots (path list)           | `~/.copilot/session-state`                                              |
-| `HERMES_SESSIONS_DIR`          | Hermes Agent data roots (path list)                | `%LOCALAPPDATA%\hermes` (Windows) or `~/.hermes`                        |
-| `HERMES_HOME`                  | Hermes' official data root (single path)           | same as above                                                           |
-| `MINIMAX_CODE_SESSIONS_DIR`    | MiniMax Code roots or SQLite files (path list)     | `~/.minimax`                                                            |
-| `MINIMAX_DATA_DIR`             | MiniMax Code data root (single path)               | `~/.minimax`                                                            |
-| `MAVIS_DATA_DIR`               | Fallback for `MINIMAX_DATA_DIR`                    | unset                                                                   |
-| `MINIMAX_PROFILE`              | MiniMax Code profile override                      | `default`                                                               |
-| `VSCODE_COPILOT_SESSIONS_DIR`  | VS Code Copilot Chat data roots (path list)        | `Code/User` and `Code - Insiders/User` under the OS config dir          |
-| `DSH_SESSIONS_DIR`             | DeepSeek Harness data roots (path list)            | `$DSH_HOME` or `~/.dsh`                                                 |
-| `DSH_HOME`                     | DeepSeek Harness' official data root (single path) | `~/.dsh`                                                                |
-| `JETBRAINS_AIR_SESSIONS_DIR`   | JetBrains Air `acp` roots (path list)              | `JetBrains/<product>/acp` under the OS local data and cache directories |
-| `WORKBUDDY_SESSIONS_DIR`       | WorkBuddy data roots (path list)                   | `$WORKBUDDY_HOME` or `~/.workbuddy`                                     |
-| `WORKBUDDY_HOME`               | WorkBuddy's official data root (single path)       | `~/.workbuddy`                                                          |
-| `ANTIGRAVITY_SESSIONS_DIR`     | Antigravity data roots (path list)                 | `~/.gemini/antigravity`, `~/.gemini/antigravity-cli`                    |
-| `SESSION_VIEWER_CACHE_DIR`     | Rust SQLite index directory                        | Platform cache directory under `AllSessions`                            |
-| `SESSION_VIEWER_DISABLE_CACHE` | Set to `1` to disable persistent caching           | unset                                                                   |
-| `ALLSESSIONS_WORKSPACE_DB`     | AllSessions user-data SQLite path                  | Platform app-data directory                                             |
+| Variable                                    | Purpose                                               | Default                                                                 |
+| ------------------------------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------- |
+| `CODEX_HOME`                                | Codex data root (single path)                         | `~/.codex`                                                              |
+| `CODEX_SESSIONS_DIR`                        | Codex session roots (path list)                       | `$CODEX_HOME/sessions`                                                  |
+| `CODEX_ARCHIVED_SESSIONS_DIR`               | Archived Codex session roots (path list)              | `$CODEX_HOME/archived_sessions`                                         |
+| `CLAUDE_SESSIONS_DIR`                       | Claude Code roots (path list)                         | `$CLAUDE_CONFIG_DIR` or `~/.claude`                                     |
+| `GEMINI_SESSIONS_DIR`                       | Gemini CLI roots (path list)                          | `$GEMINI_CLI_HOME/.gemini` or `~/.gemini`                               |
+| `CLAUDE_COWORK_SESSIONS_DIR`                | Claude Cowork local task roots (path list)            | `local-agent-mode-sessions` under Claude Desktop data directories       |
+| `GROK_SESSIONS_DIR`                         | Grok Build session roots (path list)                  | `$GROK_HOME/sessions`                                                   |
+| `GROK_HOME`                                 | Grok official data root (single path)                 | `~/.grok`                                                               |
+| `PI_SESSIONS_DIR`                           | Pi session roots (path list)                          | `~/.pi/agent/sessions`                                                  |
+| `PI_CODING_AGENT_SESSION_DIR`               | Pi's official session directory                       | —                                                                       |
+| `PI_CODING_AGENT_DIR`                       | Pi's official data directory                          | `~/.pi/agent`                                                           |
+| `OMP_SESSIONS_DIR`                          | Oh My Pi session roots (path list)                    | `~/.omp/agent/sessions`                                                 |
+| `OMP_AGENT_DIR`                             | Oh My Pi data directory (single path)                 | `~/.omp/agent`                                                          |
+| `KIMI_SESSIONS_DIR`                         | Kimi Code CLI data roots (path list)                  | `~/.kimi-code`, `~/.kimi`                                               |
+| `KIMI_CODE_HOME`                            | Kimi Code CLI data root (single path)                 | `~/.kimi-code`                                                          |
+| `KIMI_SHARE_DIR`                            | Kimi Code CLI's official data directory               | `~/.kimi`                                                               |
+| `OPENCODE_DB`                               | OpenCode's official SQLite database path              | `~/.local/share/opencode/opencode.db`                                   |
+| `KILO_DB`                                   | Kilo's SQLite database path                           | `~/.local/share/kilo/kilo.db`                                           |
+| `ZCODE_SESSION_DB_PATH`, `ZCODE_SESSION_DB` | ZCode session database file                           | `~/.zcode/cli/db/db.sqlite`                                             |
+| `ZCODE_DB`                                  | Legacy fallback for ZCode                             | Relative to `~/.zcode/cli/`                                             |
+| `DEVIN_SESSIONS_DIR`                        | Devin data roots (path list)                          | `Devin/User` and `~/.local/share/devin/cli`                             |
+| `COPILOT_SESSIONS_DIR`                      | GitHub Copilot session roots (path list)              | `~/.copilot/session-state`                                              |
+| `HERMES_SESSIONS_DIR`                       | Hermes Agent data roots (path list)                   | `%LOCALAPPDATA%\hermes` (Windows) or `~/.hermes`                        |
+| `HERMES_HOME`                               | Hermes' official data root (single path)              | same as above                                                           |
+| `MINIMAX_CODE_SESSIONS_DIR`                 | MiniMax Code roots or SQLite files (path list)        | `~/.minimax`                                                            |
+| `MINIMAX_DATA_DIR`                          | MiniMax Code data root (single path)                  | `~/.minimax`                                                            |
+| `MAVIS_DATA_DIR`                            | Fallback for `MINIMAX_DATA_DIR`                       | unset                                                                   |
+| `MINIMAX_PROFILE`                           | MiniMax Code profile override                         | `default`                                                               |
+| `VSCODE_COPILOT_SESSIONS_DIR`               | VS Code Copilot Chat data roots (path list)           | `Code/User` and `Code - Insiders/User` under the OS config dir          |
+| `DSH_SESSIONS_DIR`                          | DeepSeek Harness data roots (path list)               | `$DSH_HOME` or `~/.dsh`                                                 |
+| `DSH_HOME`                                  | DeepSeek Harness' official data root (single path)    | `~/.dsh`                                                                |
+| `JETBRAINS_AIR_SESSIONS_DIR`                | JetBrains Air `acp` roots (path list)                 | `JetBrains/<product>/acp` under the OS local data and cache directories |
+| `WORKBUDDY_SESSIONS_DIR`                    | WorkBuddy data roots overriding single-path variables | `~/.workbuddy`, `~/.workbuddy-ai`                                       |
+| `WORKBUDDY_CONFIG_DIR`, `WORKBUDDY_HOME`    | Single WorkBuddy root, first takes precedence         | Both editions by default                                                |
+| `CODEBUDDY_SESSIONS_DIR`                    | CodeBuddy Code session roots                          | `~/.codebuddy`                                                          |
+| `CODEBUDDY_CONFIG_DIR`, `CODEBUDDY_HOME`    | CodeBuddy Code root in priority order                 | `~/.codebuddy`                                                          |
+| `QODER_SESSIONS_DIR`                        | Qoder CLI global session roots                        | `~/.qoder`                                                              |
+| `QODER_CONFIG_DIR`                          | Qoder CLI global root overriding the directory name   | `~/.qoder`                                                              |
+| `QODER_CONFIG_DIR_NAME`                     | Qoder CLI global directory name                       | `.qoder`                                                                |
+| `QODER_CLI_HOME`                            | Qoder CLI global parent directory                     | `~`                                                                     |
+| `QODERCN_SESSIONS_DIR`                      | Qoder CLI CN session roots                            | `~/.qoder-cn`                                                           |
+| `QODERCN_CONFIG_DIR`                        | Qoder CLI CN root overriding the directory name       | `~/.qoder-cn`                                                           |
+| `QODERCN_CONFIG_DIR_NAME`                   | Qoder CLI CN directory name                           | `.qoder-cn`                                                             |
+| `QODERCN_CLI_HOME`                          | Qoder CLI CN parent directory                         | `~`                                                                     |
+| `ANTIGRAVITY_SESSIONS_DIR`                  | Antigravity data roots (path list)                    | `~/.gemini/antigravity`, `~/.gemini/antigravity-cli`                    |
+| `SESSION_VIEWER_CACHE_DIR`                  | Rust SQLite index directory                           | Platform cache directory under `AllSessions`                            |
+| `SESSION_VIEWER_DISABLE_CACHE`              | Set to `1` to disable persistent caching              | unset                                                                   |
+| `ALLSESSIONS_WORKSPACE_DB`                  | AllSessions user-data SQLite path                     | Platform app-data directory                                             |
 
 The `*_SESSIONS_DIR` variables accept multiple paths separated by the OS path separator:
 
@@ -312,7 +326,7 @@ Choose **Decrypt archive** next to an encrypted backup, select a folder, and ent
 
 The Codex provider maintenance tool likewise only modifies Codex data after you enable maintenance mode and confirm execution.
 
-Claude Cowork, Grok Build, Pi, Oh My Pi, Kimi Code CLI, MiniMax Code, OpenCode, Kilo, ZCode, Cursor, Devin, GitHub Copilot, Hermes Agent, VS Code Copilot Chat, DeepSeek Harness, JetBrains Air, WorkBuddy, and Antigravity are currently read-only. Their sessions can be removed locally from AllSessions, but deleting the original records must be done in the corresponding agent.
+Claude Cowork, Grok Build, Pi, Oh My Pi, Kimi Code CLI, MiniMax Code, OpenCode, Kilo, ZCode, Cursor, Devin, GitHub Copilot, Hermes Agent, VS Code Copilot Chat, DeepSeek Harness, JetBrains Air, WorkBuddy, CodeBuddy Code, Qoder IDE, Qoder Desktop, Qoder CLI, and Antigravity are currently read-only. Their sessions can be removed locally from AllSessions, but deleting the original records must be done in the corresponding agent.
 
 Display names, favorites, tags, notes, saved filters, and local archive/removal state are AllSessions user data stored separately in `workspace.sqlite`. They never modify agent source records and are not cleared along with the rebuildable index cache.
 

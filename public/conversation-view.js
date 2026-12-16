@@ -36,24 +36,52 @@ const ROLE_LABEL_KEYS = {
   developer: "roleDeveloper",
 };
 
-// 复制反馈：短暂替换为 SVG check/cross 并着色，超时还原文案；不用文本字符当图标。
-function setCopyFeedback(button, outcome) {
-  if (button._copyTimer) clearTimeout(button._copyTimer);
-  const success = outcome === "success";
-  button.dataset.state = outcome;
-  button.replaceChildren(createCopyResultIcon(success));
-  button.title = t(success ? "copied" : "copyFailed");
-  button.setAttribute("aria-label", button.title);
-  button._copyTimer = setTimeout(() => {
+function createCopyButton(className, label, readText) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  let timer;
+  function reset() {
     delete button.dataset.state;
-    button.title = t("copyMessage");
-    button.removeAttribute("aria-label");
-    button.textContent = t("copy");
-  }, 1500);
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.replaceChildren();
+  }
+  reset();
+  button.addEventListener("click", async () => {
+    const text = readText();
+    let success = true;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      success = false;
+    }
+    clearTimeout(timer);
+    button.dataset.state = success ? "success" : "failed";
+    button.replaceChildren(createIcon(success ? "check" : "x", { size: 14 }));
+    button.title = t(success ? "copied" : "copyFailed");
+    button.setAttribute("aria-label", button.title);
+    timer = setTimeout(reset, 1500);
+  });
+  return button;
 }
 
-function createCopyResultIcon(success) {
-  return createIcon(success ? "check" : "x", { size: 12 });
+// 在缓存克隆后绑定按钮。工具栏文案用属性展示，避免混入正文检索和代码复制。
+function addCodeControls(container) {
+  for (const code of container.querySelectorAll("pre > code")) {
+    const pre = code.parentElement;
+    const frame = document.createElement("div");
+    frame.className = "message-code";
+    const toolbar = document.createElement("div");
+    toolbar.className = "message-code-bar";
+    toolbar.dataset.language =
+      code.className.replace(/^language-/, "") || t("codeBlock");
+    toolbar.append(
+      createCopyButton("code-copy-btn", t("copyCode"), () => code.textContent)
+    );
+    pre.replaceWith(frame);
+    frame.append(toolbar, pre);
+  }
 }
 
 function displayRoleLabel(role) {
@@ -383,6 +411,7 @@ export function createConversationView({
     content.className = "message-text markdown-body tool-result-text";
     content.id = `message-content-${result._origIdx + 1}`;
     renderMarkdown(content, displayMessageText(result));
+    addCodeControls(content);
     messageContents.push(content);
     if (!state.searchRegex) highlightMatches(content, state.detailQuery);
 
@@ -489,6 +518,8 @@ export function createConversationView({
         ? ".message-copy-btn"
         : null;
     if (!sameSession) {
+      const nav = elements.messageNavInlineList?.closest("details");
+      if (nav) nav.open = false;
       collapsedMessages.clear();
       renderedCards.clear();
       elements.conversationList.replaceChildren();
@@ -567,7 +598,7 @@ export function createConversationView({
       const conversational =
         message.role === "user" || message.role === "assistant";
       avatar.classList.toggle("hidden", !conversational);
-      avatar.textContent = conversational
+      card.querySelector(".message-initial").textContent = conversational
         ? message.role === "user"
           ? "U"
           : "A"
@@ -582,10 +613,20 @@ export function createConversationView({
         toolElement.textContent = t("systemContext");
         toolElement.classList.remove("hidden");
       } else if (message.tool_kind || message.tool_name) {
-        toolElement.textContent = [message.tool_kind, message.tool_name]
+        const toolLabel = [message.tool_kind, message.tool_name]
           .filter(Boolean)
           .join(" · ");
+        toolElement.title = toolLabel;
+        toolElement.textContent =
+          result && message.tool_name ? message.tool_name : toolLabel;
         toolElement.classList.remove("hidden");
+      }
+      if (message.role === "tool" && message.is_error === true) {
+        const error = document.createElement("span");
+        error.className = "tool-result-status";
+        error.dataset.state = "error";
+        error.textContent = t("toolResultError");
+        toolElement.after(error);
       }
       const messageTime = fragment.querySelector(".message-time");
       messageTime.textContent = formatListTimestamp(message.timestamp);
@@ -594,6 +635,7 @@ export function createConversationView({
       const messageContent = fragment.querySelector(".message-text");
       messageContent.id = `message-content-${message._origIdx + 1}`;
       renderMarkdown(messageContent, messageText);
+      addCodeControls(messageContent);
       const editBlock = message.file_edit
         ? renderFileEdit(t, message.file_edit)
         : null;
@@ -635,20 +677,14 @@ export function createConversationView({
         );
       });
 
-      const copyButton = document.createElement("button");
-      copyButton.type = "button";
-      copyButton.className = "message-copy-btn";
-      copyButton.title = t("copyMessage");
-      copyButton.textContent = t("copy");
-      const copyText = result
-        ? `${messageText}\n\n${displayMessageText(result)}`
-        : messageText;
-      copyButton.addEventListener("click", () => {
-        navigator.clipboard
-          .writeText(copyText)
-          .then(() => setCopyFeedback(copyButton, "success"))
-          .catch(() => setCopyFeedback(copyButton, "failed"));
-      });
+      const copyButton = createCopyButton(
+        "message-copy-btn",
+        t("copyMessage"),
+        () =>
+          result
+            ? `${messageText}\n\n${displayMessageText(result)}`
+            : messageText
+      );
       const header = fragment.querySelector(".message-card header");
       if (handoff?.isActive?.() && handoff?.isSelectable?.(message)) {
         header.append(createHandoffToggle(message));

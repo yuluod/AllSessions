@@ -512,7 +512,6 @@
   background: var(--accent-soft);
 }
 
-.settings-dialog,
 .settings-source-dialog,
 .delete-dialog,
 .update-dialog {
@@ -533,7 +532,6 @@
   overscroll-behavior-y: contain;
 }
 
-.settings-header,
 .delete-dialog-header,
 .settings-source-dialog .delete-dialog-header,
 .update-dialog-header {
@@ -543,7 +541,6 @@
   border-bottom: 1px solid var(--line);
 }
 
-.settings-dialog::backdrop,
 .delete-dialog::backdrop,
 .update-dialog::backdrop,
 .image-preview-dialog::backdrop {

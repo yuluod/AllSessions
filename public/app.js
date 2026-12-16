@@ -401,6 +401,20 @@ async function initialize() {
     });
   });
 
+  const filterToggle = document.querySelector("#session-filter-toggle");
+  if (filterToggle) {
+    const key = "allsessions_session_filters_expanded";
+    filterToggle.setAttribute(
+      "aria-expanded",
+      String(localStorage.getItem(key) === "1")
+    );
+    filterToggle.addEventListener("click", () => {
+      const expanded = filterToggle.getAttribute("aria-expanded") !== "true";
+      filterToggle.setAttribute("aria-expanded", String(expanded));
+      localStorage.setItem(key, expanded ? "1" : "0");
+    });
+  }
+
   elements.providerFilter?.addEventListener("change", async (event) => {
     state.filters.provider = event.target.value;
     syncUrl();
@@ -603,10 +617,14 @@ async function initialize() {
       });
     });
     tab.addEventListener("keydown", (event) => {
+      const columns = workspaceTabs.filter(
+        (item) => item.offsetTop === workspaceTabs[0].offsetTop
+      ).length;
       const nextIndex = resolveTabIndex(
         event.key,
         workspaceTabs.indexOf(tab),
-        workspaceTabs.length
+        workspaceTabs.length,
+        columns
       );
       if (nextIndex === null) return;
       event.preventDefault();

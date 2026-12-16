@@ -472,6 +472,10 @@ test("统计页使用紧凑概览层级展示真实事件、趋势和 Agent 分�
   assert.doesNotMatch(source, /stats\.by_source_kind/);
   assert.match(html, /id="agent-chart-body"/);
   assert.match(html, /class="stats-header"/);
+  assert.match(
+    await readProjectFile("public/styles/analytics.css"),
+    /\.stats-export-menu\s*\{[^}]*margin-left: auto/
+  );
   assert.match(html, /class="stats-surface"/);
   assert.match(html, /data-i18n="statsDashboardSummary"/);
   assert.match(html, /data-i18n="statsAgentDist"/);
@@ -546,7 +550,24 @@ test("统计页提供 Token 热力图与每日用量视图", async () => {
   assert.match(app, /tokenHeatmapBody: document\.querySelector/);
 });
 
-test("工具视图提供侧边栏导航并可切换各工具面板", async () => {
+test("导航、阅读和各工作区的布局不依赖当前主题", async () => {
+  for (const file of [
+    "reading-layout",
+    "analytics",
+    "maintenance",
+    "mcp",
+    "settings",
+  ]) {
+    const css = await readProjectFile(`public/styles/${file}.css`);
+    assert.doesNotMatch(css, /\[data-theme=/);
+  }
+  const layout = await readProjectFile("public/styles/reading-layout.css");
+  assert.match(layout, /@container rail [^{]+\{[^}]*flex-direction: column/);
+  const stats = await readProjectFile("public/styles/analytics.css");
+  assert.match(stats, /@container analytics [^{]+\{\s*\.stats-metrics/);
+});
+
+test("工具视图共用顶部导航并根据可用宽度调整各工具入口", async () => {
   const html = await readProjectFile("public/index.html");
   const styles = await readProjectFile("public/styles.css");
   const source = await readProjectFile("public/maintenance-view.js");
@@ -565,9 +586,13 @@ test("工具视图提供侧边栏导航并可切换各工具面板", async () =>
   assert.match(i18n, /toolsNavHint: "本地只读与维护工具"/);
   assert.match(
     styles,
-    /#tools-dashboard \{[\s\S]*?grid-template-columns: max-content minmax\(0, 1fr\)/
+    /#tools-dashboard \{[^}]*grid-template-columns: minmax\(0, 1fr\)/
   );
-  assert.match(styles, /\.tools-sidebar \{[\s\S]*?position: sticky/);
+  assert.match(styles, /\.tools-nav \{[^}]*grid-template-columns: repeat\(3,/);
+  assert.match(
+    styles,
+    /@container tools [^{]+\{\s*\.tools-nav \{[^}]*grid-template-columns: minmax\(0, 1fr\)/
+  );
   assert.match(styles, /\.tools-nav-item\.active/);
   assert.match(styles, /\.tools-panel\.active/);
   assert.match(source, /toolsNavItems/);
@@ -631,6 +656,8 @@ test("会话列表项使用卡片式堆叠信息层级", async () => {
   );
   assert.doesNotMatch(css, /\.session-row:hover \.session-select-control/);
   assert.match(css, /\.session-list\.is-selecting \.session-select-control/);
+  assert.match(css, /\.bulk-toolbar\s*\{[^}]*flex-wrap: wrap/);
+  assert.match(css, /\.bulk-actions\s*\{[^}]*flex-wrap: wrap/);
   assert.match(source, /classList\.toggle\("is-selecting", selecting\)/);
 });
 
@@ -802,6 +829,11 @@ test("详情页提供会话内搜索、工具消息开关和消息导航", async
   assert.match(html, /id="conversation-desc-toggle"/);
   assert.match(html, /data-i18n="conversationNewestFirst"/);
   assert.match(html, /id="message-nav-inline-list"/);
+  assert.match(html, /id="message-nav-inline"[^>]*data-popover/);
+  assert.match(
+    css,
+    /\.conversation-toolbar \.message-nav-inline,\s*\.conversation-toolbar \.reading-options\s*\{\s*position: static/
+  );
   assert.match(app, /createConversationView/);
   assert.match(
     app,
@@ -830,12 +862,23 @@ test("详情页提供会话内搜索、工具消息开关和消息导航", async
   assert.match(app, /classList\.toggle\("hidden", !available\)/);
 });
 
-test("详情筛选直接显示，导出和管理操作收进更多菜单", async () => {
+test("角色筛选直接显示，阅读开关和导出管理分别收纳", async () => {
   const html = await readProjectFile("public/index.html");
 
   assert.match(html, /<div class="conversation-display-options">/);
   assert.doesNotMatch(html, /<details class="conversation-display-options">/);
-  assert.doesNotMatch(html, /<summary data-i18n="displayOptions">/);
+  const options = html.match(
+    /<details\s+class="bar-menu reading-options"\s+data-popover\s*>[\s\S]*?<\/details>/
+  )?.[0];
+  assert.ok(options?.includes('data-i18n="displayOptions"'));
+  assert.ok(!options.includes('id="role-filter"'));
+  for (const id of [
+    "show-tools-toggle",
+    "show-context-toggle",
+    "conversation-desc-toggle",
+  ]) {
+    assert.ok(options.includes(`id="${id}"`));
+  }
   assert.match(html, /<details class="export-menu" data-popover>/);
   assert.match(html, /<summary\b[^>]*\bdata-i18n="moreActions"/);
   const moreMenu = html.match(
@@ -1436,7 +1479,11 @@ test("设置对话框使用四个顶部分类并在来源页或有草稿时显�
   assert.match(settingsCss, /\.settings-diagnostics-footer/);
   assert.match(
     settingsCss,
-    /\.settings-dialog\s*\{[\s\S]*width: min\(840px, calc\(100vw - 32px\)\);[\s\S]*height: min\(720px, 80dvh\)/
+    /\.settings-dialog\s*\{[\s\S]*width: min\(840px, calc\(100vw - 32px\)\);[\s\S]*height: min\(740px, 88dvh\)/
+  );
+  assert.match(
+    settingsCss,
+    /\.settings-theme-options\s*\{[^}]*grid-auto-rows: 1fr;/
   );
   assert.match(
     settingsCss,

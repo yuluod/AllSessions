@@ -476,12 +476,6 @@
   gap: 10px;
   padding: 8px 4px 10px;
 }
-.session-pane-heading h2 {
-  margin: 0;
-  font-family: var(--font-display);
-  font-size: 1.12rem;
-  font-weight: 720;
-}
 .session-pane-heading .session-total {
   color: var(--muted);
 }
@@ -510,6 +504,35 @@
   gap: 6px;
   padding: 0 3px 8px;
 }
+/* 只收起列表的可选字段，保留生效条件和统计页的共享控件。 */
+#session-filter-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding-inline: 10px;
+  border-radius: var(--radius);
+  font-size: 0.8rem;
+}
+
+#session-filter-toggle[aria-expanded="true"],
+.session-list-shell:has(#session-sort option[value="last_write"]:checked)
+  #session-filter-toggle {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  border-color: var(--line-accent);
+}
+
+.session-search:has(#session-filter-toggle[aria-expanded="false"])
+  + #session-filter-slot
+  :is(
+    .session-filter-fields,
+    .session-visibility-menu,
+    .session-query-controls:has(.active-filter-bar:empty)
+  ) {
+  display: none;
+}
+
 /* 列表面板内采用 3+2 满宽对齐网格，消除筛选控件参差换行。 */
 #session-filter-slot .session-query-controls {
   display: grid;
@@ -724,6 +747,20 @@
   position: relative;
   min-width: 0;
   min-height: 0;
+}
+
+.stats-header h2,
+.tools-sidebar-heading strong,
+.mcp-header h2,
+.settings-header h2,
+.session-pane-heading h2 {
+  margin: 0;
+  color: var(--text);
+  font-family: var(--font-display);
+  font-size: var(--page-title-size);
+  font-weight: 710;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
 }
 
 .app-layout[data-view="tools"] {
@@ -1057,10 +1094,11 @@ body.is-resizing {
 
 .bulk-toolbar {
   display: flex;
+  flex-wrap: wrap;
   min-width: 0;
   flex: 0 0 auto;
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
   min-height: 34px;
   padding-block: 2px 7px;
   color: var(--muted);
@@ -1075,21 +1113,21 @@ body.is-resizing {
 }
 
 .bulk-limit-hint {
-  flex: none;
-  white-space: nowrap;
+  margin-left: auto;
 }
 
 .bulk-actions {
   display: flex;
+  flex-wrap: wrap;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 max-content;
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
 }
 
 .bulk-actions select {
-  width: 66px;
+  width: auto;
   min-height: 30px;
   padding: 4px 6px;
   flex: 0 0 auto;
@@ -2129,13 +2167,20 @@ body.is-resizing {
 }
 
 .conversation-display-options {
-  flex: 1 1 auto;
-  min-width: 260px;
+  min-width: 0;
 }
 
 .export-menu .export-actions {
   display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-height: 55dvh;
+  overflow-y: auto;
   gap: 5px;
+}
+
+.export-actions > :not(button),
+.export-full-group > :not(button) {
+  grid-column: 1 / -1;
 }
 
 .export-redact-option {
@@ -2158,6 +2203,7 @@ body.is-resizing {
 .session-more-management,
 .export-full-group {
   display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px;
   margin-top: 6px;
   padding-top: 6px;
@@ -2427,7 +2473,33 @@ body.is-resizing {
 
 .conversation-toolbar .conversation-display-options {
   order: 2;
-  flex: 1 1 auto;
+  margin-left: auto;
+}
+
+/* 工具栏换行时，让菜单从最后一行下方展开。 */
+.conversation-toolbar .message-nav-inline,
+.conversation-toolbar .reading-options {
+  position: static;
+}
+
+.reading-options > summary {
+  min-height: 34px;
+}
+
+.reading-options .bar-menu-body {
+  left: auto;
+  right: 0;
+  min-width: min(210px, 75vw);
+  gap: 4px;
+}
+
+.reading-options:has(
+    input:not(:checked):not(#conversation-desc-toggle),
+    #conversation-desc-toggle:checked
+  )
+  > summary {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
 }
 
 .conversation-toolbar .conversation-display-options-body {
@@ -2602,8 +2674,18 @@ body.is-resizing {
 .message-nav-inline .message-nav-list {
   right: 0;
   left: auto;
-  width: min(320px, calc(100vw - 64px));
-  max-height: min(560px, 60dvh);
+  min-width: 0;
+  width: min(320px, 100%);
+  max-height: min(
+    360px,
+    45dvh,
+    max(
+      96px,
+      100dvh - var(--reading-toolbar-height, 140px) -
+        var(--reading-title-height, 48px) -
+        var(--mobile-bottom-space, var(--status-h)) - 16px
+    )
+  );
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 8px;
@@ -3123,7 +3205,8 @@ body.is-resizing {
   background: var(--warning-soft);
 }
 
-.message-copy-btn {
+.message-copy-btn,
+.code-copy-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -3138,12 +3221,21 @@ body.is-resizing {
   font-size: 0.6875rem;
 }
 
-.message-copy-btn[data-state="success"] {
+:is(.message-copy-btn, .code-copy-btn):not([data-state])::before {
+  content: "";
+  width: 15px;
+  height: 15px;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round'%3E%3Crect x='8' y='8' width='13' height='13' rx='2'/%3E%3Cpath d='M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+
+:is(.message-copy-btn, .code-copy-btn)[data-state="success"] {
   color: var(--success);
   border-color: color-mix(in srgb, var(--success) 45%, transparent);
 }
 
-.message-copy-btn[data-state="failed"] {
+:is(.message-copy-btn, .code-copy-btn)[data-state="failed"] {
   color: var(--danger);
   border-color: color-mix(in srgb, var(--danger) 45%, transparent);
 }
@@ -3382,7 +3474,7 @@ body.is-resizing {
   opacity: 0.56;
 }
 
-.message-copy-btn:hover {
+:is(.message-copy-btn, .code-copy-btn):hover:not([data-state]) {
   border-color: var(--line-accent);
   color: var(--accent-strong);
 }
@@ -3487,6 +3579,59 @@ body.is-resizing {
   font-size: 0.76rem;
   line-height: 1.55;
   white-space: pre;
+}
+
+.message-code {
+  margin: 0 0 0.8em;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-sunken);
+  overflow: hidden;
+}
+
+.message-code-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 4px 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font: 500 0.75rem var(--font-ui);
+}
+
+.message-code-bar::before {
+  content: attr(data-language);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.code-copy-btn {
+  flex: none;
+  gap: 5px;
+  background: transparent;
+  border-color: transparent;
+}
+
+.code-copy-btn::after {
+  content: attr(aria-label);
+}
+
+.message-code pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  padding: 12px 14px;
+  font-size: 0.825rem;
+  line-height: 1.65;
+}
+
+.message-code code {
+  font-family: inherit;
+}
+
+.message-card.collapsed .message-code-bar {
+  display: none;
 }
 
 .markdown-body :not(pre) > code {
@@ -4245,8 +4390,7 @@ body.is-resizing {
   padding: 10px 0 0;
 }
 
-.session-list-header,
-.bulk-toolbar {
+.session-list-header {
   padding-inline: 10px;
 }
 
@@ -4263,6 +4407,10 @@ body.is-resizing {
 
 .session-list > :nth-child(even of .session-row) .session-item {
   background: var(--session-row-alternate);
+}
+
+.session-list.is-selecting .session-item > .source-tree__dot {
+  display: none;
 }
 
 .session-item {
@@ -4286,7 +4434,8 @@ body.is-resizing {
 
 .session-list > .session-row .session-item.active {
   background: var(--accent-soft);
-  box-shadow: inset 3px 0 0 var(--accent);
+  box-shadow: none;
+  color: var(--accent-strong);
 }
 
 .session-row.is-selected .session-item {
@@ -4520,6 +4669,7 @@ body.is-resizing {
 }
 
 .status-bar {
+  container: status / inline-size;
   position: relative;
   bottom: auto;
   flex: 0 0 auto;
@@ -4666,6 +4816,19 @@ body.is-resizing {
 
 .status-bar__keys > span {
   white-space: nowrap;
+}
+
+/* 侧栏宽度可变，按状态栏实际空间收起快捷键文字，保留帮助入口。 */
+@container status (max-width: 78rem) {
+  .status-bar__keys > span {
+    display: none;
+  }
+}
+
+@container status (max-width: 52rem) {
+  .status-bar__filter > span {
+    display: none;
+  }
 }
 
 /* 「?」入口与文本快捷键并列，hover 时交给通用幽灵态。 */

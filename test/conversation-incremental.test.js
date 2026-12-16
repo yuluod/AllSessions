@@ -48,7 +48,9 @@ async function environment() {
       this.append(...nodes);
     }
     setAttribute() {}
-    addEventListener() {}
+    addEventListener(type, handler) {
+      this[type] = handler;
+    }
     focus() {
       document.activeElement = this;
     }
@@ -128,6 +130,8 @@ async function environment() {
     formatTimestamp: () => "",
     displayMessageText: (message) => message.text,
     renderMarkdown: () => parses++,
+    createIcon: () => new Node(),
+    clearTimeout,
     markdownToPlainText: (text) => text,
     highlightMatches() {},
     setMessageCardCollapsed() {},
@@ -146,6 +150,11 @@ async function environment() {
   const end = source.indexOf("\n  return {", start);
   assert.ok(start > 0 && end > start);
   const context = vm.createContext(globals);
+  const helpers = source.slice(
+    source.indexOf("function createCopyButton("),
+    source.indexOf("function displayRoleLabel(")
+  );
+  vm.runInContext(helpers, context);
   vm.runInContext(source.slice(start, end), context);
   return {
     context,
@@ -157,6 +166,59 @@ async function environment() {
     parses: () => parses,
   };
 }
+
+test("独立复制只取代码正文，失败有反馈且复原后仍为代码按钮", async () => {
+  const { context, Node } = await environment();
+  let reset, frame, copied;
+  context.setTimeout = (callback) => {
+    reset = callback;
+  };
+  context.navigator = {
+    clipboard: {
+      writeText: async (text) => {
+        copied = text;
+      },
+    },
+  };
+  const pre = new Node();
+  pre.replaceWith = (wrapper) => {
+    frame = wrapper;
+  };
+  const code = {
+    parentElement: pre,
+    className: "language-js",
+    textContent: "  a();\nb();",
+  };
+  context.addCodeControls({ querySelectorAll: () => [code] });
+  const bar = frame.children[0];
+  assert.equal(bar.dataset.language, "js");
+  const button = bar.children[0];
+  await button.click();
+  assert.equal(copied, code.textContent);
+  assert.equal(button.dataset.state, "success");
+  context.navigator.clipboard.writeText = async () => {
+    throw new Error("拒绝访问");
+  };
+  await button.click();
+  assert.equal(button.dataset.state, "failed");
+  reset();
+  assert.equal(button.title, "copyCode");
+  assert.equal(button.dataset.state, undefined);
+});
+
+test("切换会话关闭旧消息导航，同一会话刷新保留展开状态", async () => {
+  const { context, state } = await environment();
+  const nav = { open: false };
+  context.elements.messageNavInlineList = { closest: () => nav };
+  const messages = [{ _message_key: "a", role: "assistant", text: "正文" }];
+  await context.renderConversation(messages);
+  nav.open = true;
+  await context.renderConversation(messages);
+  assert.equal(nav.open, true);
+  state.currentDetail.summary._key = "next";
+  await context.renderConversation(messages);
+  assert.equal(nav.open, false);
+});
 
 test("真实消息渲染器在单条追加时复用已有卡片及其焦点", async () => {
   const env = await environment();

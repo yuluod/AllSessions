@@ -14,12 +14,15 @@ test("阅读工具区避开原标题，并在标题换行后更新吸附高度",
   const variables = new Map();
   const title = { offsetHeight: 32 };
   const toolbar = { offsetHeight: 95 };
+  let inlineNav = { open: true, offsetWidth: 96 };
   const panel = {
     scrollTop: 0,
     clientHeight: 400,
     scrollTo: (options) => (scrollOptions = options),
-    querySelector: (selector) =>
-      selector === "#detail-title" ? title : toolbar,
+    querySelector: (selector) => {
+      if (selector === "#message-nav-inline") return inlineNav;
+      return selector === "#detail-title" ? title : toolbar;
+    },
     classList: { toggle: (_name, value) => (reading = value) },
     addEventListener: (_name, listener) => (onScroll = listener),
     style: { setProperty: (name, value) => variables.set(name, value) },
@@ -38,7 +41,9 @@ test("阅读工具区避开原标题，并在标题换行后更新吸附高度",
       constructor(callback) {
         onResize = callback;
       }
-      observe() {}
+      observe(node) {
+        assert.ok(node);
+      }
     },
   };
   Object.assign(globalThis, replacements);
@@ -66,9 +71,17 @@ test("阅读工具区避开原标题，并在标题换行后更新吸附高度",
   assert.deepEqual(scrollOptions, { top: 0, behavior: "auto" });
   title.offsetHeight = 56;
   onResize();
+  assert.equal(inlineNav.open, true);
+  inlineNav.offsetWidth = 0;
+  onResize();
+  assert.equal(inlineNav.open, false);
   assert.equal(variables.get("--reading-title-height"), "64px");
   panel.scrollTop = 0;
   onScroll();
   assert.equal(reading, false);
   assert.equal(backTopHidden, true);
+  inlineNav = null;
+  initReadingToolbar();
+  onResize();
+  assert.equal(variables.get("--reading-title-height"), "64px");
 });

@@ -225,42 +225,18 @@
   .status-bar__keys > span:nth-child(3) {
     display: none;
   }
-
-  .stats-charts {
-    grid-template-columns: 1fr;
-  }
-
-  .chart-card + .chart-card {
-    border-top: 1px solid var(--line);
-    border-left: 0;
-  }
-
-  .stats-metrics {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-
-  .metric-card:nth-child(n) {
-    border-top: 0;
-    border-left: 1px solid var(--line);
-  }
-
-  .metric-card:nth-child(4n + 1) {
-    border-left: 0;
-  }
-
-  .metric-card:nth-child(n + 5) {
-    border-top: 1px solid var(--line);
-  }
 }
 
 @media (max-width: 760px) {
+  html {
+    --mobile-bottom-space: calc(var(--status-h) + 68px);
+    scroll-padding-bottom: var(--mobile-bottom-space);
+  }
+
   .page-shell {
     display: block;
     overflow: visible;
-    padding: 7px 7px 92px;
-  }
-
-  body[data-view="mcp"] .page-shell {
+    padding: 7px 7px var(--mobile-bottom-space);
     height: auto;
     min-height: 100dvh;
   }
@@ -368,20 +344,6 @@
     padding: 12px;
   }
 
-  #tools-dashboard {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .tools-sidebar {
-    position: static;
-  }
-
-  .tools-nav {
-    grid-auto-flow: column;
-    grid-auto-columns: minmax(148px, 1fr);
-    overflow-x: auto;
-  }
-
   .sidebar-left,
   .session-pane,
   .detail-shell {
@@ -453,42 +415,13 @@
     overflow-x: auto;
   }
 
-  .stats-metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .metric-card:nth-child(n) {
-    border-top: 0;
-    border-left: 1px solid var(--line);
-  }
-
-  .metric-card:nth-child(2n + 1) {
-    border-left: 0;
-  }
-
-  .metric-card:nth-child(n + 3) {
-    border-top: 1px solid var(--line);
-  }
-
-  .stats-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .stats-section + .stats-section,
-  .stats-section--cwd {
-    grid-column: auto;
-    border-top: 1px solid var(--line);
-    border-left: 0;
-  }
-
   .stats-header {
     align-items: flex-start;
-    flex-direction: column;
-    flex-wrap: nowrap;
-    gap: 5px;
+    row-gap: 12px;
   }
 
   .stats-range {
+    order: 1;
     width: 100%;
     justify-content: flex-start;
   }
@@ -554,20 +487,14 @@
     width: 100%;
   }
 
-  .stats-metrics,
   .migration-metrics,
   .migration-diagnostics {
     grid-template-columns: 1fr;
   }
 
-  .metric-card:nth-child(n),
   .migration-metric + .migration-metric {
     border-top: 1px solid var(--line);
     border-left: 0;
-  }
-
-  .metric-card:first-child {
-    border-top: 0;
   }
 
   .stats-bar-row {

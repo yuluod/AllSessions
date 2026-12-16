@@ -3,7 +3,9 @@ import { t } from "../i18n.js";
 import { syncPaneLayout } from "../pane-layout.js";
 import { roleCounts } from "../conversation-filter.js";
 import { modelUsage } from "../session-insights.js";
+import { sourceAgentForKind } from "../source-rail.js";
 import {
+  cwdParts,
   displaySessionTitle,
   formatCount,
   formatTimestamp,
@@ -118,19 +120,23 @@ function createTagIcon(icon) {
 }
 
 export function renderDetailTags(summary) {
+  elements.conversationList.dataset.sourceAgent = sourceAgentForKind(
+    sourceKindValue(summary)
+  );
   elements.detailTags.innerHTML = "";
   const workspace = sessionWorkspace(summary);
+  const provider = providerLabel(summary);
   const tags = [
     {
       text: displaySourceLabel(summary),
       cls: "tag-source",
       sourceKind: sourceKindValue(summary),
     },
-    { text: providerLabel(summary), cls: "tag-provider" },
+    { text: provider, cls: "tag-provider" },
     {
       text: modelUsage(summary.usage)
         .map((model) => model.name)
-        .filter(Boolean)
+        .filter((name) => name && name !== provider)
         .join(" · "),
       cls: "tag-model",
     },
@@ -181,7 +187,13 @@ export function renderDetailTags(summary) {
   if (summary.cwd) {
     const cwd = document.createElement("span");
     cwd.className = "detail-tag tag-cwd";
-    cwd.textContent = summary.cwd;
+    const compact = document.createElement("span");
+    compact.className = "cwd-project";
+    compact.textContent = cwdParts(summary.cwd).main;
+    const full = document.createElement("span");
+    full.className = "cwd-full";
+    full.textContent = summary.cwd;
+    cwd.append(compact, full);
     cwd.title = `${t("cwdLabel")}: ${summary.cwd}`;
     elements.detailTags.append(cwd);
   }
@@ -192,19 +204,26 @@ export function renderDetailTags(summary) {
     const idTag = document.createElement("button");
     idTag.type = "button";
     idTag.className = "detail-tag tag-session-id";
-    idTag.title = resumeCmd
-      ? `${resumeCmd}\n${t("copy")}`
-      : `${t("sessionId")}: ${summary.id}\n${t("copy")}`;
-    idTag.textContent = `ID: ${shortId}`;
-    idTag.addEventListener("click", () => {
-      const copyText = resumeCmd || summary.id;
-      navigator.clipboard.writeText(copyText).then(() => {
-        const orig = idTag.textContent;
-        idTag.textContent = t("copied");
-        setTimeout(() => {
-          idTag.textContent = orig;
-        }, 1500);
-      });
+    const copyText = resumeCmd || summary.id;
+    const action = t(resumeCmd ? "copyResumeCommand" : "copySessionId");
+    idTag.title = `${action}\n${copyText}`;
+    idTag.setAttribute("aria-label", `${action} · ${summary.id}`);
+    const label = `ID: ${shortId}`;
+    idTag.textContent = label;
+    let resetTimer;
+    idTag.addEventListener("click", async () => {
+      clearTimeout(resetTimer);
+      try {
+        await navigator.clipboard.writeText(copyText);
+      } catch (error) {
+        idTag.textContent = label;
+        showError(`${t("copyFailed")}: ${error.message || error}`);
+        return;
+      }
+      idTag.textContent = t("copied");
+      resetTimer = setTimeout(() => {
+        idTag.textContent = label;
+      }, 1500);
     });
     elements.detailTags.append(idTag);
   }

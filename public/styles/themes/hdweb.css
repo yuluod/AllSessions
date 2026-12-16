@@ -20,6 +20,7 @@
   --badge-radius: 0px;
   --control-padding-inline: 10px;
   --control-border: color-mix(in srgb, var(--text) 32%, var(--surface));
+  --quiet-control-border: var(--control-border);
   --control-background: var(--surface);
   --control-hover-background: var(--surface-sunken);
   --control-hover-color: var(--text);

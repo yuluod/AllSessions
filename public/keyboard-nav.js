@@ -7,9 +7,18 @@ export const EDITABLE_SHORTCUT_SELECTOR =
 const VIEW_SHORTCUTS = { 1: "list", 2: "stats", 3: "tools" };
 
 /** 侧边栏 Tab 的方向键导航；不相关按键返回 null。 */
-export function resolveTabIndex(key, currentIndex, length) {
+export function resolveTabIndex(key, currentIndex, length, columns = length) {
   if (length <= 0) return null;
   switch (key) {
+    case "ArrowDown":
+    case "ArrowUp": {
+      if (columns <= 0 || columns >= length) return null;
+      const first = currentIndex % columns;
+      const last = first + Math.floor((length - 1 - first) / columns) * columns;
+      if (key === "ArrowDown")
+        return currentIndex === last ? first : currentIndex + columns;
+      return currentIndex === first ? last : currentIndex - columns;
+    }
     case "ArrowRight":
       return (currentIndex + 1) % length;
     case "ArrowLeft":

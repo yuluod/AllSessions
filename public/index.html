@@ -710,13 +710,36 @@
                     >Ctrl K</kbd
                   >
                 </div>
+                <button
+                  id="session-filter-toggle"
+                  class="ghost-button"
+                  type="button"
+                  aria-expanded="false"
+                  aria-controls="session-filter-fields list-filter-menu"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    width="16"
+                    height="16"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M3 7h4m4 0h10M3 17h10m4 0h4" />
+                    <circle cx="9" cy="7" r="2" />
+                    <circle cx="15" cy="17" r="2" />
+                  </svg>
+                  <span data-i18n="filterOptions">筛选</span>
+                </button>
               </div>
               <div id="session-filter-slot">
                 <div
                   id="session-query-controls"
                   class="session-query-controls control-group--compact"
                 >
-                  <div class="session-filter-fields">
+                  <div id="session-filter-fields" class="session-filter-fields">
                     <label class="session-filter-field">
                       <span data-i18n="date">日期</span>
                       <select id="date-filter">
@@ -1469,6 +1492,7 @@
                         <details
                           id="message-nav-inline"
                           class="bar-menu message-nav-inline"
+                          data-popover
                         >
                           <summary>
                             <svg
@@ -1536,35 +1560,45 @@
                               指令
                             </button>
                           </div>
-                          <label class="tool-toggle-label">
-                            <input
-                              id="show-tools-toggle"
-                              type="checkbox"
-                              checked
-                            />
-                            <span data-i18n="conversationTools"
-                              >显示工具调用</span
-                            >
-                          </label>
-                          <label class="tool-toggle-label">
-                            <input
-                              id="show-context-toggle"
-                              type="checkbox"
-                              checked
-                            />
-                            <span data-i18n="conversationContext"
-                              >显示系统上下文</span
-                            >
-                          </label>
-                          <label class="tool-toggle-label">
-                            <input
-                              id="conversation-desc-toggle"
-                              type="checkbox"
-                            />
-                            <span data-i18n="conversationNewestFirst"
-                              >按时间倒序</span
-                            >
-                          </label>
+                          <details
+                            class="bar-menu reading-options"
+                            data-popover
+                          >
+                            <summary data-i18n="displayOptions">
+                              显示选项
+                            </summary>
+                            <div class="bar-menu-body">
+                              <label class="tool-toggle-label">
+                                <input
+                                  id="show-tools-toggle"
+                                  type="checkbox"
+                                  checked
+                                />
+                                <span data-i18n="conversationTools"
+                                  >显示工具调用</span
+                                >
+                              </label>
+                              <label class="tool-toggle-label">
+                                <input
+                                  id="show-context-toggle"
+                                  type="checkbox"
+                                  checked
+                                />
+                                <span data-i18n="conversationContext"
+                                  >显示系统上下文</span
+                                >
+                              </label>
+                              <label class="tool-toggle-label">
+                                <input
+                                  id="conversation-desc-toggle"
+                                  type="checkbox"
+                                />
+                                <span data-i18n="conversationNewestFirst"
+                                  >按时间倒序</span
+                                >
+                              </label>
+                            </div>
+                          </details>
                         </div>
                       </div>
                     </div>
@@ -2122,6 +2156,18 @@
                     data-tools-target="#codex-archive-tool-card"
                     aria-current="true"
                   >
+                    <svg
+                      aria-hidden="true"
+                      viewBox="0 0 24 24"
+                      width="20"
+                      height="20"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.75"
+                      stroke-linejoin="round"
+                    >
+                      <path d="M3 4h18v4H3zM5 8v12h14V8m-10 4h6" />
+                    </svg>
                     <span data-i18n="codexArchiveViewer">Codex 归档查看</span>
                   </button>
                   <button
@@ -2129,6 +2175,19 @@
                     type="button"
                     data-tools-target="#codex-rollback-tool-card"
                   >
+                    <svg
+                      aria-hidden="true"
+                      viewBox="0 0 24 24"
+                      width="20"
+                      height="20"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.75"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <path d="M3 5v5h5M3.5 10a8.5 8.5 0 1 1 1 6M12 8v5l3 2" />
+                    </svg>
                     <span data-i18n="codexRollbackTitle">Codex 修复回滚</span>
                   </button>
                   <button
@@ -2136,6 +2195,19 @@
                     type="button"
                     data-tools-target="#codex-migration-card"
                   >
+                    <svg
+                      aria-hidden="true"
+                      viewBox="0 0 24 24"
+                      width="20"
+                      height="20"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.75"
+                      stroke-linejoin="round"
+                    >
+                      <path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z" />
+                      <circle cx="12" cy="12" r="3" />
+                    </svg>
                     <span data-i18n="codexProviderMigration"
                       >Codex Provider 可见性修复</span
                     >
@@ -4627,6 +4699,7 @@
             >
           </label>
           <button class="session-item" type="button">
+            <span class="source-tree__dot" aria-hidden="true"></span>
             <span class="session-title-cell">
               <strong class="session-title"></strong>
               <span class="session-preview"></span>
@@ -4659,7 +4732,10 @@
 
     <template id="conversation-item-template">
       <article class="message-card">
-        <span class="message-avatar hidden" aria-hidden="true"></span>
+        <span class="message-avatar hidden" aria-hidden="true">
+          <span class="message-initial"></span>
+          <span class="source-tree__dot"></span>
+        </span>
         <header>
           <button class="message-toggle" type="button" aria-expanded="false">
             <svg

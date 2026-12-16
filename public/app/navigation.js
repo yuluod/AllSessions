@@ -117,9 +117,11 @@ export async function activateWorkspaceView(
   if (panel === "mcp") {
     mcpView ??= createMcpView(document.querySelector("#mcp-page"), fetchJson);
     void mcpView.load();
-    if (viewChanged && window.matchMedia(MOBILE_LAYOUT_QUERY).matches) {
-      scrollToWorkspaceSection(document.querySelector(".mcp-dashboard"));
-    }
+  }
+  if (viewChanged && window.matchMedia(MOBILE_LAYOUT_QUERY).matches) {
+    document
+      .querySelector(`[data-view-panel="${panel}"]`)
+      ?.scrollIntoView({ block: "start", behavior: "instant" });
   }
   if (isList && refreshQuery) await refreshWorkspace(["query", "stats"]);
   else if (isList && state.sessionsDirty)

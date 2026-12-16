@@ -143,13 +143,17 @@ test("紧凑会话页为正文留空间，切换 MCP 页后来源栏宽度保持
     storage.set("allsessions_source_rail_collapsed", "false");
     window.innerWidth = 960;
     initPaneLayout();
-    assert.equal(values.get("--rail-w"), "390px");
+    const compactRail = values.get("--rail-w");
+    assert.equal(compactRail, "230px");
     assert.equal(values.has("--list-w"), false);
     layout.dataset.view = "mcp";
     syncPaneLayout();
-    // 列表页受正文预算压到 390px，切到 MCP 页不应突然弹回偏好 400px。
-    assert.equal(values.get("--rail-w"), "390px");
+    assert.equal(values.get("--rail-w"), compactRail);
     assert.equal(values.has("--list-w"), false);
+    layout.dataset.view = "list";
+    window.innerWidth = 1440;
+    syncPaneLayout();
+    assert.equal(values.get("--rail-w"), "400px");
     window.innerWidth = 760;
     syncPaneLayout();
     assert.equal(values.has("--rail-w"), false);

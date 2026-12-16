@@ -178,6 +178,11 @@ function renderProjectNav() {
   const visibleProjects = state.showAllProjects
     ? entries
     : entries.slice(0, PROJECT_PREVIEW_LIMIT);
+  const nameCounts = new Map();
+  for (const { project } of entries) {
+    const name = project.name || project.path;
+    nameCounts.set(name, (nameCounts.get(name) || 0) + 1);
+  }
   visibleProjects.forEach(({ project, count }) => {
     const button = document.createElement("button");
     button.className = "project-item";
@@ -200,7 +205,15 @@ function renderProjectNav() {
 
     const pathEl = document.createElement("span");
     pathEl.className = "project-path";
-    pathEl.textContent = project.path;
+    if (nameCounts.get(name.textContent) > 1) {
+      pathEl.classList.add("is-ambiguous");
+      const path = document.createElement("bdi");
+      path.dir = "ltr";
+      path.textContent = project.path;
+      pathEl.append(path);
+    } else {
+      pathEl.textContent = project.path;
+    }
 
     button.append(name, meta, pathEl);
     button.addEventListener("click", () => {

@@ -1,6 +1,7 @@
 // 会话列表:分组渲染、增量追加、选中联动与批量选择工具栏。
 import { t } from "../i18n.js";
 import { highlightMatches } from "../search-view.js";
+import { sourceAgentForKind } from "../source-rail.js";
 import {
   cwdParts,
   displaySessionTitle,
@@ -272,6 +273,7 @@ function appendSessionItems(sessions) {
     const sourceKind = sourceKindValue(session);
     row.dataset.sourceKind = sourceKind;
     button.dataset.sourceKind = sourceKind;
+    button.dataset.sourceAgent = sourceAgentForKind(sourceKind);
     button.dataset.sessionKey = session._key;
     const checkbox = fragment.querySelector(".session-select-checkbox");
     checkbox.checked = state.selectedSessionKeys.has(session._key);

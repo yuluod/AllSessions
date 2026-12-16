@@ -222,7 +222,7 @@ export function renderMarkdown(container, markdown) {
       const pre = document.createElement("pre");
       const code = document.createElement("code");
       if (fence[2])
-        code.className = `language-${fence[2].replace(/[^a-z0-9_-]/gi, "")}`;
+        code.className = `language-${fence[2].replace(/[^a-z0-9_+#-]/gi, "")}`;
       code.textContent = codeLines.join("\n");
       pre.append(code);
       fragment.append(pre);

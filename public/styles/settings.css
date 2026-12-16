@@ -13,11 +13,11 @@ html.settings-modal-open body {
 
 .settings-dialog {
   width: min(840px, calc(100vw - 32px));
-  height: min(720px, 80dvh);
+  height: min(740px, 88dvh);
   max-height: calc(100dvh - 32px);
   padding: 0;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: var(--radius-large);
   background: var(--surface);
   box-shadow: var(--shadow-raised);
 }
@@ -28,23 +28,17 @@ html.settings-modal-open body {
 }
 
 .settings-dialog::backdrop {
-  background: color-mix(in srgb, var(--bg) 68%, transparent);
+  background: rgb(13 25 40 / 30%);
+  backdrop-filter: blur(3px);
 }
 
 .settings-header {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--line);
-  background: var(--surface-subtle);
-}
-
-.settings-header h2 {
-  margin: 0;
-  font-size: 0.98rem;
-  font-weight: 750;
+  padding: 16px 20px 8px;
 }
 
 .settings-close-btn {
@@ -67,16 +61,18 @@ html.settings-modal-open body {
 
 .settings-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  background: var(--surface-sunken);
   flex: 1;
   min-height: 0;
-  padding: 16px;
+  padding: clamp(12px, 2vw, 20px);
   overflow-y: auto;
 }
 
 .settings-tabs {
   display: flex;
-  gap: 3px;
-  padding: 7px 12px;
+  gap: 5px;
+  padding: 4px 20px 14px;
   overflow-x: auto;
   border-bottom: 1px solid var(--line);
   background: var(--surface);
@@ -84,11 +80,12 @@ html.settings-modal-open body {
 
 .settings-tab {
   min-height: 30px;
-  padding: 4px 11px;
+  padding: 6px 14px;
+  cursor: pointer;
   border: 1px solid transparent;
   border-radius: var(--radius-small);
   color: var(--muted);
-  font-size: 0.76rem;
+  font-size: 0.83rem;
   font-weight: 650;
   white-space: nowrap;
   background: transparent;
@@ -152,9 +149,9 @@ html.settings-modal-open body {
 /* 常规页分组卡片：外观与通用行为同构，视觉节奏一致。 */
 .settings-appearance {
   display: grid;
-  gap: 9px;
+  gap: 16px;
   margin-bottom: 12px;
-  padding: 12px 14px;
+  padding: 16px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: var(--surface);
@@ -175,19 +172,43 @@ html.settings-modal-open body {
 }
 
 .settings-appearance-heading h4 {
-  font-size: 0.86rem;
+  font-size: 0.96rem;
   font-weight: 750;
 }
 
 .settings-appearance-heading p {
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
 }
 
 .settings-appearance-fieldset {
   min-width: 0;
+  margin: 0;
   padding: 0;
   border: 0;
+}
+
+@media (min-width: 740px) {
+  .settings-appearance {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+  }
+
+  .settings-appearance > :not(:has(.settings-scheme-options)) {
+    grid-column: 1 / -1;
+  }
+}
+
+.settings-appearance .settings-scheme-options {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.settings-scheme-options label {
+  flex: 1 0 auto;
+}
+
+.settings-scheme-options label span {
+  width: 100%;
 }
 
 .settings-appearance-fieldset legend {
@@ -200,14 +221,23 @@ html.settings-modal-open body {
 .settings-density-hint {
   margin: 6px 0 0;
   color: var(--muted);
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   line-height: 1.5;
 }
 
 .settings-theme-options {
+  /* 在预览主题覆盖变量前保存当前界面的控件样式。 */
+  --option-line: var(--line);
+  --option-hover: var(--line-strong);
+  --option-accent: var(--accent);
+  --option-selected: var(--accent-soft);
+  --option-text: var(--text);
+  --option-radius: var(--radius-small);
+  --option-font: var(--font-ui);
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 7px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-auto-rows: 1fr;
+  gap: 8px;
 }
 
 .settings-theme-option {
@@ -215,33 +245,34 @@ html.settings-modal-open body {
   cursor: pointer;
 }
 
-.settings-theme-option[data-preview-theme] .settings-theme-card {
+.settings-theme-card {
   display: grid;
-  gap: 7px;
-  min-height: 66px;
-  padding: 7px;
-  border: var(--preview-line-width) solid var(--line);
-  border-radius: var(--radius-small);
-  color: var(--text-secondary);
-  background: var(--surface-raised);
-  font-family: var(--font-ui);
+  grid-template-columns: minmax(0, 38%) minmax(0, 1fr);
+  align-items: center;
+  height: 100%;
+  gap: 10px;
+  padding: 9px;
+  border: 1px solid var(--option-line);
+  border-radius: var(--option-radius);
+  color: var(--option-text);
+  font-family: var(--option-font);
   transition:
     border-color 140ms var(--ease-out),
     background-color 140ms var(--ease-out);
 }
 
 .settings-theme-option:hover .settings-theme-card {
-  border-color: var(--line-strong);
+  border-color: var(--option-hover);
 }
 
 .settings-theme-option input:checked + .settings-theme-card {
-  border-color: var(--line-accent);
-  color: var(--text);
-  background: var(--accent-soft);
+  border-color: var(--option-accent);
+  box-shadow: inset 0 0 0 1px var(--option-accent);
+  background: var(--option-selected);
 }
 
 .settings-theme-option input:focus-visible + .settings-theme-card {
-  outline: 2px solid var(--focus-ring);
+  outline: 2px solid var(--option-accent);
   outline-offset: 2px;
 }
 
@@ -303,14 +334,10 @@ html.settings-modal-open body {
 }
 
 .settings-theme-card strong {
-  display: -webkit-box;
-  overflow: hidden;
-  font-size: 0.6875rem;
-  font-weight: 700;
-  line-height: 1.25;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 
 .settings-general-row {
@@ -319,7 +346,7 @@ html.settings-modal-open body {
   align-items: center;
   gap: 16px;
   min-height: 54px;
-  padding: 10px 12px;
+  padding: 13px 16px;
 }
 
 .settings-general-row + .settings-general-row {
@@ -357,7 +384,7 @@ html.settings-modal-open body {
 
 .settings-general-copy > span {
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
 }
 
 .settings-hint {
@@ -396,12 +423,10 @@ html.settings-modal-open body {
   gap: 10px;
   min-height: 38px;
   margin-bottom: 8px;
-  padding: 8px 11px;
-  border: 1px solid var(--line);
   border-radius: var(--radius-small);
   color: var(--muted);
   font-size: 0.72rem;
-  background: var(--surface-subtle);
+  flex-wrap: wrap;
 }
 
 .settings-source-overview strong {
@@ -447,7 +472,8 @@ html.settings-modal-open body {
 }
 
 .settings-source-card:hover {
-  border-color: var(--line-strong);
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .settings-source-card-meta {
@@ -1132,6 +1158,20 @@ html.settings-modal-open body {
   cursor: default;
 }
 
+@media (max-width: 739px) {
+  .settings-theme-options {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 510px) {
+  .settings-theme-card {
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    gap: 6px;
+  }
+}
+
 @media (max-width: 640px) {
   .settings-toggle span {
     display: none;
@@ -1155,10 +1195,6 @@ html.settings-modal-open body {
     width: 100%;
   }
 
-  .settings-theme-options {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .settings-dialog {
     width: calc(100vw - 16px);
     height: calc(100dvh - 16px);
@@ -1171,12 +1207,19 @@ html.settings-modal-open body {
   }
 
   .settings-tabs {
+    flex-wrap: wrap;
     padding-inline: 8px;
   }
 
   .settings-tab {
     flex: 1 0 auto;
     padding-inline: 9px;
+  }
+
+  @media (max-width: 460px) {
+    .settings-tab {
+      flex-basis: 40%;
+    }
   }
 
   .settings-body {
@@ -1223,7 +1266,7 @@ html.settings-modal-open body {
 /* 应用图标选择：卡片带预览图，交互对齐主题选择卡（hover/选中/焦点）。 */
 .settings-icon-options {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 96px));
+  grid-template-columns: repeat(2, minmax(0, 116px));
   gap: 7px;
 }
 
@@ -1233,10 +1276,10 @@ html.settings-modal-open body {
 }
 
 .settings-icon-card {
-  display: grid;
-  justify-items: center;
-  gap: 6px;
-  padding: 9px 7px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius-small);
   color: var(--text-secondary);
@@ -1251,6 +1294,7 @@ html.settings-modal-open body {
 }
 
 .settings-icon-option input:checked + .settings-icon-card {
+  box-shadow: inset 0 0 0 1px var(--line-accent);
   border-color: var(--line-accent);
   color: var(--text);
   background: var(--accent-soft);
@@ -1262,13 +1306,13 @@ html.settings-modal-open body {
 }
 
 .settings-icon-card img {
-  width: 44px;
-  height: 44px;
+  width: 32px;
+  height: 32px;
   border-radius: calc(var(--radius-small) + 2px);
 }
 
 .settings-icon-card strong {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   font-weight: 700;
   line-height: 1.25;
 }
@@ -1276,5 +1320,5 @@ html.settings-modal-open body {
 .settings-icon-hint {
   margin: 7px 0 0;
   color: var(--muted);
-  font-size: 0.7rem;
+  font-size: 0.75rem;
 }

@@ -41,6 +41,15 @@ test("侧边栏 Tab 支持左右循环与 Home/End 跳转", () => {
   assert.equal(resolveTabIndex("ArrowRight", 0, 0), null);
 });
 
+test("侧栏上下键在同列循环，单行底栏保留默认滚动", () => {
+  assert.equal(resolveTabIndex("ArrowDown", 0, 4, 2), 2);
+  assert.equal(resolveTabIndex("ArrowUp", 1, 4, 2), 3);
+  assert.equal(resolveTabIndex("ArrowDown", 3, 4, 2), 1);
+  assert.equal(resolveTabIndex("ArrowDown", 0, 4, 1), 1);
+  assert.equal(resolveTabIndex("ArrowUp", 0, 4, 1), 3);
+  assert.equal(resolveTabIndex("ArrowDown", 0, 4, 4), null);
+});
+
 test("会话列表选择在两端循环，未选中时从头或尾开始", () => {
   assert.equal(wrapSelectionIndex(-1, 4, 1), 0);
   assert.equal(wrapSelectionIndex(-1, 4, -1), 3);

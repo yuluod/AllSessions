@@ -1,6 +1,7 @@
 export function initReadingToolbar() {
   const panel = document.querySelector("#detail-panel");
   const toolbar = panel.querySelector(".conversation-toolbar");
+  const inlineNav = panel.querySelector("#message-nav-inline");
   const title = panel.querySelector("#detail-title");
   const backTop = document.querySelector("#reading-back-top");
   function sync() {
@@ -28,7 +29,12 @@ export function initReadingToolbar() {
         : "smooth",
     });
   });
-  const observer = new ResizeObserver(sync);
+  const observer = new ResizeObserver(() => {
+    // 切到宽屏目录或离开阅读区时，清掉下拉菜单的展开状态。
+    if (inlineNav?.open && !inlineNav.offsetWidth) inlineNav.open = false;
+    sync();
+  });
+  if (inlineNav) observer.observe(inlineNav);
   observer.observe(toolbar);
   observer.observe(title);
   observer.observe(panel);

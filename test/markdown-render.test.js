@@ -81,6 +81,15 @@ test("Markdown 实际渲染会转义 HTML 并拒绝危险链接", () => {
   assert.match(html, /危险链接/);
 });
 
+test("代码块保留 C++、C# 语言名，同时过滤引号和标签符号", () => {
+  const container = new TestNode("div");
+  renderMarkdown(container, '```c++\na\n```\n```c#\nb\n```\n```js"><\nc\n```');
+  const html = serialize(container);
+  assert.match(html, /class="language-c\+\+"/);
+  assert.match(html, /class="language-c#"/);
+  assert.match(html, /class="language-js"/);
+});
+
 test.after(() => {
   globalThis.document = previousDocument;
 });

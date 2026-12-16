@@ -13,11 +13,13 @@
   /* 组件视觉参数；交互行为由共享组件负责。 */
   --control-height: 36px;
   --control-height-compact: 32px;
-  --control-weight: 600;
+  --control-weight: 550;
   --control-round: 999px;
   --badge-radius: 999px;
   --control-padding-inline: 12px;
-  --control-border: color-mix(in srgb, var(--text) 18%, var(--surface));
+  --control-border: color-mix(in srgb, var(--text) 13%, var(--surface));
+  --conversation-font-size: 0.9375rem;
+  --conversation-line-height: 1.75;
   --control-hover-background: var(--surface-sunken);
   --control-hover-color: var(--text);
   --field-background: var(--surface);
@@ -31,19 +33,20 @@
   --bg: #fafafa;
   --surface: #ffffff;
   --surface-raised: #ffffff;
-  --surface-sunken: #f0f5f4;
+  --surface-sunken: #f4f6f8;
   --stripe-a: #ffffff;
   --stripe-b: #ffffff;
   --line: #e5e7eb;
   --line-strong: #9ca3af;
   --line-accent: #0e7490;
-  --text: #0f1115;
+  --text: #19212c;
   --text-secondary: #374151;
   --muted: #5f6876;
   --text-inverse: #ffffff;
   --accent: #0e7490;
   --accent-strong: #155e75;
-  --accent-soft: #e3f3f5;
+  --accent-soft: #dff2f6;
+  --user-message-background: #edf6fa;
   --chart: #059669;
   --chart-strong: #047857;
   --chart-soft: #d1fae5;
@@ -80,7 +83,7 @@
   --bg: #101114;
   --surface: #17181c;
   --surface-raised: #1e2025;
-  --surface-sunken: #0c0d10;
+  --surface-sunken: #111317;
   --stripe-a: #17181c;
   --stripe-b: #17181c;
   --line: #2f323a;
@@ -92,7 +95,8 @@
   --text-inverse: #101114;
   --accent: #4cc0d1;
   --accent-strong: #7fd9e5;
-  --accent-soft: #143a42;
+  --accent-soft: #163942;
+  --user-message-background: #203038;
   --chart: #34d399;
   --chart-strong: #6ee7b7;
   --chart-soft: #14382c;
@@ -122,29 +126,4 @@
   --focus-ring: #7fd9e5;
   /* 深色轨道上的旋钮：纯白过刺，用暗色文本的近白色调。 */
   --switch-knob: #eceef2;
-}
-
-/* Standard 主题的交互层次：hover / 选中态带柔和 elevation。 */
-[data-theme="standard"] .session-item {
-  transition:
-    border-color 150ms var(--ease-out),
-    background-color 150ms var(--ease-out),
-    box-shadow 150ms var(--ease-out);
-}
-
-[data-theme="standard"] .session-item:hover {
-  box-shadow: var(--shadow-hover);
-}
-
-[data-theme="standard"] .session-item.active,
-[data-theme="standard"] .session-row.is-selected .session-item {
-  box-shadow: var(--shadow-hover);
-}
-
-[data-theme="standard"] .empty-state::before {
-  background: linear-gradient(
-    145deg,
-    var(--accent-soft),
-    var(--surface-subtle)
-  );
 }

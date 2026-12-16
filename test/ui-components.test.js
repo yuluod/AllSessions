@@ -76,6 +76,13 @@ function setup() {
   return { menus, events: rootEvents };
 }
 
+test("切换主题时关闭已展开的菜单", () => {
+  const { menus, events } = setup();
+  menus[0].open = true;
+  events["allsessions:themechange"]();
+  assert.equal(menus[0].open, false);
+});
+
 test("菜单操作打开弹窗前将返回焦点改为入口，普通按钮保持原焦点", () => {
   const {
     menus: [menu],

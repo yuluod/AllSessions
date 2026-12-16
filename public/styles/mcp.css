@@ -1,16 +1,16 @@
 /* MCP 服务视图：铺满工作区，顶部服务控制条 + 下方 Agent 左右双栏配置工作台 */
 .mcp-dashboard {
-  background: var(--bg);
+  background: var(--surface-sunken);
   container: mcp / inline-size;
 }
 
 .mcp-content {
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr);
-  gap: 14px;
+  gap: var(--page-gap);
   width: 100%;
   min-height: 100%;
-  padding: 18px 20px 22px;
+  padding: var(--page-inset);
 }
 
 .mcp-header {
@@ -23,10 +23,8 @@
 }
 
 .mcp-header-copy {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 12px;
+  display: grid;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -37,13 +35,8 @@
   margin: 0;
 }
 
-.mcp-header h2 {
-  color: var(--text);
-  font-family: var(--font-display);
-  font-size: 1.16rem;
-  font-weight: 760;
-  letter-spacing: -0.015em;
-  line-height: 1.25;
+.mcp-header .mcp-hint {
+  font-size: 0.8rem;
 }
 
 .mcp-hint {
@@ -97,7 +90,7 @@
   display: grid;
   overflow: hidden;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: var(--radius-large);
   background: var(--surface);
 }
 
@@ -169,6 +162,8 @@
 
 .mcp-range-group {
   display: grid;
+  min-width: 0;
+  max-width: 100%;
   gap: 6px;
   flex: 0 0 auto;
 }
@@ -257,7 +252,7 @@
   gap: 12px;
   padding: 11px 18px;
   border-bottom: 1px solid var(--line);
-  background: var(--surface-sunken);
+  background: var(--surface);
 }
 
 .mcp-card-header h3 {
@@ -269,6 +264,8 @@
 
 .mcp-agent-split {
   display: grid;
+  /* 批量操作栏隐藏后仍占满配置区剩余高度。 */
+  grid-row: 3;
   grid-template-columns: minmax(300px, 380px) minmax(0, 1fr);
   min-height: 0;
 }
@@ -620,8 +617,9 @@
 }
 
 @media (max-width: 760px) {
-  .mcp-content {
-    padding: 14px 14px 24px;
+  .mcp-range-group .mcp-segment {
+    flex: 1 0 auto;
+    padding-inline: 5px;
   }
 
   .mcp-server-bar,

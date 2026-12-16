@@ -14,6 +14,7 @@ export function bindPopoverMenus(root = document) {
       if (menu !== current) menu.open = false;
     }
   }
+  root.addEventListener("allsessions:themechange", () => closeOthers(null));
   for (const menu of menus) {
     menu.addEventListener("toggle", () => {
       if (menu.open) closeOthers(menu);

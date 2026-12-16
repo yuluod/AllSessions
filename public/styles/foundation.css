@@ -7,6 +7,9 @@
 }
 
 :root {
+  --page-inset: clamp(12px, 2vw, 28px);
+  --page-gap: 16px;
+  --page-title-size: 1.25rem;
   --control-height: 34px;
   --control-font-size: 0.8rem;
   --control-height-compact: 32px;

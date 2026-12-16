@@ -271,7 +271,16 @@
   .session-list
   > .session-row
   .session-item.active
-  :is(.session-time, .session-cwd-main, .session-cwd-path, .session-tertiary) {
+  :is(
+    .source-tree__dot,
+    .session-time,
+    .session-cwd-main,
+    .session-cwd-path,
+    .session-tertiary,
+    .session-provider,
+    .session-message-count,
+    .session-source-kind
+  ) {
   color: var(--text-inverse);
 }
 

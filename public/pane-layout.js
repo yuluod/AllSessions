@@ -4,6 +4,8 @@ const WIDTHS_KEY = "allsessions_pane_widths";
 // 沿用早期版本的存储键，升级后保留用户已有的收起偏好。
 const RAIL_COLLAPSED_KEY = "allsessions_source_rail_collapsed";
 const COMPACT_LAYOUT_QUERY = "(max-width: 1040px)";
+// 紧凑窗口为阅读工具栏、导出菜单及两侧留白预留整列宽度。
+const COMPACT_READING_WIDTH = 400;
 // 手机布局下来源栏变成整幅顶栏，收起没有意义，直接停用。
 const RAIL_COLLAPSE_DISABLED_QUERY = "(max-width: 760px)";
 const KEYBOARD_STEP = 24;
@@ -106,7 +108,10 @@ export function syncPaneLayout() {
     compact && listVisible
       ? Math.min(
           PANES.rail.max,
-          Math.max(PANES.rail.min, viewport - pixels("--list-w", 330) - 240)
+          Math.max(
+            PANES.rail.min,
+            viewport - pixels("--list-w", 330) - COMPACT_READING_WIDTH
+          )
         )
       : PANES.rail.max;
   let widths = {

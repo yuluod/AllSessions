@@ -16,6 +16,21 @@ Agent 名称旁的复选框显示当前范围的配置状态。勾选会添加�
 
 Antigravity CLI 支持从用户配置 `~/.gemini/config/mcp_config.json` 和项目配置 `.agents/mcp_config.json` 勾选或移除服务。ZCode 分别写入 `~/.zcode/cli/config.json` 和项目 `.zcode/config.json`。如果当前范围正在使用已有的 `.agents/mcp.json` 兼容配置，AllSessions 会沿用该文件，保留其他服务器。
 
+以下客户端使用 `mcpServers.allsessions`，传输类型为 `http`。表中列出默认路径，项目路径相对于所选目录。
+
+| 客户端                   | 用户配置                    | 项目配置          |
+| ------------------------ | --------------------------- | ----------------- |
+| CodeBuddy Code           | `~/.codebuddy/.mcp.json`    | `.mcp.json`       |
+| Qoder CLI、Qoder Desktop | `~/.qoder/settings.json`    | `.mcp.json`       |
+| Qoder CLI CN             | `~/.qoder-cn/settings.json` | `.mcp.json`       |
+| Qoder IDE                | `~/.qoder/mcp.json`         | `.qoder/mcp.json` |
+| WorkBuddy                | `~/.workbuddy/mcp.json`     | 仅用户级          |
+| WorkBuddy AI             | `~/.workbuddy-ai/mcp.json`  | 仅用户级          |
+
+CodeBuddy Code 优先使用已有的 `.mcp.json`，其次使用同目录的 `mcp.json`，用户级还会查找旧版 `~/.codebuddy.json`。其他客户端创建项目根目录的 `.mcp.json` 后，CodeBuddy 也会优先读取它。请留意共享提示，移除同一个条目会影响所有读取该文件的客户端。
+
+[Qoder CLI 的作用域说明](https://docs.qoder.com/cli/mcp-servers)还列出了本地私有项目配置。AllSessions 仅提供用户和共享项目两种范围。上述新增客户端依据公开发行包和合成文件验证，未实机连接。
+
 DeepSeek Harness 的全局勾选更新 `$DSH_HOME/cordis.patch.yml`，默认是 `~/.dsh/cordis.patch.yml`。该配置需要 `dsh-mcp-client` 插件。指定项目可使用下方的 `--patch` 示例。
 
 自动写入 JSON 配置时会重新排版并按键名排序。需要保留原有排版和键序时，可以复制页面提供的配置并手动合并。
@@ -90,11 +105,10 @@ DeepSeek Harness 的 Cordis overlay 示例，可保存为 `allsessions.cordis.ym
         url: http://127.0.0.1:41738/mcp
 ```
 
-| 其他会话来源  | 客户端接入情况                                                                                                       |
-| ------------- | -------------------------------------------------------------------------------------------------------------------- |
-| Codex 归档    | 与 Codex 共用客户端配置。                                                                                            |
-| Claude Cowork | 待验证 Cowork 模式能否连接本机地址。云端执行环境中的 `127.0.0.1` 指向云端进程所在机器。                              |
-| WorkBuddy     | 本机 5.12.3 安装包包含自定义 `mcpServers` 配置和内置 `stdio` 示例。可用下方桥接配置试接，HTTP 直连和实际调用待验证。 |
+| 其他会话来源  | 客户端接入情况                                                                          |
+| ------------- | --------------------------------------------------------------------------------------- |
+| Codex 归档    | 与 Codex 共用客户端配置。                                                               |
+| Claude Cowork | 待验证 Cowork 模式能否连接本机地址。云端执行环境中的 `127.0.0.1` 指向云端进程所在机器。 |
 
 仅支持 `stdio` 的本机客户端可以使用桥接。把构建产物的绝对路径设为启动命令，参数填 `--connect 41738`。桥接进程将请求发给已启动的 HTTP 服务，共用现有索引。服务暂时不可用时，当次调用会报错，服务恢复后可继续使用同一个桥接进程。例如，客户端使用 `mcpServers` 格式时：
 

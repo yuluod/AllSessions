@@ -47,3 +47,20 @@ test("当前项目已启用的 Agent 可操作，切换项目后重新判断", (
   );
   assert.deepEqual(selectableClients(clients, new Map()), clients.slice(0, 1));
 });
+
+test("MCP 客户端名称区分版本，图标沿用来源分组", async () => {
+  const { agentPresentation } = await import("../public/source-descriptors.js");
+  const { sourceAgentForKind } = await import("../public/source-rail.js");
+  for (const [agent, label, icon] of [
+    ["workbuddy", "WorkBuddy", "workbuddy"],
+    ["workbuddy_ai", "WorkBuddy AI", "workbuddy"],
+    ["codebuddy", "CodeBuddy Code", "codebuddy"],
+    ["qoder", "Qoder CLI", "qoder"],
+    ["qoder_cn", "Qoder CLI CN", "qoder"],
+    ["qoder_ide", "Qoder IDE", "qoder"],
+    ["qoder_desktop", "Qoder Desktop", "qoder"],
+  ]) {
+    assert.equal(agentPresentation(agent).label, label);
+    assert.equal(sourceAgentForKind(agent), icon);
+  }
+});

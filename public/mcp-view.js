@@ -133,7 +133,9 @@ export function createMcpView(root, request) {
     const automaticClients = automaticSelection(available);
     const groups = new Map();
     for (const client of automaticClients) {
-      const { file, group } = targetFor(client);
+      const { group, file: defaultFile } = targetFor(client);
+      const file =
+        configurations.get(client.agent)?.alternate?.file ?? defaultFile;
       if (!group) continue;
       const key = JSON.stringify([file, group]);
       if (!groups.has(key)) groups.set(key, { file, agents: [] });

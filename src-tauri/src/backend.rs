@@ -187,16 +187,7 @@ impl BackendState {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.diagnostics()["sources"]
-            .as_object()
-            .map(|sources| {
-                sources
-                    .iter()
-                    .filter(|(_, entry)| entry["available_roots"].as_u64().unwrap_or(0) > 0)
-                    .map(|(kind, _)| kind.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+        guard.available_mcp_sources()
     }
 
     pub fn check_updates_on_startup(&self) -> Result<bool, String> {

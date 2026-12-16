@@ -237,6 +237,38 @@ pub(super) fn catalog(url: &str) -> Result<Vec<Client>, String> {
             (NAME): { "command": application, "args": ["--mcp-connect", DEFAULT_HTTP_PORT.to_string()] }
         }
     });
+    let workbuddy = |agent, root: Option<PathBuf>| {
+        let mut targets: Vec<_> = root
+            .into_iter()
+            .map(|path| config(User, path.join("mcp.json"), http))
+            .collect();
+        targets.push(instruction(Manual, pretty(&bridge), "mcpWorkBuddyConfig"));
+        client(agent, targets)
+    };
+    let wb_override = env_path("WORKBUDDY_CONFIG_DIR");
+    let (wb_cn, wb_ai) = match wb_override {
+        Some(path) if path.ends_with(".workbuddy-ai") => (from_home(".workbuddy"), Some(path)),
+        other => (
+            other.or_else(|| from_home(".workbuddy")),
+            from_home(".workbuddy-ai"),
+        ),
+    };
+    let qoder_settings = |prefix| {
+        crate::sessions::qoder_data_home(home.as_deref(), prefix)
+            .0
+            .filter(|path| path.is_absolute())
+            .map(|path| path.join("settings.json"))
+    };
+    let qoder = qoder_settings("QODER");
+    let codebuddy = env_path("CODEBUDDY_CONFIG_DIR")
+        .or_else(|| env_path("CODEBUDDY_HOME"))
+        .or_else(|| from_home(".codebuddy"))
+        .map(|root| {
+            let legacy = env_path("CODEBUDDY_CONFIG_DIR")
+                .or_else(|| home.clone())
+                .map(|path| path.join(".codebuddy.json"));
+            codebuddy_user_file(&root, legacy)
+        });
     Ok(vec![
         file_client(
             "codex",
@@ -375,15 +407,33 @@ pub(super) fn catalog(url: &str) -> Result<Vec<Client>, String> {
                 "mcpAirConfig",
             )],
         ),
-        client(
-            "workbuddy",
-            vec![instruction(Manual, pretty(&bridge), "mcpWorkBuddyConfig")],
+        workbuddy("workbuddy", wb_cn),
+        workbuddy("workbuddy_ai", wb_ai),
+        file_client("codebuddy", codebuddy, ".mcp.json", http),
+        file_client("qoder", qoder.clone(), ".mcp.json", http),
+        file_client("qoder_cn", qoder_settings("QODERCN"), ".mcp.json", http),
+        file_client(
+            "qoder_ide",
+            from_home(".qoder/mcp.json"),
+            ".qoder/mcp.json",
+            http,
         ),
+        file_client("qoder_desktop", qoder, ".mcp.json", http),
         client(
             "claude_cowork",
             vec![instruction(Manual, String::new(), "mcpCoworkConfig")],
         ),
     ])
+}
+
+// 按 CodeBuddy 的读取顺序沿用已有配置，避免新文件遮蔽旧服务器。
+fn codebuddy_user_file(root: &Path, legacy: Option<PathBuf>) -> PathBuf {
+    let default = root.join(".mcp.json");
+    [default.clone(), root.join("mcp.json")]
+        .into_iter()
+        .chain(legacy)
+        .find(|path| !matches!(metadata(path), Ok(None)))
+        .unwrap_or(default)
 }
 
 fn pretty(value: &Value) -> String {
@@ -489,7 +539,17 @@ fn configure_target(
         return Err("已有 JSONC 配置，请在该文件中管理 MCP".into());
     }
     let mut format = format;
-    let alternate = if agent == "zcode"
+    let alternate = if agent == "codebuddy"
+        && let Some(root) = project
+        && metadata(&path)?.is_none()
+        && metadata(&root.join("mcp.json"))?.is_some()
+    {
+        path = root.join("mcp.json");
+        Some(AlternateConfig {
+            file: "mcp.json".into(),
+            snippet: format.snippet(url),
+        })
+    } else if agent == "zcode"
         && let Some(root) = project.or_else(|| path.ancestors().nth(3))
         && let Some(fallback) = zcode_fallback(&path, root, format.group())?
     {
@@ -744,6 +804,13 @@ mod tests {
         let clients = catalog(URL).unwrap();
         let samples = [
             ("claude", "mcpServers", "type", "http"),
+            ("codebuddy", "mcpServers", "type", "http"),
+            ("qoder", "mcpServers", "type", "http"),
+            ("qoder_cn", "mcpServers", "type", "http"),
+            ("qoder_ide", "mcpServers", "type", "http"),
+            ("qoder_desktop", "mcpServers", "type", "http"),
+            ("workbuddy", "mcpServers", "type", "http"),
+            ("workbuddy_ai", "mcpServers", "type", "http"),
             ("grok", "mcp_servers", "", ""),
             ("omp", "mcpServers", "type", "http"),
             ("kilo", "mcp", "type", "remote"),
@@ -809,6 +876,149 @@ mod tests {
             );
             assert_eq!(parse(&fs::read_to_string(&file).unwrap()), parse(&original));
         }
+    }
+
+    #[test]
+    fn qoder配置目录名与会话根和用户配置保持一致() {
+        const CHILD: &str = "ALLSESSIONS_QODER_TEST_HOME";
+        if let Some(base) = env::var_os(CHILD) {
+            let base = PathBuf::from(base);
+            let mut config = crate::sessions::codex_roots_config(&[]);
+            config.qoder = None;
+            config.qoder_cn = None;
+            let (roots, origins) = crate::sessions::root_lists(&config);
+            let clients = catalog(URL).unwrap();
+            let expected = if env::var_os("QODER_CONFIG_DIR").is_some() {
+                [base.join("explicit"), base.join(".qoder-cn")]
+            } else {
+                [base.join(".custom-global"), base.join("自定义目录")]
+            };
+            for (kind, paths, root) in [
+                ("qoder", roots.qoder, &expected[0]),
+                ("qoder_cn", roots.qoder_cn, &expected[1]),
+            ] {
+                assert_eq!(paths, std::slice::from_ref(root));
+                assert_eq!(origins[kind]["origin"], "env");
+                let client = clients.iter().find(|c| c.agent == kind).unwrap();
+                let target = client
+                    .targets
+                    .iter()
+                    .find(|target| target.scope == Scope::User)
+                    .unwrap();
+                assert_eq!(target.file, Some(root.join("settings.json")));
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for explicit in [false, true] {
+            let mut cmd = std::process::Command::new(env::current_exe().unwrap());
+            cmd.arg("--exact")
+                .arg("mcp_prototype::desktop::clients::tests::qoder配置目录名与会话根和用户配置保持一致")
+                .env(CHILD, dir.path());
+            for prefix in ["QODER", "QODERCN"] {
+                cmd.env_remove(format!("{prefix}_SESSIONS_DIR"))
+                    .env_remove(format!("{prefix}_CONFIG_DIR"))
+                    .env(format!("{prefix}_CLI_HOME"), dir.path());
+            }
+            cmd.env("QODER_CONFIG_DIR_NAME", ".custom-global").env(
+                "QODERCN_CONFIG_DIR_NAME",
+                if explicit {
+                    "../escape"
+                } else {
+                    "自定义目录"
+                },
+            );
+            if explicit {
+                cmd.env("QODER_CONFIG_DIR", dir.path().join("explicit"));
+            }
+            let output = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+        }
+    }
+
+    #[test]
+    fn qoder项目与命令行共享一次写入且独立于编辑器() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let clients = catalog(URL).unwrap();
+        let user_path = |agent: &str| {
+            clients
+                .iter()
+                .find(|c| c.agent == agent)
+                .unwrap()
+                .targets
+                .iter()
+                .find(|t| t.scope == Scope::User)
+                .unwrap()
+                .file
+                .as_deref()
+                .unwrap()
+        };
+        assert_eq!(user_path("qoder"), user_path("qoder_desktop"));
+        assert!(user_path("qoder_ide").ends_with(".qoder/mcp.json"));
+        for agent in ["workbuddy", "workbuddy_ai"] {
+            assert!(user_path(agent).ends_with("mcp.json"));
+            assert!(
+                configure(
+                    &json!({"scope":"project","agent":agent,"project":root,"enabled":true}),
+                    URL
+                )
+                .is_err()
+            );
+        }
+        for enabled in [true, false] {
+            let result = configure_batch(
+                &json!({"scope":"project","project":root,"enabled":enabled,
+                "agents":["qoder","qoder_cn","qoder_desktop","qoder_ide","codebuddy"]}),
+                URL,
+            )
+            .unwrap();
+            let rows = result["results"].as_array().unwrap();
+            assert_eq!(rows.len(), 5);
+            assert!(rows.iter().all(|row| row["enabled"] == enabled));
+            assert_eq!(rows.iter().filter(|row| row["changed"] == true).count(), 2);
+            for path in [".mcp.json", ".qoder/mcp.json"] {
+                let config: Value =
+                    serde_json::from_str(&fs::read_to_string(root.join(path)).unwrap()).unwrap();
+                assert_eq!(config["mcpServers"].get(NAME).is_some(), enabled);
+            }
+        }
+    }
+
+    #[test]
+    fn codebuddy沿用已有文件且不遮蔽原有服务器() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let legacy = root.join(".codebuddy.json");
+        let existing = root.join("mcp.json");
+        let preferred = root.join(".mcp.json");
+        let user = || codebuddy_user_file(root, Some(legacy.clone()));
+        assert_eq!(user(), preferred);
+        fs::write(&legacy, "{}").unwrap();
+        assert_eq!(user(), legacy);
+        let original = json!({"mcpServers":{"other":{"command":"fixture"}}});
+        fs::write(&existing, original.to_string()).unwrap();
+        assert_eq!(user(), existing);
+        for enabled in [true, false] {
+            let result = configure(
+                &json!({"scope":"project","project":root,"agent":"codebuddy","enabled":enabled}),
+                URL,
+            )
+            .unwrap();
+            assert_eq!(result["alternate"]["file"], "mcp.json");
+            assert_eq!(result["enabled"], enabled);
+            assert!(!preferred.exists());
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(existing).unwrap()).unwrap(),
+            original
+        );
+        fs::write(&preferred, "{}").unwrap();
+        assert_eq!(user(), preferred);
     }
 
     #[test]

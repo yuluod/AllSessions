@@ -62,7 +62,7 @@ const DICT = {
     mcpAirConfig:
       "在 JetBrains IDE 中打开 AI → Air → MCP Servers → Edit MCPs，将配置合并到 mcp.json。",
     mcpWorkBuddyConfig:
-      "可将配置合并到 WorkBuddy 的自定义 MCP 设置，试用本机 stdio 桥接。",
+      "WorkBuddy 仅支持用户级自动配置。需要 stdio 桥接时，可将以下内容合并到用户级 MCP 设置。",
     mcpCoworkConfig: "Cowork 能否连接本机 MCP 地址仍待验证。",
     mcpCommand: "接入命令",
     mcpConfig: "查看配置",
@@ -1089,7 +1089,7 @@ const DICT = {
     mcpAirConfig:
       "In your JetBrains IDE, open AI → Air → MCP Servers → Edit MCPs and merge this into mcp.json.",
     mcpWorkBuddyConfig:
-      "Merge this entry into WorkBuddy’s custom MCP settings to try the local stdio bridge.",
+      "Automatic setup for WorkBuddy is user-only. For a stdio bridge, merge this into your user MCP settings.",
     mcpCoworkConfig: "Local MCP connectivity in Cowork is still unverified.",
     mcpCommand: "Setup command",
     mcpConfig: "View configuration",

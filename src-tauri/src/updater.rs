@@ -549,10 +549,8 @@ mod tests {
         let server = std::thread::spawn(move || {
             let manifest =
                 r#"{"version":"1.1.0","url":"https://example.invalid/update","signature":"test"}"#;
-            // Windows 的 closesocket 在对端仍有未读数据或 FIN 悬置时会
-            // 发 RST 而非优雅 FIN，客户端会把整个请求判为失败（macOS/Linux
-            // 上同样时序是优雅关闭）。连接保持到桩线程结束再统一关闭，
-            // 让内核完成握手与数据送达。
+            // 将连接交还给测试线程，等客户端读完最后的 404 再关闭，
+            // 避免 Windows 提前重置连接，导致撤回确认被当成网络故障。
             let mut streams = Vec::new();
             for (status, body) in [
                 ("429 Too Many Requests", ""),
@@ -580,7 +578,7 @@ mod tests {
                 .unwrap();
                 streams.push(stream);
             }
-            drop(streams);
+            streams
         });
         let cached = Mutex::new(Some(("1.1.0", "test", vec![1u8])));
         let run = || {
@@ -603,7 +601,7 @@ mod tests {
         assert_eq!(cached.lock().unwrap().as_ref().unwrap().2, vec![1]);
         assert!(run().is_err());
         assert!(cached.into_inner().unwrap().is_none());
-        server.join().unwrap();
+        drop(server.join().unwrap());
     }
 
     fn updater_app(url: String) -> tauri::App<tauri::test::MockRuntime> {
@@ -652,8 +650,7 @@ mod tests {
                 "version": "1.1.0", "url": format!("{url}/package"), "signature": "test"
             })
             .to_string();
-            // 与上文相同：连接保持到桩线程结束，避免 Windows closesocket
-            // 在未读 FIN 悬置时回 RST。
+            // 同样保留连接，直到客户端完成最后一次重新检查。
             let mut streams = Vec::new();
             for request in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -673,7 +670,7 @@ mod tests {
                 }
                 streams.push(stream);
             }
-            drop(streams);
+            streams
         });
         let check_release = || {
             check(
@@ -689,7 +686,7 @@ mod tests {
         assert_eq!(received, 1);
         assert!(matches!(result, Err(Error::Reqwest(error)) if error.is_timeout()));
         assert!(block_on(check_release()).unwrap().is_some());
-        server.join().unwrap();
+        drop(server.join().unwrap());
     }
 
     #[test]

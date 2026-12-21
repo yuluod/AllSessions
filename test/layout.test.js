@@ -1372,7 +1372,7 @@ test("Codex 归档会话开关会进入 URL 并触发重新加载", async () => 
   assert.match(source, /params\.set\("show_codex_archived", "1"\)/);
   assert.match(
     source,
-    /elements\.showCodexArchivedToggle\.addEventListener\("change", async \(\) => \{[\s\S]*loadSessions\(\), loadStats\(\)/
+    /elements\.showCodexArchivedToggle\.addEventListener\("change", async \(\) => \{[^}]*await refreshWorkspace\(\["query", "stats", "facets"\]\)/
   );
 });
 
@@ -1406,7 +1406,7 @@ test("隐藏会话开关会进入 URL 并触发重新加载", async () => {
   assert.match(source, /session-hidden-reason/);
   assert.match(
     source,
-    /elements\.showHiddenToggle\.addEventListener\("change", async \(\) => \{[\s\S]*loadSessions\(\), loadStats\(\)/
+    /elements\.showHiddenToggle\.addEventListener\("change", async \(\) => \{[^}]*await refreshWorkspace\(\["query", "stats", "facets"\]\)/
   );
 });
 

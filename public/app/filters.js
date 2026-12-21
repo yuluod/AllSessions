@@ -1,7 +1,8 @@
 // 筛选与查询:筛选状态、URL 同步、查询串构造、活动筛选 chips 与项目导航。
 import { t } from "../i18n.js";
 import { projectNavEntries } from "../project-nav.js";
-import { cwdParts, fillSelect } from "../session-format.js";
+import { activeFilterEntries } from "./active-filters.js";
+import { fillSelect } from "../session-format.js";
 import {
   PAGE_LIMIT,
   hasSearchOptions,
@@ -14,10 +15,13 @@ import {
   sourceKindLabel,
   state,
 } from "./shared.js";
-import { loadSessions, refreshWorkspace } from "./data.js";
-import { activateWorkspaceView } from "./navigation.js";
 import { renderWorkspaceStatus } from "./status.js";
 import { createIcon } from "./icons.js";
+
+let filterActions;
+export function bindFilterActions(actions) {
+  filterActions = actions;
+}
 
 // ── URL 状态同步 ──────────────────────────────────────────────────────────────
 export function syncUrl() {
@@ -100,7 +104,7 @@ async function setSidebarFilter(key, value, { refreshUnchanged = false } = {}) {
     syncUrl();
   }
   if (state.activeView !== "list" && state.activeView !== "stats") {
-    await activateWorkspaceView("list", { refreshQuery });
+    await filterActions.activateWorkspaceView("list", { refreshQuery });
     if (
       state.activeView === "list" &&
       window.matchMedia(MOBILE_LAYOUT_QUERY).matches
@@ -108,7 +112,7 @@ async function setSidebarFilter(key, value, { refreshUnchanged = false } = {}) {
       scrollToWorkspaceSection(document.querySelector(".session-pane"));
     }
   } else if (refreshQuery) {
-    await refreshWorkspace(["query", "stats"]);
+    await filterActions.refreshWorkspace(["query", "stats"]);
   }
 }
 
@@ -118,7 +122,7 @@ export async function setActivityRange({ start = "", end = "" }) {
   state.filters.activity_to = end;
   syncFilterControls();
   syncUrl();
-  await refreshWorkspace(["query", "stats"]);
+  await filterActions.refreshWorkspace(["query", "stats"]);
 }
 // 组头提示优先取来源栏按钮的现有文案，避免依赖 facets 中可能缺失的来源显示名。
 function sourceFilterLabel(sourceKind) {
@@ -449,130 +453,10 @@ async function clearFilterChip(type) {
   syncUrl();
 
   if (type === "search") {
-    await loadSessions();
+    await filterActions.loadSessions();
   } else {
-    await refreshWorkspace(["query", "stats"]);
+    await filterActions.refreshWorkspace(["query", "stats"]);
   }
-}
-
-export function activeFilterEntries() {
-  const entries = [];
-  for (const [type, label] of [
-    ["searchRole", "searchRoleFilter"],
-    ["searchTool", "searchToolPlaceholder"],
-    ["searchFrom", "searchFromDate"],
-    ["searchTo", "searchToDate"],
-    ["searchRegex", "searchRegexToggle"],
-  ]) {
-    if (!state[type]) continue;
-    const roles = {
-      user: "searchRoleUser",
-      assistant: "searchRoleAssistant",
-      tool: "searchRoleTool",
-    };
-    entries.push({
-      type,
-      label: t(label),
-      value:
-        type === "searchRegex"
-          ? t("filterEnabled")
-          : type === "searchRole"
-            ? roles[state[type]]
-              ? t(roles[state[type]])
-              : state[type]
-            : state[type],
-    });
-  }
-  if (state.filters.activity_from || state.filters.activity_to) {
-    entries.push({
-      type: "activityRange",
-      label: t("statsRange"),
-      value: `${state.filters.activity_from || t("statsRangeAnyStart")} — ${state.filters.activity_to || t("statsRangeAnyEnd")}`,
-    });
-  }
-  for (const [type, label] of [
-    ["searchExactTool", "statsToolRanking"],
-    ["searchCommand", "statsCommandRanking"],
-  ]) {
-    if (state[type])
-      entries.push({ type, label: t(label), value: state[type] });
-  }
-  if (state.searchQuery) {
-    entries.push({
-      type: "search",
-      label: t("filterSearch"),
-      value: state.searchQuery,
-    });
-  }
-  if (state.filters.source_kind) {
-    entries.push({
-      type: "source_kind",
-      label: t("sourceKind"),
-      value: sourceKindLabel(state.filters.source_kind),
-    });
-  }
-  if (state.filters.provider) {
-    entries.push({
-      type: "provider",
-      label: t("provider"),
-      value: state.filters.provider,
-    });
-  }
-  if (state.filters.date) {
-    entries.push({ type: "date", label: t("date"), value: state.filters.date });
-  }
-  if (state.filters.cwd) {
-    const { main } = cwdParts(state.filters.cwd);
-    entries.push({
-      type: "cwd",
-      label: t("cwd"),
-      value: main,
-      title: state.filters.cwd,
-    });
-  }
-  if (state.filters.tag) {
-    entries.push({
-      type: "tag",
-      label: t("workspaceTagFilter"),
-      value: state.filters.tag,
-    });
-  }
-  if (state.showArchived) {
-    entries.push({
-      type: "showArchived",
-      label: t("showArchived"),
-      value: t("filterEnabled"),
-    });
-  }
-  if (state.showCodexArchived) {
-    entries.push({
-      type: "showCodexArchived",
-      label: t("showCodexArchived"),
-      value: t("filterEnabled"),
-    });
-  }
-  if (state.showHidden) {
-    entries.push({
-      type: "showHidden",
-      label: t("showHidden"),
-      value: t("filterEnabled"),
-    });
-  }
-  if (state.showRemoved) {
-    entries.push({
-      type: "showRemoved",
-      label: t("showRemoved"),
-      value: t("filterEnabled"),
-    });
-  }
-  if (state.favoriteOnly) {
-    entries.push({
-      type: "favorite",
-      label: t("favoriteOnly"),
-      value: t("filterEnabled"),
-    });
-  }
-  return entries;
 }
 
 // 筛选 chip 的关闭图标：与删除对话框同一 Phosphor X，避免文本字符随字体漂移。
@@ -581,18 +465,16 @@ function createCloseIcon() {
 }
 
 export function renderActiveFilters() {
+  const allEntries = activeFilterEntries();
+  renderWorkspaceStatus(allEntries);
   if (!elements.activeFilterBar) return;
-  renderWorkspaceStatus();
 
-  const entries = activeFilterEntries().filter(
+  const entries = allEntries.filter(
     (entry) =>
       entry.type !== "source_kind" &&
       (state.activeView !== "stats" || !entry.type.startsWith("search"))
   );
-  elements.resetFilters?.classList.toggle(
-    "hidden",
-    !activeFilterEntries().length
-  );
+  elements.resetFilters?.classList.toggle("hidden", !allEntries.length);
   elements.activeFilterBar.innerHTML = "";
   if (!entries.length) {
     return;

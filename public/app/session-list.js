@@ -27,23 +27,22 @@ import {
   state,
   visibleSessions,
 } from "./shared.js";
+import { activeFilterEntries } from "./active-filters.js";
 import {
-  activeFilterEntries,
   resetFilterState,
   syncFilterControls,
   renderActiveFilters,
   syncUrl,
 } from "./filters.js";
 import { setDetailLoading } from "./detail-view.js";
-import {
-  loadSessions,
-  loadStats,
-  loadMoreSessions,
-  loadSessionDetail,
-} from "./data.js";
 import { handoffController, settingsController } from "./controllers.js";
 import { createEmptyState } from "../ui-components.js";
 import { changeSessionSelection } from "../workspace-state.js";
+
+let listActions;
+export function bindSessionListActions(actions) {
+  listActions = actions;
+}
 
 function isBulkSelecting() {
   return state.bulkSelectionMode || state.selectedSessionKeys.size > 0;
@@ -180,7 +179,7 @@ export function renderSessionListFooter() {
       retry.className = "ghost-button";
       retry.textContent = t("retry");
       retry.addEventListener("click", async () => {
-        await loadSessions();
+        await listActions.loadSessions();
         (
           footer.querySelector("button") ||
           elements.sessionList.querySelector('[tabindex="0"]') ||
@@ -471,11 +470,12 @@ export function selectSession(
       setDetailLoading(true);
       detailDebounce = setTimeout(() => {
         detailDebounce = null;
-        if (state.selectedSessionKey === key) void loadSessionDetail(key);
+        if (state.selectedSessionKey === key)
+          void listActions.loadSessionDetail(key);
       }, 140);
     } else {
       detailDebounce = null;
-      void loadSessionDetail(key);
+      void listActions.loadSessionDetail(key);
     }
     syncSessionRovingTabindex();
   }
@@ -499,7 +499,7 @@ function renderLoadMoreButton() {
     const start = state.sessions.length;
     btn.textContent = t("loadingMore");
     btn.disabled = true;
-    const loaded = await loadMoreSessions();
+    const loaded = await listActions.loadMoreSessions();
     if (!loaded && btn.isConnected) {
       btn.textContent = t("shortcutLoadMore");
       btn.disabled = false;
@@ -576,7 +576,10 @@ export function renderSessionList() {
         resetFilterState();
         syncFilterControls();
         syncUrl();
-        await Promise.all([loadSessions(), loadStats()]);
+        await Promise.all([
+          listActions.loadSessions(),
+          listActions.loadStats(),
+        ]);
         elements.searchInput?.focus();
       });
       empty.append(action);

@@ -8,7 +8,7 @@ import {
   sourceDiagnosticCount,
   state,
 } from "./shared.js";
-import { activeFilterEntries } from "./filters.js";
+import { activeFilterEntries } from "./active-filters.js";
 
 function renderSourceRail() {
   const filterView =
@@ -96,7 +96,7 @@ function updateSourceRailMore() {
   more.querySelector(".more-count").textContent = String(hiddenCount);
 }
 
-export function renderWorkspaceStatus() {
+export function renderWorkspaceStatus(entries = activeFilterEntries()) {
   renderSourceRail();
 
   if (elements.statusHealthButton && elements.statusHealthText) {
@@ -168,7 +168,7 @@ export function renderWorkspaceStatus() {
   }
 
   if (elements.statusFilterText) {
-    const count = activeFilterEntries().filter(
+    const count = entries.filter(
       (entry) =>
         state.activeView !== "stats" || !entry.type.startsWith("search")
     ).length;

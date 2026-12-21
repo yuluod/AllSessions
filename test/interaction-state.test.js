@@ -79,6 +79,8 @@ test("加载更多后仅从分页按钮用键盘激活才选择新会话", async
         sessionListPagination: { replaceChildren() {}, append() {} },
         sessionList: { querySelector: () => row },
       },
+    });
+    app.bindSessionListActions({
       loadMoreSessions: async () => {
         state.sessions.push({ _key: "next" });
         document.activeElement = document.body;
@@ -156,8 +158,10 @@ test("工具和 MCP 页点击来源或项目返回会话列表，统计页按来
       },
     };
     const navigation = await loadModule("app/navigation.js", globals);
-    const filters = await loadModule("app/filters.js", {
-      ...globals,
+    const filters = await loadModule("app/filters.js", globals);
+    filters.bindFilterActions({
+      refreshWorkspace: globals.refreshWorkspace,
+      loadSessions: globals.loadSessions,
       activateWorkspaceView: navigation.activateWorkspaceView,
     });
     if (cwd) await filters.setCwdFilter(cwd);
@@ -715,6 +719,55 @@ test("查询失败保留旧结果、显示失败状态并禁止继续追加旧�
   assert.equal(requests, 1);
 });
 
+test("统计视图隐藏搜索标签时，状态栏与重置按钮仍使用完整筛选条件", async () => {
+  const entries = [{ type: "search" }, { type: "source_kind" }];
+  let reads = 0;
+  const bar = { innerHTML: "旧条件" };
+  const app = await loadModule("app/filters.js", {
+    state: { activeView: "stats" },
+    elements: {
+      activeFilterBar: bar,
+      resetFilters: {
+        classList: { toggle: (name, hidden) => assert.equal(hidden, false) },
+      },
+    },
+    activeFilterEntries() {
+      reads++;
+      return entries;
+    },
+    renderWorkspaceStatus: (filters) => assert.equal(filters, entries),
+  });
+  app.renderActiveFilters();
+  assert.equal(bar.innerHTML, "");
+  assert.equal(reads, 1);
+});
+
+test("统计排行、项目回顾和相关会话使用入口提供的导航回调", async () => {
+  let stats, related;
+  const app = await loadModule("app/data.js", {
+    state: { stats: {} },
+    elements: {},
+    createIndexProgressPoller: () => ({}),
+    document: { addEventListener() {} },
+    renderStats: (_, __, actions) => {
+      stats = actions;
+    },
+    renderStatsSessionList: (_, __, actions) => {
+      related = actions;
+    },
+  });
+  const calls = [];
+  app.bindStatsNavigation({
+    onSelectSession: (key) => calls.push(key),
+    onSelectRanking: (kind, value) => calls.push([kind, value]),
+  });
+  app.renderCurrentStats();
+  stats.onSelectRanking("tool", "shell");
+  stats.onSelectSession("review");
+  related.onSelectSession("related");
+  assert.deepEqual(calls, [["tool", "shell"], "review", "related"]);
+});
+
 test("清空关键词仍能看到所有保留的搜索条件", async () => {
   const state = {
     filters: {},
@@ -725,7 +778,10 @@ test("清空关键词仍能看到所有保留的搜索条件", async () => {
     searchTo: "2026-11-10",
     searchQuery: "",
   };
-  const app = await loadModule("app/filters.js", { state, t: (key) => key });
+  const app = await loadModule("app/active-filters.js", {
+    state,
+    t: (key) => key,
+  });
   assert.deepEqual(
     Array.from(app.activeFilterEntries(), (entry) => entry.type),
     ["searchRole", "searchTool", "searchFrom", "searchTo", "searchRegex"]

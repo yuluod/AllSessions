@@ -33,7 +33,6 @@ import {
   refreshWorkspace,
 } from "./data.js";
 import { selectSession } from "./session-list.js";
-import { renderWorkspaceStatus } from "./status.js";
 import { createMcpView } from "../mcp-view.js";
 import { syncPaneLayout } from "../pane-layout.js";
 
@@ -113,7 +112,6 @@ export async function activateWorkspaceView(
   else closeInspectorDrawer();
   codexRollbackDashboard?.classList.add("hidden");
   renderActiveFilters();
-  renderWorkspaceStatus();
   if (panel === "mcp") {
     mcpView ??= createMcpView(document.querySelector("#mcp-page"), fetchJson);
     void mcpView.load();

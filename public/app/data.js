@@ -66,7 +66,6 @@ import {
   updateTabs,
 } from "./detail-view.js";
 import { renderWorkspaceStatus } from "./status.js";
-import { openActivitySearch, openReviewSession } from "./navigation.js";
 
 export async function loadSessionDetail(
   id,
@@ -411,6 +410,11 @@ export async function loadMoreSessions() {
   }
 }
 
+let statsNavigation;
+export function bindStatsNavigation(actions) {
+  statsNavigation = actions;
+}
+
 export function renderCurrentStats() {
   if (!state.stats) return;
   renderStats(state.stats, elements, {
@@ -424,14 +428,8 @@ export function renderCurrentStats() {
         .catch((error) => showError(error.message)),
     onChangeRange: (range) =>
       setActivityRange(range).catch((error) => showError(error.message)),
-    onSelectSession: (key) => {
-      openReviewSession(key).catch((error) => showError(error.message));
-    },
-    onSelectRanking: (kind, value) => {
-      openActivitySearch(kind, value).catch((error) =>
-        showError(error.message)
-      );
-    },
+    onSelectSession: statsNavigation.onSelectSession,
+    onSelectRanking: statsNavigation.onSelectRanking,
   });
   renderRelatedSessions();
 }
@@ -446,8 +444,7 @@ function renderRelatedSessions() {
       error: state.statsSessionsError,
     },
     {
-      onSelectSession: (key) =>
-        openReviewSession(key).catch((error) => showError(error.message)),
+      onSelectSession: statsNavigation.onSelectSession,
       onSort: (sort) => {
         state.statsSessionsSort = sort;
         void loadStatsSessions();

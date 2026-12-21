@@ -36,6 +36,7 @@ import {
   visibleSessions,
 } from "./app/shared.js";
 import {
+  bindFilterActions,
   resetFilterState,
   restoreFromUrl,
   setSourceKindFilter,
@@ -46,6 +47,7 @@ import {
   updateFacetFilters,
 } from "./app/filters.js";
 import {
+  bindSessionListActions,
   renderSessionList,
   setSessionSelected,
   syncSessionWriteTimes,
@@ -89,9 +91,11 @@ import {
   updateSessionWorkspace,
 } from "./app/workspace.js";
 import {
+  bindStatsNavigation,
   indexProgressPoller,
   loadCapabilities,
   loadFacets,
+  loadMoreSessions,
   loadSessionDetail,
   loadSessions,
   loadStats,
@@ -111,6 +115,7 @@ import {
   closeTopDialogFromKeyboard,
   isEditableShortcutTarget,
   moveSessionSelection,
+  openActivitySearch,
   openFocusedSession,
   openReviewSession,
   refreshSessions,
@@ -125,9 +130,23 @@ import {
   updateController,
 } from "./app/controllers.js";
 
+// 在首次渲染前连接交互回调，视图无需反向导入数据和导航模块。
+bindFilterActions({ activateWorkspaceView, loadSessions, refreshWorkspace });
+bindSessionListActions({
+  loadSessions,
+  loadMoreSessions,
+  loadSessionDetail,
+  loadStats,
+});
+const onSelectSession = (key) =>
+  openReviewSession(key).catch((error) => showError(error.message));
+bindStatsNavigation({
+  onSelectSession,
+  onSelectRanking: (kind, value) =>
+    openActivitySearch(kind, value).catch((error) => showError(error.message)),
+});
 initializeControllers({
-  onSelectSession: (key) =>
-    openReviewSession(key).catch((error) => showError(error.message)),
+  onSelectSession,
   onRequestDelete: (message) => openDeleteDialog({ kind: "message", message }),
   onRestoreMessage: restoreRemovedMessage,
   onLanguageChanged: rerenderLocalizedContent,

@@ -1544,8 +1544,10 @@ test("设置视图通过专用接口读写配置并支持语言切换", async ()
   );
   assert.match(
     backend,
-    /\("POST", "\/api\/settings\/preferences"\)[\s\S]*config::parse_preferences/
+    /\("POST", "\/api\/settings\/preferences"\) => settings::preferences/
   );
+  const settings = await readProjectFile("src-tauri/src/backend/settings.rs");
+  assert.match(settings, /fn preferences[\s\S]*config::parse_preferences/);
   assert.match(source, /originKey[\s\S]*resolved\.origin/);
   assert.match(source, /t\(`settingsOrigin_\$\{source\.originKey\}`\)/);
   assert.match(source, /SOURCE_DESCRIPTORS as SOURCE_KINDS/);

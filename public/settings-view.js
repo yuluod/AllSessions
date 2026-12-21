@@ -1331,7 +1331,10 @@ export function createSettingsController({
     try {
       const payload = await fetchJson("/api/settings", {
         method: "POST",
-        body: { sources: draft },
+        body: {
+          sources: draft,
+          repair: latestPayload?.recovery?.required === true,
+        },
       });
       applyPayload(payload);
       setStatus(t("settingsSaved"));

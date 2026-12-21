@@ -25,6 +25,8 @@ use crate::{
     workspace::{WorkspaceSnapshot, WorkspaceStore},
 };
 
+mod backup;
+mod settings;
 mod workspace_import;
 use workspace_import::ImportAction;
 
@@ -145,11 +147,6 @@ impl BackendState {
             .lock()
             .map_err(lock_error)?
             .encrypt_deletion_backups)
-    }
-
-    fn clear_startup_error(&self) -> Result<(), String> {
-        *self.startup_error.lock().map_err(lock_error)? = None;
-        Ok(())
     }
 
     pub fn app_icon(&self) -> String {
@@ -592,21 +589,7 @@ fn route_request(
             let config = state.config.lock().map_err(lock_error)?;
             Ok(json!(config.export_redaction))
         }
-        ("POST", "/api/settings/export-redaction") => {
-            let rules = crate::export_redaction::ExportRedaction::parse(request.body)
-                .map_err(ApiError::invalid)?;
-            let path = state
-                .config_path
-                .as_deref()
-                .ok_or_else(|| ApiError::invalid("无法确定配置文件位置"))?;
-            let mut config = state.config.lock().map_err(lock_error)?;
-            let mut updated = config.clone();
-            updated.export_redaction = rules;
-            config::save(path, &updated)?;
-            *config = updated;
-            state.clear_startup_error()?;
-            Ok(json!(config.export_redaction))
-        }
+        ("POST", "/api/settings/export-redaction") => settings::redaction(&state, request.body),
         ("POST", "/api/settings/export-redaction/test") => {
             let rules =
                 crate::export_redaction::ExportRedaction::parse(request.body["rules"].take())
@@ -855,26 +838,7 @@ fn route_request(
         }
         ("GET", "/api/index-status") => Ok(state.refresh.progress()?),
         ("GET", "/api/settings") => Ok(state.settings_payload(&app)?),
-        ("POST", "/api/settings/model-price") => {
-            let path = state.config_path.as_deref().ok_or("无法确定配置文件位置")?;
-            let model = request.body["model"]
-                .as_str()
-                .ok_or_else(|| ApiError::invalid("缺少模型名称"))?;
-            let price = serde_json::from_value(request.body["price"].clone())
-                .map_err(|error| ApiError::invalid(format!("模型价格无效：{error}")))?;
-            let mut config = state.config.lock().map_err(lock_error)?;
-            if state.startup_error.lock().map_err(lock_error)?.is_some() {
-                return Err(ApiError::invalid("请先在设置中修复配置文件"));
-            }
-            let mut next = config.clone();
-            next.model_prices = config
-                .model_prices
-                .with_price(model, price)
-                .map_err(ApiError::invalid)?;
-            config::save(path, &next)?;
-            *config = next;
-            Ok(json!({ "ok": true }))
-        }
+        ("POST", "/api/settings/model-price") => settings::model_price(&state, &request.body),
         ("GET", "/api/workspace") => Ok(state.workspace_snapshot()?.value()),
         ("GET", "/api/workspace/export") => Ok(json!(
             state
@@ -931,62 +895,8 @@ fn route_request(
             .lock()
             .map_err(lock_error)?
             .migrate_legacy(&request.body)?),
-        ("POST", "/api/settings") => {
-            let sources = config::parse_sources(
-                request
-                    .body
-                    .get("sources")
-                    .ok_or_else(|| ApiError::invalid("缺少 sources 字段"))?,
-            )?;
-            let config_path = state
-                .config_path
-                .clone()
-                .ok_or_else(|| "无法确定配置文件位置".to_string())?;
-            let config = {
-                let mut config = state.config.lock().map_err(lock_error)?;
-                config.sources = sources;
-                config::save(&config_path, &config)?;
-                config.clone()
-            };
-            drop(config);
-            state.clear_startup_error()?;
-            // 来源可能已变化，重扫复用后台路径（发布摘要在前、索引重建在后），
-            // 不在会话锁内做全量刷新。设置保存本身已成功，重扫失败只记录到
-            // 索引状态并在 /api/search 上报，不当作保存失败。
-            if let Err(error) = state.scan_locked(&app, None) {
-                eprintln!("保存设置后的会话重扫失败：{error}");
-            }
-            Ok(state.settings_payload(&app)?)
-        }
-        ("POST", "/api/settings/preferences") => {
-            let preferences = config::parse_preferences(
-                request
-                    .body
-                    .get("preferences")
-                    .ok_or_else(|| ApiError::invalid("缺少 preferences 字段"))?,
-            )?;
-            let config_path = state
-                .config_path
-                .clone()
-                .ok_or_else(|| "无法确定配置文件位置".to_string())?;
-            let mut config = state.config.lock().map_err(lock_error)?;
-            let icon_changed = config.preferences.app_icon != preferences.app_icon;
-            config.preferences = preferences;
-            let app_icon = config.preferences.app_icon.clone();
-            let launch_at_login = config.preferences.launch_at_login;
-            config::save(&config_path, &config)?;
-            drop(config);
-            state.clear_startup_error()?;
-            // 图标切换立即生效；失败只在内部记录，不影响设置保存结果。
-            crate::app_icon::apply(&app, &app_icon);
-            // 登录自启动注册与偏好保持同步；失败同样只记录。
-            crate::sync_autostart(&app, launch_at_login);
-            let mut payload = state.settings_payload(&app)?;
-            // Windows 托盘可能受系统刷新时机影响，切换后提供可选重启入口。
-            payload["app_icon_restart_available"] =
-                json!(cfg!(target_os = "windows") && icon_changed);
-            Ok(payload)
-        }
+        ("POST", "/api/settings") => settings::sources(&state, &app, &request.body),
+        ("POST", "/api/settings/preferences") => settings::preferences(&state, &app, &request.body),
         ("POST", "/api/links/open") => {
             let enabled = state
                 .config
@@ -1029,77 +939,11 @@ fn route_request(
             Ok(json!({"enabled": state.backup_encryption()?}))
         }
         ("POST", "/api/settings/deletion-backup/encryption") => {
-            let enabled = request.body["enabled"]
-                .as_bool()
-                .ok_or_else(|| ApiError::invalid("缺少备份加密开关"))?;
-            let path = state
-                .config_path
-                .as_deref()
-                .ok_or_else(|| ApiError::invalid("无法确定配置文件位置"))?;
-            let mut config = state.config.lock().map_err(lock_error)?;
-            let mut updated = config.clone();
-            updated.encrypt_deletion_backups = enabled;
-            config::save(path, &updated)?;
-            *config = updated;
-            state.clear_startup_error()?;
-            Ok(json!({"enabled": enabled}))
+            settings::encryption(&state, &request.body)
         }
-        ("POST", "/api/settings/deletion-backup/decrypt") => {
-            let passphrase =
-                crate::deletion_backup::passphrase(request.body["passphrase"].take(), true)
-                    .map_err(ApiError::invalid)?
-                    .ok_or_else(|| ApiError::invalid("请输入备份口令"))?;
-            let name = request.body["name"]
-                .as_str()
-                .ok_or_else(|| ApiError::invalid("缺少备份名称"))?;
-            let directory = request.body["directory"]
-                .as_str()
-                .ok_or_else(|| ApiError::invalid("缺少归档保存目录"))?;
-            let path =
-                crate::deletion_backup::decrypt(name, std::path::Path::new(directory), passphrase)
-                    .map_err(ApiError::invalid)?;
-            Ok(json!({"path": path.to_string_lossy()}))
-        }
-        (
-            "POST",
-            "/api/settings/deletion-backup/delete" | "/api/settings/deletion-backup/cleanup",
-        ) => {
-            if request.body.get("confirmed").and_then(Value::as_bool) != Some(true) {
-                return Err(ApiError::new(
-                    ApiError::CONFIRMATION_REQUIRED,
-                    "删除备份需要显式确认",
-                ));
-            }
-            let result = if path.ends_with("/cleanup") {
-                let keep = match request.body.get("keep_latest") {
-                    Some(value) => value
-                        .as_u64()
-                        .and_then(|keep| usize::try_from(keep).ok())
-                        .ok_or_else(|| ApiError::invalid("备份保留数量无效"))?,
-                    None => crate::deletion_backup::KEEP_LATEST,
-                };
-                let names = request
-                    .body
-                    .get("names")
-                    .map(|value| {
-                        serde_json::from_value::<Vec<String>>(value.clone())
-                            .map_err(|_| ApiError::invalid("待清理备份列表无效"))
-                    })
-                    .transpose()?;
-                crate::deletion_backup::cleanup(keep, names.as_deref())
-            } else {
-                let name = request
-                    .body
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| ApiError::invalid("缺少备份名称"))?;
-                crate::deletion_backup::delete(name)
-            };
-            Ok(json!({
-                "deletion_backup": crate::deletion_backup::storage_info(),
-                "error": result.err(),
-            }))
-        }
+        ("POST", "/api/settings/deletion-backup/decrypt") => backup::decrypt(request.body),
+        ("POST", "/api/settings/deletion-backup/delete") => backup::remove(&request.body, false),
+        ("POST", "/api/settings/deletion-backup/cleanup") => backup::remove(&request.body, true),
         ("POST", "/api/settings/check-update") => {
             updater::check_for_updates(app);
             Ok(json!({ "ok": true }))

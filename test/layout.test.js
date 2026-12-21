@@ -691,10 +691,7 @@ test("j/k 连续移动时延迟拉取详情，R 键恢复先经轻量确认", as
   const source = await readProjectFile("public/app.js");
 
   assert.match(source, /deferDetail[\s\S]*?setTimeout\([\s\S]*?140/);
-  assert.match(
-    source,
-    /selectSession\(sessionKey, next, null, \{ deferDetail: true \}\)/
-  );
+  assert.match(source, /selectSession\(sessionKey, \{ deferDetail: true \}\)/);
   // 裸键 R 触发外部副作用（打开终端），先确认；「不再提示」持久化跳过。
   assert.match(html, /id="resume-confirm-dialog"/);
   assert.match(html, /id="resume-confirm-skip"/);
@@ -1277,7 +1274,7 @@ test("全局搜索按平台显示快捷键并从其他视图返回会话列表",
     /\.meta-chip:not\(\.meta-chip-wide\)[\s\S]*white-space: nowrap/
   );
   assert.match(source, /const switchedView = state\.activeView !== "list"/);
-  assert.match(source, /await activateWorkspaceView\("list"\)/);
+  assert.match(source, /if \(switchedView\) \{\s*showWorkspaceView\("list"\)/);
   assert.match(source, /elements\.searchInput\?\.focus\(\)/);
 });
 
@@ -1385,7 +1382,7 @@ test("归档查看入口明确跳转会话页并仅显示 Codex 归档来源", a
   assert.match(dict, /viewCodexArchived: "在会话页查看归档"/);
   assert.match(
     source,
-    /openCodexArchiveBtn[\s\S]*state\.showCodexArchived = true;[\s\S]*state\.filters\.source_kind = "codex_archived";[\s\S]*activateWorkspaceView\("list"\)/
+    /openCodexArchiveBtn[\s\S]*state\.showCodexArchived = true;[\s\S]*state\.filters\.source_kind = "codex_archived";[\s\S]*showWorkspaceView\("list"\)/
   );
 });
 

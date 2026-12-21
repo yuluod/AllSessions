@@ -54,7 +54,7 @@ export async function openActivitySearch(kind, value) {
   state.selectedSearchHit = null;
   syncFilterControls();
   syncUrl();
-  await activateWorkspaceView("list");
+  showWorkspaceView("list");
   await loadSessions();
 }
 
@@ -65,15 +65,13 @@ export async function openReviewSession(key) {
   state.selectedSearchHit = null;
   state.selectedSessionKey = null;
   syncFilterControls();
-  await activateWorkspaceView("list");
+  showWorkspaceView("list");
   if (!(await loadSessions())) return;
   selectSession(key);
 }
 
-export async function activateWorkspaceView(
-  panel,
-  { refreshQuery = false } = {}
-) {
+// 调用方马上要按新条件查询时，只切换界面，避免先加载一次旧列表。
+export function showWorkspaceView(panel) {
   const viewChanged = state.activeView !== panel;
   state.activeView = panel;
   syncSessionSortControl();
@@ -121,6 +119,14 @@ export async function activateWorkspaceView(
       .querySelector(`[data-view-panel="${panel}"]`)
       ?.scrollIntoView({ block: "start", behavior: "instant" });
   }
+}
+
+export async function activateWorkspaceView(
+  panel,
+  { refreshQuery = false } = {}
+) {
+  showWorkspaceView(panel);
+  const isList = panel === "list";
   if (isList && refreshQuery) await refreshWorkspace(["query", "stats"]);
   else if (isList && state.sessionsDirty)
     await loadSessions({ background: true });
@@ -153,7 +159,7 @@ export function moveSessionSelection(direction) {
   next.focus();
   next.scrollIntoView({ block: "nearest" });
   const sessionKey = next.dataset.sessionKey;
-  if (sessionKey) selectSession(sessionKey, next, null, { deferDetail: true });
+  if (sessionKey) selectSession(sessionKey, { deferDetail: true });
 }
 
 let refreshing = false;
@@ -187,7 +193,7 @@ export function openFocusedSession() {
   const item = document.activeElement?.closest?.(".session-item");
   const sessionKey = item?.dataset.sessionKey;
   if (!item || !sessionKey) return false;
-  selectSession(sessionKey, item);
+  selectSession(sessionKey);
   if (window.matchMedia(MOBILE_LAYOUT_QUERY).matches) {
     scrollToWorkspaceSection(document.querySelector("#detail-panel"));
   }
@@ -209,7 +215,7 @@ async function openSessionFromTray(key) {
   const button = elements.sessionList.querySelector(
     `.session-item[data-session-key="${CSS.escape(key)}"]`
   );
-  selectSession(key, button || undefined);
+  selectSession(key);
   button?.scrollIntoView({ block: "nearest" });
 }
 

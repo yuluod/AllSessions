@@ -110,6 +110,7 @@ import {
 } from "./app/status.js";
 import {
   activateWorkspaceView,
+  showWorkspaceView,
   renderMcpView,
   bindTauriTrayEvents,
   closeTopDialogFromKeyboard,
@@ -537,7 +538,7 @@ async function initialize() {
       elements.showCodexArchivedToggle.checked = true;
     syncFilterControls();
     syncUrl();
-    await activateWorkspaceView("list");
+    showWorkspaceView("list");
     await refreshWorkspace(["query", "stats", "facets"]);
     elements.sidebarLeft?.scrollIntoView({ block: "start" });
   });
@@ -955,7 +956,7 @@ async function initialize() {
     cancelPendingSearch();
     searchDebounce = setTimeout(async () => {
       if (switchedView) {
-        await activateWorkspaceView("list");
+        showWorkspaceView("list");
       }
       syncUrl();
       await loadSessions();

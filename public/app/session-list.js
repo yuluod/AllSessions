@@ -396,7 +396,7 @@ function appendSessionItems(sessions) {
     }
 
     button.addEventListener("click", () => {
-      selectSession(session._key, button);
+      selectSession(session._key);
     });
     if (session.search_hits?.length) {
       const hits = document.createElement("div");
@@ -420,7 +420,7 @@ function appendSessionItems(sessions) {
         );
         link.append(label, excerpt);
         link.addEventListener("click", () =>
-          selectSession(session._key, button, hit)
+          selectSession(session._key, { hit })
         );
         hits.append(link);
       }
@@ -434,12 +434,7 @@ let detailDebounce = null;
 
 // deferDetail 用于 j/k 快速浏览：连续移动时只在停留后才拉取详情，
 // 避免每一步都发起全量 IPC 并闪动详情区。
-export function selectSession(
-  key,
-  buttonEl,
-  hit = null,
-  { deferDetail = false } = {}
-) {
+export function selectSession(key, { hit = null, deferDetail = false } = {}) {
   const selectedHit =
     hit ||
     state.sessions
@@ -460,10 +455,9 @@ export function selectSession(
   function applySelection() {
     changeSessionSelection(state, key, selectedHit, detailRequestGate);
     elements.sessionList.querySelectorAll(".session-item").forEach((el) => {
-      el.classList.remove("active");
+      el.classList.toggle("active", el.dataset.sessionKey === key);
       el.setAttribute("aria-selected", String(optionSelectedState(el)));
     });
-    buttonEl?.classList.add("active");
     syncUrl();
     clearTimeout(detailDebounce);
     if (deferDetail) {
@@ -513,7 +507,7 @@ function renderLoadMoreButton() {
         );
       if (next) {
         next.focus();
-        selectSession(key, next);
+        selectSession(key);
       } else {
         (btn.isConnected
           ? btn

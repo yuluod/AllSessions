@@ -172,6 +172,88 @@ test("工具和 MCP 页点击来源或项目返回会话列表，统计页按来
   }
 });
 
+test("统计跳转只加载一次，按会话键同步高亮、选中状态和详情", async () => {
+  for (const dirty of [false, true]) {
+    const state = {
+      activeView: "stats",
+      sessionsDirty: dirty,
+      selectedSessionKeys: new Set(),
+      sessions: [{ _key: "a" }, { _key: "b" }],
+    };
+    const rows = state.sessions.map(({ _key }) => {
+      const row = {
+        dataset: { sessionKey: _key },
+        active: _key === "a",
+        classList: {
+          toggle(name, active) {
+            row[name] = active;
+          },
+        },
+        setAttribute(name, value) {
+          this[name] = value;
+        },
+        closest: () => null,
+      };
+      return row;
+    });
+    const calls = [];
+    const globals = {
+      state,
+      document: {
+        body: { dataset: {} },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      },
+      window: { matchMedia: () => ({ matches: false }) },
+      MOBILE_LAYOUT_QUERY: "",
+      CSS: { escape: (key) => key },
+      elements: {
+        sessionList: {
+          querySelectorAll: () => rows,
+          querySelector: () =>
+            rows.find(
+              (row) => row.dataset.sessionKey === state.selectedSessionKey
+            ),
+        },
+      },
+      detailRequestGate: { cancel() {} },
+      clearTimeout,
+      syncFilterControls() {},
+      syncSessionSortControl() {},
+      syncPaneLayout() {},
+      syncUrl() {},
+      renderActiveFilters() {},
+      loadSessions(options) {
+        calls.push(options?.background ? "background" : "list");
+        state.sessionsDirty = false;
+        return true;
+      },
+    };
+    const list = await loadModule("app/session-list.js", globals);
+    list.bindSessionListActions({
+      loadSessionDetail: (key) => calls.push(key),
+    });
+    const nav = await loadModule("app/navigation.js", {
+      ...globals,
+      selectSession: list.selectSession,
+    });
+    await nav.openReviewSession("b");
+    assert.deepEqual(calls, ["list", "b"]);
+    assert.deepEqual(
+      rows.map((row) => row.active),
+      [false, true]
+    );
+    assert.equal(rows[1]["aria-selected"], "true");
+    assert.equal(rows[1].tabIndex, 0);
+    calls.length = 0;
+    state.activeView = "stats";
+    state.sessionsDirty = dirty;
+    await nav.openActivitySearch("tool", "shell");
+    assert.deepEqual(calls, ["list"]);
+    assert.equal(state.searchExactTool, "shell");
+  }
+});
+
 test("MCP 列表显示每个 Agent 的实际状态，并同步单项和批量操作", async () => {
   const fields = new Map();
   const element = (tag) => ({

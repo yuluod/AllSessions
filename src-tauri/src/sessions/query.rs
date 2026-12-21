@@ -88,11 +88,7 @@ impl SessionStore {
             sessions,
             query,
             json!({ "session_roots": self.session_roots(), "scanning": self.scanning(), "total": total }),
-            |summary| {
-                let mut value = std::sync::Arc::unwrap_or_clone(summary);
-                workspace.decorate_summary(&mut value);
-                value
-            },
+            |summary| super::stats::owned_summary(summary, workspace),
         )
     }
 
@@ -604,8 +600,7 @@ impl SearchPlan {
             query,
             json!({ "session_roots": self.session_roots, "total":total, "scanning":self.scanning, "query": query.get("q").cloned().unwrap_or_default() }),
             |entry| {
-                let mut result = std::sync::Arc::unwrap_or_clone(entry.summary);
-                workspace.decorate_summary(&mut result);
+                let mut result = super::stats::owned_summary(entry.summary, workspace);
                 result["search_hits"] = Value::Array(entry.hits);
                 result["search_score"] = json!(entry.score);
                 result

@@ -1128,10 +1128,12 @@ fn route_request(
             facets["workspace_tags"] = json!(workspace.tags());
             Ok(facets)
         }
-        ("GET", "/api/stats/sessions") => {
-            if query
-                .get("sort")
-                .is_some_and(|sort| !matches!(sort.as_str(), "recent" | "tokens" | "cost"))
+        ("GET", "/api/stats" | "/api/stats/sessions") => {
+            let related = path == "/api/stats/sessions";
+            if related
+                && query
+                    .get("sort")
+                    .is_some_and(|sort| !matches!(sort.as_str(), "recent" | "tokens" | "cost"))
             {
                 return Err(ApiError::invalid("相关会话排序方式无效"));
             }
@@ -1142,25 +1144,12 @@ fn route_request(
                 .map_err(lock_error)?
                 .model_prices
                 .clone();
-            Ok(state
-                .store
-                .lock()
-                .map_err(lock_error)?
-                .stats_sessions(&query, &workspace, &prices))
-        }
-        ("GET", "/api/stats") => {
-            let workspace = state.workspace_snapshot()?;
-            let prices = state
-                .config
-                .lock()
-                .map_err(lock_error)?
-                .model_prices
-                .clone();
-            Ok(state
-                .store
-                .lock()
-                .map_err(lock_error)?
-                .stats(&query, &workspace, &prices))
+            let snapshot = state.store.lock().map_err(lock_error)?.stats_snapshot();
+            Ok(if related {
+                snapshot.stats_sessions(&query, &workspace, &prices)
+            } else {
+                snapshot.stats(&query, &workspace, &prices)
+            })
         }
         ("GET", "/api/refresh") => {
             state.refresh_and_emit(&app)?;

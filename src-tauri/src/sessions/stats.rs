@@ -1,7 +1,9 @@
 //! 聚合视图:筛选项(facets)、按 Agent/日期/来源统计与项目维度归并。
+use crate::workspace::WorkspaceSnapshot;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -20,18 +22,31 @@ const DISPLAY_FLAGS: [&str; 4] = [
     "show_hidden",
 ];
 
-impl SessionStore {
+pub(crate) struct StatsSnapshot {
+    summaries: Vec<Arc<Value>>,
+}
+
+impl StatsSnapshot {
+    fn scoped_summaries<'a>(
+        &'a self,
+        query: &'a HashMap<String, String>,
+        workspace: &'a WorkspaceSnapshot,
+    ) -> impl Iterator<Item = Value> + 'a {
+        matching_summaries(&self.summaries, query, workspace).map(move |summary| {
+            let mut summary = owned_summary(summary, workspace);
+            super::activity::scope_summary(&mut summary, query);
+            summary
+        })
+    }
+
     pub(crate) fn stats_sessions(
         &self,
         query: &HashMap<String, String>,
-        workspace: &crate::workspace::WorkspaceSnapshot,
+        workspace: &WorkspaceSnapshot,
         prices: &ModelPrices,
     ) -> Value {
-        let mut sessions = self
-            .filtered(query, workspace)
-            .into_iter()
-            .map(|mut summary| {
-                super::activity::scope_summary(&mut summary, query);
+        let mut sessions = self.scoped_summaries(query, workspace)
+            .map(|summary| {
                 let known_usage = summary["usage"]["known"] == true;
                 let tokens = ["input_tokens", "output_tokens", "cached_input_tokens"]
                     .iter()
@@ -85,12 +100,17 @@ impl SessionStore {
         let total = sessions.len();
         paginate(sessions, query, json!({ "total": total, "sort": sort }))
     }
+}
 
-    pub fn facets(
-        &self,
-        query: &HashMap<String, String>,
-        workspace: &crate::workspace::WorkspaceSnapshot,
-    ) -> Value {
+impl SessionStore {
+    /// 只在会话锁内复制引用，筛选、聚合和排序使用同一批摘要。
+    pub(crate) fn stats_snapshot(&self) -> StatsSnapshot {
+        StatsSnapshot {
+            summaries: self.summaries.clone(),
+        }
+    }
+
+    pub fn facets(&self, query: &HashMap<String, String>, workspace: &WorkspaceSnapshot) -> Value {
         let mut providers = BTreeSet::new();
         let mut source_kinds = BTreeSet::new();
         let mut dates = BTreeSet::new();
@@ -181,17 +201,16 @@ impl SessionStore {
         // source_counts 与项目计数同口径：只统计当前显示开关下可见的会话。
         json!({ "session_roots": self.session_roots(), "sources": sources, "providers": providers, "source_kinds": source_kinds, "source_counts": source_counts, "dates": date_values, "cwds": cwds, "hidden_reasons": hidden_reasons, "projects": project_values })
     }
+}
 
+impl StatsSnapshot {
     pub(crate) fn stats(
         &self,
         query: &HashMap<String, String>,
-        workspace: &crate::workspace::WorkspaceSnapshot,
+        workspace: &WorkspaceSnapshot,
         prices: &ModelPrices,
     ) -> Value {
-        let mut filtered = self.filtered(query, workspace);
-        for summary in &mut filtered {
-            super::activity::scope_summary(summary, query);
-        }
+        let filtered: Vec<_> = self.scoped_summaries(query, workspace).collect();
         let mut by_date: BTreeMap<String, DayUsage> = BTreeMap::new();
         let mut by_agent = HashMap::new();
         let mut by_agent_tokens: HashMap<String, u64> = HashMap::new();
@@ -380,50 +399,49 @@ impl SessionStore {
             "by_command": activity_values(by_command, 16)
         })
     }
+}
 
-    /// 未设置工作区属性的摘要可直接筛选，分页后再填充默认属性。
+// 无工作区记录的摘要直接参与筛选，避免为未命中或未翻页的会话复制 JSON。
+fn matching_summaries<'a>(
+    summaries: &'a [Arc<Value>],
+    query: &'a HashMap<String, String>,
+    workspace: &'a WorkspaceSnapshot,
+) -> impl Iterator<Item = Arc<Value>> + 'a {
+    summaries.iter().cloned().filter_map(move |mut summary| {
+        if summary.get("workspace").is_some()
+            || summary["_key"]
+                .as_str()
+                .is_some_and(|key| workspace.sessions.contains_key(key))
+        {
+            workspace.decorate_summary(Arc::make_mut(&mut summary));
+        }
+        matches_filters(&summary, query).then_some(summary)
+    })
+}
+
+pub(super) fn owned_summary(summary: Arc<Value>, workspace: &WorkspaceSnapshot) -> Value {
+    let mut value = Arc::unwrap_or_clone(summary);
+    if value.get("workspace").is_none() {
+        workspace.decorate_summary(&mut value);
+    }
+    value
+}
+
+impl SessionStore {
     pub(super) fn filtered_shared(
         &self,
         query: &HashMap<String, String>,
-        workspace: &crate::workspace::WorkspaceSnapshot,
-    ) -> Vec<std::sync::Arc<Value>> {
-        self.summaries
-            .iter()
-            .cloned()
-            .map(|mut summary| {
-                if summary["_key"]
-                    .as_str()
-                    .is_some_and(|key| workspace.sessions.contains_key(key))
-                {
-                    workspace.decorate_summary(std::sync::Arc::make_mut(&mut summary));
-                }
-                summary
-            })
-            .filter(|s| matches_filters(s, query))
-            .collect()
+        workspace: &WorkspaceSnapshot,
+    ) -> Vec<Arc<Value>> {
+        matching_summaries(&self.summaries, query, workspace).collect()
     }
 
-    pub(crate) fn filtered(
-        &self,
-        query: &HashMap<String, String>,
-        workspace: &crate::workspace::WorkspaceSnapshot,
-    ) -> Vec<Value> {
-        self.summaries
-            .iter()
-            .map(|summary| summary.as_ref().clone())
-            .map(|mut summary| {
-                workspace.decorate_summary(&mut summary);
-                summary
-            })
-            .filter(|summary| matches_filters(summary, query))
-            .collect()
-    }
     /// 托盘「最近会话」按默认可见口径取前 N 条；惰性过滤取够即停，
-    /// 不需要像 filtered 那样收集全量结果。
+    /// 避免收集全量结果。
     pub(crate) fn recent_summaries(
         &self,
         limit: usize,
-        workspace: &crate::workspace::WorkspaceSnapshot,
+        workspace: &WorkspaceSnapshot,
     ) -> Vec<Value> {
         self.visible_summaries(limit, &HashMap::new(), workspace)
     }
@@ -432,7 +450,7 @@ impl SessionStore {
     pub(crate) fn favorite_summaries(
         &self,
         limit: usize,
-        workspace: &crate::workspace::WorkspaceSnapshot,
+        workspace: &WorkspaceSnapshot,
     ) -> Vec<Value> {
         self.visible_summaries(
             limit,
@@ -445,17 +463,11 @@ impl SessionStore {
         &self,
         limit: usize,
         query: &HashMap<String, String>,
-        workspace: &crate::workspace::WorkspaceSnapshot,
+        workspace: &WorkspaceSnapshot,
     ) -> Vec<Value> {
-        self.summaries
-            .iter()
-            .map(|summary| summary.as_ref().clone())
-            .map(|mut summary| {
-                workspace.decorate_summary(&mut summary);
-                summary
-            })
-            .filter(|summary| matches_filters(summary, query))
+        matching_summaries(&self.summaries, query, workspace)
             .take(limit)
+            .map(|summary| owned_summary(summary, workspace))
             .collect()
     }
 

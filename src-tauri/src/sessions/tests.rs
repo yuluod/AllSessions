@@ -2124,6 +2124,30 @@ fn 会话按独立文件写入时间排序后分页且未知时间排末尾() {
 }
 
 #[test]
+fn 统计与相关会话共享刷新前的摘要快照() {
+    let (_directory, mut store) = structured_search_store();
+    let snapshot = store.stats_snapshot();
+    let workspace = crate::workspace::WorkspaceSnapshot::default();
+    let prices = ModelPrices::default();
+    let query = HashMap::new();
+    let expected = store.list(&query, &workspace)["total"].clone();
+    assert_ne!(expected, json!(0));
+    store.summaries.clear();
+    assert_eq!(
+        snapshot.stats(&query, &workspace, &prices)["total"],
+        expected
+    );
+    assert_eq!(
+        snapshot.stats_sessions(&query, &workspace, &prices)["total"],
+        expected
+    );
+    assert_eq!(
+        store.stats_snapshot().stats(&query, &workspace, &prices)["total"],
+        0
+    );
+}
+
+#[test]
 fn 相关会话按范围用量排序稳定分页且保留未知状态() {
     let (_directory, mut store) = structured_search_store();
     let base = store.summaries[0].as_ref().clone();
@@ -2146,12 +2170,16 @@ fn 相关会话按范围用量排序稳定分页且保留未知状态() {
         ("limit".into(), "1".into()),
     ]);
     assert_eq!(
-        store.stats_sessions(&query, &workspace, &prices)["sessions"][0]["_key"],
+        store
+            .stats_snapshot()
+            .stats_sessions(&query, &workspace, &prices)["sessions"][0]["_key"],
         "codex:related-0"
     );
     query.insert("activity_from".into(), "2026-03-01".into());
     query.insert("activity_to".into(), "2026-03-01".into());
-    let first = store.stats_sessions(&query, &workspace, &prices);
+    let first = store
+        .stats_snapshot()
+        .stats_sessions(&query, &workspace, &prices);
     assert_eq!(first["total"], 3);
     assert_eq!(first["sessions"][0]["_key"], "codex:related-1");
     assert_eq!(first["sessions"][0]["tokens"], 30);
@@ -2159,14 +2187,18 @@ fn 相关会话按范围用量排序稳定分页且保留未知状态() {
         "cursor".into(),
         first["next_cursor"].as_str().unwrap().into(),
     );
-    let second = store.stats_sessions(&query, &workspace, &prices);
+    let second = store
+        .stats_snapshot()
+        .stats_sessions(&query, &workspace, &prices);
     assert_eq!(second["sessions"][0]["_key"], "codex:related-0");
     assert_eq!(second["sessions"][0]["tokens"], 10);
     query.insert(
         "cursor".into(),
         second["next_cursor"].as_str().unwrap().into(),
     );
-    let third = store.stats_sessions(&query, &workspace, &prices);
+    let third = store
+        .stats_snapshot()
+        .stats_sessions(&query, &workspace, &prices);
     assert!(third["sessions"][0]["tokens"].is_null());
     assert_eq!(third["has_more"], false);
 }
@@ -2208,7 +2240,7 @@ fn 自定义成本在活动范围内的汇总每日和相关会话中一致() {
         ("activity_to".into(), "2026-03-03".into()),
         ("sort".into(), "cost".into()),
     ]);
-    let stats = store.stats(&query, &workspace, &prices);
+    let stats = store.stats_snapshot().stats(&query, &workspace, &prices);
     assert_eq!(stats["total_cost"], 15.0);
     assert_eq!(stats["cost_sessions"], 2);
     assert_eq!(stats["unpriced_tokens"], 4_000_000);
@@ -2220,10 +2252,12 @@ fn 自定义成本在活动范围内的汇总每日和相关会话中一致() {
         serde_json::from_value(json!({"input": 1, "output": 2, "cache_read": 4, "cache_write": 8}))
             .unwrap();
     let updated = prices.with_price("provider/custom-unknown", price).unwrap();
-    let repriced = store.stats(&query, &workspace, &updated);
+    let repriced = store.stats_snapshot().stats(&query, &workspace, &updated);
     assert_eq!(repriced["unpriced_models"], json!([]));
     assert_eq!(repriced["total_cost"], 30.0);
-    let related = store.stats_sessions(&query, &workspace, &prices);
+    let related = store
+        .stats_snapshot()
+        .stats_sessions(&query, &workspace, &prices);
     assert_eq!(related["total"], 3);
     for (index, (date, cost)) in [
         ("2026-03-01", json!(15.0)),
@@ -2269,7 +2303,7 @@ fn 时间范围统一筛选跨天会话用量排行及调用定位() {
         ("activity_to".into(), "2026-03-01".into()),
     ]);
     let prices = ModelPrices::default();
-    let stats = store.stats(&query, &workspace, &prices);
+    let stats = store.stats_snapshot().stats(&query, &workspace, &prices);
     assert_eq!(stats["total"], 1);
     assert_eq!(stats["total_tokens"], 110);
     assert_eq!(stats["total_messages"], 2);
@@ -2292,7 +2326,7 @@ fn 时间范围统一筛选跨天会话用量排行及调用定位() {
     assert_eq!(store.search(&query, &workspace).unwrap()["total"], 1);
     query.insert("activity_from".into(), "2026-03-02".into());
     query.insert("activity_to".into(), "2026-03-02".into());
-    let stats = store.stats(&query, &workspace, &prices);
+    let stats = store.stats_snapshot().stats(&query, &workspace, &prices);
     assert_eq!(stats["total_tokens"], 230);
     assert_eq!(stats["by_command"][0]["label"], "git");
 }
@@ -2448,7 +2482,7 @@ fn 项目回顾保留用户整理并限制条数且遵守可见性() {
             ..Default::default()
         },
     );
-    let stats = store.stats(
+    let stats = store.stats_snapshot().stats(
         &HashMap::from([("cwd".into(), "/project".into())]),
         &workspace,
         &ModelPrices::default(),
@@ -2463,7 +2497,7 @@ fn 项目回顾保留用户整理并限制条数且遵守可见性() {
     assert_eq!(review["saved"][0]["workspace"]["display_name"], "重要会话");
     assert_eq!(review["saved"][0]["note"], "用户确认的解决方法");
     assert_eq!(review["saved"][0]["tags"], json!(["已验证"]));
-    let scoped = store.stats(
+    let scoped = store.stats_snapshot().stats(
         &HashMap::from([
             ("cwd".into(), "/project".into()),
             ("source_kind".into(), "claude_code".into()),
@@ -2476,7 +2510,9 @@ fn 项目回顾保留用户整理并限制条数且遵守可见性() {
     assert_eq!(review["recent"][0]["key"], "claude_code:review-58");
     assert_eq!(review["saved"], json!([]));
     assert!(
-        store.stats(&HashMap::new(), &workspace, &ModelPrices::default())["project_review"]
+        store
+            .stats_snapshot()
+            .stats(&HashMap::new(), &workspace, &ModelPrices::default())["project_review"]
             .is_null()
     );
 }
@@ -2757,7 +2793,7 @@ fn 统计按_agent_归并归档和兼容来源() {
     };
     let query = HashMap::from([("show_codex_archived".into(), "true".into())]);
 
-    let stats = store.stats(
+    let stats = store.stats_snapshot().stats(
         &query,
         &crate::workspace::WorkspaceSnapshot::default(),
         &ModelPrices::default(),
@@ -2892,6 +2928,29 @@ fn 收藏会话只含默认可见口径下的收藏项() {
             archived: true,
             ..Default::default()
         },
+    );
+
+    let plain = store.recent_summaries(1, &workspace);
+    assert_eq!(plain.len(), 1);
+    assert_eq!(plain[0]["_key"], "plain");
+    assert_eq!(plain[0]["workspace"]["favorite"], false);
+    let query = HashMap::from([("favorite".into(), "true".into())]);
+    let list = store.list(&query, &workspace);
+    let stats = store
+        .stats_snapshot()
+        .stats_sessions(&query, &workspace, &ModelPrices::default());
+    assert_eq!(
+        list["sessions"],
+        json!(store.favorite_summaries(5, &workspace))
+    );
+    assert_eq!(stats["total"], 1);
+    assert_eq!(stats["sessions"][0]["_key"], "fav");
+    assert_eq!(stats["sessions"][0]["workspace"]["favorite"], true);
+    assert!(
+        store
+            .summaries
+            .iter()
+            .all(|item| item.get("workspace").is_none())
     );
 
     let keys: Vec<String> = store
@@ -3186,7 +3245,7 @@ fn 统计日图使用用量日期并明确无日期用量() {
         detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
         scan_diagnostics: ScanDiagnostics::default(),
     };
-    let stats = store.stats(
+    let stats = store.stats_snapshot().stats(
         &HashMap::new(),
         &crate::workspace::WorkspaceSnapshot::default(),
         &ModelPrices::default(),

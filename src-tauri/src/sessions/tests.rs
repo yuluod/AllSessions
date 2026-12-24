@@ -763,6 +763,97 @@ fn 官方环境变量采用自定义来源根且保留其他项目历史() {
 }
 
 #[test]
+fn copilot_home环境变量搬移会话数据根() {
+    const CHILD_ROOT: &str = "ALLSESSIONS_COPILOT_HOME_TEST_TMP";
+    const CHILD_CASE: &str = "ALLSESSIONS_COPILOT_HOME_TEST_CASE";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = PathBuf::from(root);
+        let case = std::env::var_os(CHILD_CASE)
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        match case.as_str() {
+            "home" => {
+                let (roots, origins) =
+                    super::roots::root_lists(&crate::config::SourceRoots::default());
+                assert_eq!(roots.copilot, [root.join("copilot-home/session-state")]);
+                assert_eq!(origins["copilot"]["origin"], "env");
+                // 扫描回归：COPILOT_HOME 下的合成会话可被完整发现。
+                let mut config = codex_roots_config(&[]);
+                config.copilot = None;
+                let mut store = SessionStore {
+                    summaries: Vec::new(),
+                    records: HashMap::new(),
+                    sources: Vec::new(),
+                    sources_config: config,
+                    index_cache: crate::cache::IndexCache::disabled(),
+                    detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+                    scan_diagnostics: ScanDiagnostics::default(),
+                };
+                store.refresh().unwrap();
+                let detail = store.detail("copilot:fixture").unwrap();
+                assert_eq!(detail["summary"]["id"], "fixture");
+            }
+            "priority" => {
+                let (roots, origins) =
+                    super::roots::root_lists(&crate::config::SourceRoots::default());
+                assert_eq!(roots.copilot, [root.join("sessions-dir")]);
+                assert_eq!(origins["copilot"]["origin"], "env");
+            }
+            "empty" => {
+                let (roots, origins) =
+                    super::roots::root_lists(&crate::config::SourceRoots::default());
+                assert_eq!(origins["copilot"]["origin"], "default");
+                assert!(roots.copilot[0].ends_with(std::path::Path::new(".copilot/session-state")));
+            }
+            _ => unreachable!(),
+        }
+        return;
+    }
+    let directory = tempdir().unwrap();
+    let root = directory.path();
+    let folder = root.join("copilot-home/session-state/fixture");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("events.jsonl"),
+        json!({"type":"session.start","data":{"sessionId":"fixture"}}).to_string(),
+    )
+    .unwrap();
+    for (case, copilot_home) in [
+        ("home", Some(root.join("copilot-home"))),
+        ("priority", Some(root.join("copilot-home"))),
+        ("empty", Some("".into())),
+    ] {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "sessions::tests::copilot_home环境变量搬移会话数据根",
+            ])
+            .env(CHILD_ROOT, root)
+            .env(CHILD_CASE, case)
+            .env_remove("COPILOT_SESSIONS_DIR");
+        match copilot_home {
+            Some(path) => {
+                command.env("COPILOT_HOME", path);
+            }
+            None => {
+                command.env_remove("COPILOT_HOME");
+            }
+        }
+        if case == "priority" {
+            command.env("COPILOT_SESSIONS_DIR", root.join("sessions-dir"));
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{case}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
 fn omp共享变量只接管有来源依据的默认档目录() {
     const CHILD_ROOT: &str = "ALLSESSIONS_OMP_ROOT_REVIEW_TMP";
     if let Some(root) = std::env::var_os(CHILD_ROOT) {

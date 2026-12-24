@@ -950,7 +950,7 @@ pub(super) fn read_attachment(locator: &DetailLocator, request: &Value) -> Resul
             .ok_or(attachment::INVALID_LOCATOR)?;
         let bytes = read_media_bytes(
             &transaction,
-            &locator.database_path,
+            &media_blob_roots(&locator.database_path),
             &locator.session_id,
             message_id,
             hash,
@@ -964,15 +964,46 @@ pub(super) fn read_attachment(locator: &DetailLocator, request: &Value) -> Resul
     )
 }
 
+fn media_blob_roots(database_path: &Path) -> Vec<PathBuf> {
+    let data_dir =
+        super::roots::opencode_data_dir(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")));
+    let configured_db = std::env::var_os("OPENCODE_DB")
+        .map(|value| super::roots::opencode_db_path(&data_dir, value));
+    resolve_media_blob_roots(database_path, &data_dir, configured_db.as_deref())
+}
+
+fn resolve_media_blob_roots(
+    database_path: &Path,
+    data_dir: &Path,
+    configured_db: Option<&Path>,
+) -> Vec<PathBuf> {
+    // 官方媒体与 OPENCODE_DB 选择的库分别定位；独立导入的库仍使用相邻的资产目录。
+    let is_configured_db = configured_db.is_some_and(|configured| {
+        configured == database_path
+            || std::fs::canonicalize(configured)
+                .ok()
+                .is_some_and(|expected| {
+                    std::fs::canonicalize(database_path).ok().as_ref() == Some(&expected)
+                })
+    });
+    if is_configured_db || database_path.starts_with(data_dir) {
+        return vec![data_dir.join("blobs")];
+    }
+    database_path
+        .parent()
+        .map(|parent| vec![parent.join("blobs")])
+        .unwrap_or_default()
+}
+
 /// 读取 `media:<hash>` 的字节。OpenCode v2.6.7 起新媒体写入
-/// blob_v2/blob_ref_v2：元数据在库内、字节在 `<数据库目录>/blobs/<hash>`
+/// blob_v2/blob_ref_v2：元数据在库内、字节在 `<全局数据目录>/blobs/<hash>`
 /// 文件（hash 即文件名），旧版字节仍在 blob.data。两代表可能并存，也可能
 /// 缺失其一（v2-only 新库或纯旧库），按表存在性查询；v2 元数据命中但文件
 /// 不可读时回落旧表，与上游 read() 的回落一致。归属始终由
 /// blob_ref_v2.session_id/message_id（或旧 blob_ref）限定，不跨会话取图。
 fn read_media_bytes(
     connection: &Connection,
-    database_path: &Path,
+    blob_roots: &[PathBuf],
     session_id: &str,
     message_id: &str,
     hash: &str,
@@ -1000,20 +1031,18 @@ fn read_media_bytes(
             .optional()
             .map_err(error_text)?;
         if let Some(declared) = declared {
-            // 字节在库外文件：先核对文件尺寸再读取，避免超限文件进内存。
-            let path = database_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("blobs")
-                .join(hash);
-            let readable = std::fs::metadata(&path)
-                .map(|metadata| metadata.is_file() && metadata.len() == declared as u64)
-                .unwrap_or(false);
-            if readable
-                && let Ok(bytes) = std::fs::read(&path)
-                && bytes.len() == declared as usize
-            {
-                return Ok(bytes);
+            // 复用其他外部图片的路径与限量读取约束，并核验内容地址。
+            for root in blob_roots {
+                if let Ok(bytes) = attachment::read_local_image_bytes(
+                    hash,
+                    &[attachment::LocalImageRoot::Storage(root)],
+                    declared as usize,
+                )
+                    && bytes.len() == declared as usize
+                    && format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(hash)
+                {
+                    return Ok(bytes);
+                }
             }
         }
     }
@@ -1406,6 +1435,43 @@ mod tests {
             .execute_batch("drop table blob; drop table blob_ref;")
             .unwrap();
         assert_eq!(read_main(v2_blob).unwrap()["data_url"], TEST_IMAGE);
+
+        // OPENCODE_DB can name a database outside the official data directory.
+        let data_dir = directory.path().join("official-data");
+        let blob_dir = data_dir.join("blobs");
+        std::fs::create_dir_all(&blob_dir).unwrap();
+        std::fs::rename(
+            directory.path().join("blobs").join(&hash),
+            blob_dir.join(&hash),
+        )
+        .unwrap();
+        let roots = resolve_media_blob_roots(&source.root, &data_dir, Some(&source.root));
+        assert_eq!(roots, vec![blob_dir.clone()]);
+        let read_external = || read_media_bytes(&connection, &roots, "ses_main", "msg_z", &hash);
+        assert_eq!(read_external().unwrap(), TEST_IMAGE_BYTES);
+        assert_eq!(
+            resolve_media_blob_roots(&source.root, &data_dir, None),
+            vec![directory.path().join("blobs")]
+        );
+        assert_eq!(
+            resolve_media_blob_roots(&data_dir.join("nested/custom.db"), &data_dir, None),
+            vec![blob_dir.clone()]
+        );
+        // Same-length but different content must not be returned for this content address.
+        let mut wrong_bytes = TEST_IMAGE_BYTES.to_vec();
+        let last = wrong_bytes.len() - 1;
+        wrong_bytes[last] ^= 1;
+        std::fs::write(blob_dir.join(&hash), wrong_bytes).unwrap();
+        assert!(read_external().is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = directory.path().join("synthetic-image.png");
+            std::fs::write(&outside, TEST_IMAGE_BYTES).unwrap();
+            std::fs::remove_file(blob_dir.join(&hash)).unwrap();
+            std::os::unix::fs::symlink(outside, blob_dir.join(&hash)).unwrap();
+            assert!(read_external().is_err());
+        }
     }
 
     fn fixture() -> (tempfile::TempDir, Source) {

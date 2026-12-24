@@ -177,6 +177,23 @@ pub(super) fn zcode_session_db(
     .map(|(_, value)| expand_tilde(PathBuf::from(value)))
 }
 
+pub(super) fn opencode_data_dir(home: &Path) -> PathBuf {
+    env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .map(expand_tilde)
+        .unwrap_or_else(|| home.join(".local").join("share"))
+        .join("opencode")
+}
+
+pub(super) fn opencode_db_path(data_dir: &Path, value: OsString) -> PathBuf {
+    let path = expand_tilde(PathBuf::from(value));
+    if path.is_absolute() {
+        path
+    } else {
+        data_dir.join(path)
+    }
+}
+
 pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Value) {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let codex_home = env::var_os("CODEX_HOME")
@@ -304,11 +321,7 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
     if kimi_origin == "default" && (kimi_home.is_some() || kimi_share.is_some()) {
         kimi_origin = "env";
     }
-    let opencode_data = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .map(expand_tilde)
-        .unwrap_or_else(|| home.join(".local").join("share"))
-        .join("opencode");
+    let opencode_data = opencode_data_dir(&home);
     let (opencode, opencode_origin) = if let Some(roots) = config.get("opencode") {
         (
             roots
@@ -319,15 +332,7 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
             "config",
         )
     } else if let Some(value) = env::var_os("OPENCODE_DB") {
-        let path = expand_tilde(PathBuf::from(value));
-        (
-            vec![if path.is_absolute() {
-                path
-            } else {
-                opencode_data.join(path)
-            }],
-            "env",
-        )
+        (vec![opencode_db_path(&opencode_data, value)], "env")
     } else {
         (vec![opencode_data.join("opencode.db")], "default")
     };

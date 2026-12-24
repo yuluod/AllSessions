@@ -45,7 +45,7 @@ fn resume_target(summary: &Value) -> Result<(&'static str, &str), &'static str> 
         return Err("会话 ID 包含无法安全传递的字符");
     }
     let template = resume_template(kind)
-        .filter(|_| kind != "devin" || summary["resume_supported"] == true)
+        .filter(|_| !matches!(kind, "devin" | "hermes") || summary["resume_supported"] == true)
         .ok_or("该会话不支持终端恢复")?;
     Ok((template, id))
 }
@@ -76,6 +76,16 @@ fn is_safe_session_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'))
+}
+
+/// profile 名只允许安全字符，供 `hermes -p <profile>` 拼入命令行。
+/// 扫描端（sessions::hermes）与恢复端共用同一判定，避免两侧放宽程度漂移。
+pub(crate) fn is_safe_profile_name(profile: &str) -> bool {
+    !profile.is_empty()
+        && !profile.starts_with('-')
+        && profile
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// 当前平台可选的终端应用，供设置界面渲染选项。
@@ -185,6 +195,7 @@ pub fn resume_session(summary: &Value, terminal: &str, custom: &str) -> Result<V
         "qoder" | "qoder_cn" => {
             qoder_resume_from_summary(summary, id).map_err(ApiError::invalid)?
         }
+        "hermes" => hermes_resume_command(summary, id).map_err(ApiError::invalid)?,
         _ => format!("{template} {id}"),
     };
     let cwd = summary["cwd"].as_str().unwrap_or_default();
@@ -256,6 +267,19 @@ fn qoder_resume_from_summary(summary: &Value, id: &str) -> Result<String, String
     let config_dir = qoder_config_dir(Path::new(file_path))
         .ok_or_else(|| "无法从会话文件定位 Qoder CLI 数据根，请重新扫描后再恢复".to_string())?;
     qoder_resume_command(kind, id, &config_dir, &|name| command_exists(name))
+}
+
+/// Hermes 恢复命令：命名 profile 是独立数据目录，用官方 wrapper 的
+/// `-p <profile>` 指向它；主库会话直接按 id 恢复。
+fn hermes_resume_command(summary: &Value, id: &str) -> Result<String, String> {
+    let profile = summary["profile"].as_str().unwrap_or_default();
+    if profile.is_empty() {
+        return Ok(format!("hermes --resume {id}"));
+    }
+    if !is_safe_profile_name(profile) {
+        return Err("profile 名称包含无法安全传递的字符".to_string());
+    }
+    Ok(format!("hermes -p {profile} --resume {id}"))
 }
 
 /// `--config-dir` 的路径按目标 shell 转义：Windows 终端统一走 `cmd /k`（双引号），
@@ -613,6 +637,40 @@ mod tests {
                 quote_terminal_path(&home.join(".qoder-cn"))
             )
         );
+    }
+
+    #[test]
+    fn hermes恢复命令携带命名profile且校验安全字符() {
+        let profile =
+            json!({"source_kind":"hermes","id":"abc","profile":"coder","resume_supported":true});
+        assert_eq!(
+            hermes_resume_command(&profile, "abc").unwrap(),
+            "hermes -p coder --resume abc"
+        );
+        let main_db = json!({"source_kind":"hermes","id":"abc","resume_supported":true});
+        assert_eq!(
+            hermes_resume_command(&main_db, "abc").unwrap(),
+            "hermes --resume abc"
+        );
+        let unsafe_profile =
+            json!({"source_kind":"hermes","id":"abc","profile":"a b","resume_supported":true});
+        assert!(hermes_resume_command(&unsafe_profile, "abc").is_err());
+        for profile_name in ["-p", "a;b", "a/b", "中文"] {
+            assert!(
+                !is_safe_profile_name(profile_name),
+                "{profile_name} 不应通过 profile 名校验"
+            );
+        }
+        assert!(is_safe_profile_name("coder-work.2"));
+    }
+
+    #[test]
+    fn hermes恢复门控要求resume_supported标记() {
+        // 扫描端仅在默认环境（HERMES_HOME 或平台默认目录）标记可恢复；
+        // 非默认环境的库未标记时拒绝生成命令。
+        let gated = json!({"source_kind":"hermes","id":"abc","resume_supported":false});
+        assert_eq!(resume_target(&gated), Err("该会话不支持终端恢复"));
+        assert!(!session_resume_supported(&gated));
     }
 
     #[test]

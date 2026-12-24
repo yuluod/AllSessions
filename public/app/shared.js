@@ -451,7 +451,12 @@ export function resumeCommandForSession(summary) {
     case "copilot":
       return `copilot --resume ${sessionId}`;
     case "hermes":
-      return `hermes --resume ${sessionId}`;
+      // 命名 profile 是独立数据目录，恢复需带官方 wrapper 的 -p 参数；
+      // 非默认环境的库由扫描端标记 resume_supported=false，按钮随之禁用。
+      if (summary.resume_supported === false) return null;
+      return summary.profile
+        ? `hermes -p ${summary.profile} --resume ${sessionId}`
+        : `hermes --resume ${sessionId}`;
     case "codebuddy":
       return `codebuddy --resume ${sessionId}`;
     case "qoder":

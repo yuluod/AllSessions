@@ -510,15 +510,17 @@ impl ReplayedChat {
     /// 上游 orderIds：按给定 id 序列重排，未提及的记录保持当前顺序作为前缀，
     /// 提及但不存在的 id 忽略。
     fn reorder(&mut self, order_ids: &[Value]) {
+        // Map insertion in upstream keeps the first occurrence of each ID.
+        let mut mentioned = BTreeSet::new();
         let ordered = order_ids
             .iter()
             .filter_map(Value::as_str)
             .filter_map(|id| self.message_ids.get(id).copied())
+            .filter(|index| mentioned.insert(*index))
             .collect::<Vec<_>>();
         if ordered.is_empty() {
             return;
         }
-        let mentioned = ordered.iter().copied().collect::<BTreeSet<usize>>();
         let mut messages = Vec::with_capacity(self.messages.len());
         let mut message_bytes = Vec::with_capacity(self.message_bytes.len());
         for index in 0..self.messages.len() {
@@ -3510,6 +3512,33 @@ mod tests {
             .map(|record| record["id"].clone())
             .collect::<Vec<_>>();
         assert_eq!(ids, ["m3", "m2"]);
+    }
+
+    #[test]
+    fn patch重复排序id不复制消息且删除不残留() {
+        let mut chat = super::ReplayedChat::default();
+        for id in ["m1", "m2", "m3"] {
+            chat.upsert_message(json!({"id":id,"type":"user","content":id}))
+                .unwrap();
+        }
+        let retained = chat.retained_bytes;
+        chat.apply_patch(&json!({"orderIds":["m2","m3","m2","missing"]}))
+            .unwrap();
+        let ids = chat
+            .messages
+            .iter()
+            .map(|record| record["id"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["m1", "m2", "m3"]);
+        assert_eq!(chat.retained_bytes, retained);
+        assert_eq!(
+            chat.retained_bytes,
+            chat.message_bytes.iter().sum::<usize>()
+        );
+        chat.apply_patch(&json!({"removeIds":["m2"]})).unwrap();
+        assert!(chat.messages.iter().all(|record| record["id"] != "m2"));
+        assert_eq!(chat.messages.len(), 2);
+        assert!(!chat.message_ids.contains_key("m2"));
     }
 
     #[test]

@@ -948,17 +948,13 @@ pub(super) fn read_attachment(locator: &DetailLocator, request: &Value) -> Resul
             .strip_prefix("media:")
             .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .ok_or(attachment::INVALID_LOCATOR)?;
-        let bytes: Vec<u8> = transaction
-            .query_row(
-                "select b.data from blob b join blob_ref r on r.hash = b.hash
-             where r.session_id = ?1 and r.message_id = ?2 and b.hash = ?3
-               and b.bytes = length(b.data) and b.bytes between 1 and ?4",
-                rusqlite::params![locator.session_id, message_id, hash, MAX_IMAGE_BYTES as i64],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(error_text)?
-            .ok_or("图片已不存在、引用已失效或体积超过 8 MiB")?;
+        let bytes = read_media_bytes(
+            &transaction,
+            &locator.database_path,
+            &locator.session_id,
+            message_id,
+            hash,
+        )?;
         return attachment::image_value_from_bytes(&bytes, MAX_IMAGE_BYTES, None);
     }
     attachment::image_value_from_data(
@@ -966,6 +962,75 @@ pub(super) fn read_attachment(locator: &DetailLocator, request: &Value) -> Resul
         file["mime"].as_str(),
         MAX_IMAGE_BYTES,
     )
+}
+
+/// 读取 `media:<hash>` 的字节。OpenCode v2.6.7 起新媒体写入
+/// blob_v2/blob_ref_v2：元数据在库内、字节在 `<数据库目录>/blobs/<hash>`
+/// 文件（hash 即文件名），旧版字节仍在 blob.data。两代表可能并存，也可能
+/// 缺失其一（v2-only 新库或纯旧库），按表存在性查询；v2 元数据命中但文件
+/// 不可读时回落旧表，与上游 read() 的回落一致。归属始终由
+/// blob_ref_v2.session_id/message_id（或旧 blob_ref）限定，不跨会话取图。
+fn read_media_bytes(
+    connection: &Connection,
+    database_path: &Path,
+    session_id: &str,
+    message_id: &str,
+    hash: &str,
+) -> Result<Vec<u8>, String> {
+    let miss = || "图片已不存在、引用已失效或体积超过 8 MiB".to_string();
+    let table_present = |name: &str| {
+        connection
+            .query_row(
+                "select count(*) from sqlite_master where type = 'table' and name = ?1",
+                [name],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count == 1)
+            .unwrap_or(false)
+    };
+    if table_present("blob_v2") && table_present("blob_ref_v2") {
+        let declared: Option<i64> = connection
+            .query_row(
+                "select bv.bytes from blob_v2 bv join blob_ref_v2 r on r.blob_id = bv.id
+                 where r.session_id = ?1 and r.message_id = ?2 and bv.hash = ?3
+                   and bv.bytes between 1 and ?4",
+                rusqlite::params![session_id, message_id, hash, MAX_IMAGE_BYTES as i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(error_text)?;
+        if let Some(declared) = declared {
+            // 字节在库外文件：先核对文件尺寸再读取，避免超限文件进内存。
+            let path = database_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("blobs")
+                .join(hash);
+            let readable = std::fs::metadata(&path)
+                .map(|metadata| metadata.is_file() && metadata.len() == declared as u64)
+                .unwrap_or(false);
+            if readable
+                && let Ok(bytes) = std::fs::read(&path)
+                && bytes.len() == declared as usize
+            {
+                return Ok(bytes);
+            }
+        }
+    }
+    if table_present("blob") && table_present("blob_ref") {
+        return connection
+            .query_row(
+                "select b.data from blob b join blob_ref r on r.hash = b.hash
+                 where r.session_id = ?1 and r.message_id = ?2 and b.hash = ?3
+                   and b.bytes = length(b.data) and b.bytes between 1 and ?4",
+                rusqlite::params![session_id, message_id, hash, MAX_IMAGE_BYTES as i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(error_text)?
+            .ok_or_else(miss);
+    }
+    Err(miss())
 }
 
 pub(super) fn visit_detail(
@@ -1198,6 +1263,149 @@ mod tests {
             .execute_batch("drop table session; drop table message; drop table part;")
             .unwrap();
         assert_eq!(parse_source_uncached(&source).unwrap().sessions.len(), 1);
+    }
+
+    #[test]
+    fn v2媒体从库外文件读取且旧表可缺失() {
+        use crate::sessions::tests::{TEST_IMAGE, TEST_IMAGE_BYTES};
+        use sha2::{Digest, Sha256};
+        let (directory, source) = fixture();
+        let connection = Connection::open(&source.root).unwrap();
+        connection
+            .execute_batch(
+                "create table session_v2 as select * from session where 0;
+                 create table session_message (id text primary key, session_id text, type text, seq integer,
+                     time_created integer, time_updated integer, data text);
+                 create table session_part (message_id text, session_id text, ordinal integer, type text,
+                     call_id text, time_created integer, time_updated integer, data text,
+                     primary key(message_id, ordinal));
+                 create table blob_v2 (id text primary key, session_id text, hash text,
+                     mime text, bytes integer);
+                 create table blob_ref_v2 (session_id text, message_id text, blob_id text, seq integer,
+                     primary key(session_id, message_id, blob_id));
+                 create table blob (hash text primary key, mime text, bytes integer, data blob);
+                 create table blob_ref (session_id text, message_id text, hash text,
+                     primary key(session_id, message_id, hash));
+                 insert into session_v2 values ('ses_main', null, '/new', null, null, null, 1760514473000, 1760514490000);",
+            )
+            .unwrap();
+        let hash: String = Sha256::digest(TEST_IMAGE_BYTES)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        // v2：id 与 hash 不同，证明 join 走 blob_id；字节在库外 blobs/<hash> 文件。
+        connection
+            .execute(
+                "insert into blob_v2 values ('bl_1', 'ses_main', ?1, 'image/png', ?2)",
+                params![hash, TEST_IMAGE_BYTES.len() as i64],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "insert into blob_ref_v2 values ('ses_main', 'msg_z', 'bl_1', 1)",
+                [],
+            )
+            .unwrap();
+        std::fs::create_dir_all(directory.path().join("blobs")).unwrap();
+        std::fs::write(directory.path().join("blobs").join(&hash), TEST_IMAGE_BYTES).unwrap();
+        // 旧代表会话继续用旧表字节（GIF 魔数，避免与 v2 的 hash 撞名）。
+        let legacy_hash: String = Sha256::digest(b"GIF89a\0\0")
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        connection
+            .execute(
+                "insert into blob values (?1, 'image/gif', 8, ?2)",
+                params![legacy_hash, &b"GIF89a\0\0"[..]],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "insert into blob_ref values ('ses_child', 'msg_child', ?1)",
+                [&legacy_hash],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "insert into message values ('msg_child', 'ses_child', 1760514475000, ?1)",
+                [json!({"role":"user","time":{"created":1_787_184_004_000_i64}}).to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "insert into part values ('prt_child', 'msg_child', 'ses_child', 1760514475000, ?1)",
+                [json!({"type":"tool","callID":"call_child","tool":"bash","state":{"status":"completed","input":{"command":"pwd"},"output":"ok","content":[
+                    {"type":"file","name":"旧图.gif","mime":"image/gif","uri":format!("media:{legacy_hash}")}
+                ]}}).to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "insert into session_message values ('msg_z', 'ses_main', 'user', 1, 1760514473000, 1760514473000, ?1)",
+                [json!({"text":"合成新版提问", "files":[{"name":"图.png","mime":"image/png","uri":format!("media:{hash}")}]}).to_string()],
+            )
+            .unwrap();
+
+        let parsed = parse_source_uncached(&source).unwrap();
+        let main = parsed
+            .sessions
+            .iter()
+            .find(|session| session.summary["id"] == "ses_main")
+            .unwrap();
+        let child = parsed
+            .sessions
+            .iter()
+            .find(|session| session.summary["id"] == "ses_child")
+            .unwrap();
+        let main_detail = visit_detail(&source, &main.detail_locator, &mut |_| {}).unwrap();
+        let read_main = |request| super::read_attachment(&main.detail_locator, request);
+        let v2_blob = &main_detail["conversation_messages"][1]["attachments"][0]["locator"];
+        assert_eq!(read_main(v2_blob).unwrap()["data_url"], TEST_IMAGE);
+        // 旧代表会话经旧表回落读取。
+        let child_detail = visit_detail(&source, &child.detail_locator, &mut |_| {}).unwrap();
+        let read_child = |request| super::read_attachment(&child.detail_locator, request);
+        let legacy_blob = child_detail["conversation_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| {
+                message["attachments"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+            })
+            .unwrap()["attachments"][0]["locator"]
+            .clone();
+        let legacy_value = read_child(&legacy_blob).unwrap()["data_url"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(legacy_value.starts_with("data:image/gif;base64,"));
+
+        // 归属校验：v2 引用改挂其他会话后不可读。
+        connection
+            .execute("update blob_ref_v2 set session_id = 'ses_child'", [])
+            .unwrap();
+        assert!(read_main(v2_blob).is_err());
+        connection
+            .execute("update blob_ref_v2 set session_id = 'ses_main'", [])
+            .unwrap();
+        // 元数据声明的字节数与文件不符时回落旧表并最终报错。
+        connection
+            .execute("update blob_v2 set bytes = 9 where id = 'bl_1'", [])
+            .unwrap();
+        assert!(read_main(v2_blob).is_err());
+        connection
+            .execute("update blob_v2 set bytes = 8 where id = 'bl_1'", [])
+            .unwrap();
+        // 库外文件缺失时报错而非裸抛 IO 细节。
+        std::fs::remove_file(directory.path().join("blobs").join(&hash)).unwrap();
+        assert!(read_main(v2_blob).is_err());
+        std::fs::write(directory.path().join("blobs").join(&hash), TEST_IMAGE_BYTES).unwrap();
+        // 旧表整体缺失（v2-only 新库）不再抛 no such table，v2 读取不受影响。
+        connection
+            .execute_batch("drop table blob; drop table blob_ref;")
+            .unwrap();
+        assert_eq!(read_main(v2_blob).unwrap()["data_url"], TEST_IMAGE);
     }
 
     fn fixture() -> (tempfile::TempDir, Source) {

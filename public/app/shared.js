@@ -449,7 +449,11 @@ export function resumeCommandForSession(summary) {
         ? `devin --resume ${sessionId}`
         : null;
     case "copilot":
-      return `copilot --resume ${sessionId}`;
+      // 后端从所选记录推导真实 Home；不为旧缓存或不可恢复目录猜测命令。
+      return summary.resume_supported === true &&
+        typeof summary.copilot_resume_command === "string"
+        ? summary.copilot_resume_command
+        : null;
     case "hermes":
       return `hermes --resume ${sessionId}`;
     case "codebuddy":

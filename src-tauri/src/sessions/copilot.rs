@@ -394,7 +394,7 @@ fn build_state(path: &Path, meta: &WorkspaceMeta) -> Result<ParseState, String> 
     Ok(state)
 }
 
-fn apply_workspace_meta(summary: &mut Value, meta: &WorkspaceMeta) {
+fn apply_workspace_meta(summary: &mut Value, meta: &WorkspaceMeta, path: &Path) {
     // 标题优先用用户命名，其次 Copilot 生成的摘要，最后回退到首条用户消息。
     if let Some(title) = [&meta.name, &meta.summary]
         .into_iter()
@@ -403,13 +403,17 @@ fn apply_workspace_meta(summary: &mut Value, meta: &WorkspaceMeta) {
         summary["title"] = Value::String(compact_title(title, 90));
     }
     summary["source_read_only"] = Value::Bool(true);
+    let command =
+        crate::resume::copilot_resume_command(path, summary["id"].as_str().unwrap_or_default());
+    summary["resume_supported"] = Value::Bool(command.is_some());
+    summary["copilot_resume_command"] = json!(command);
 }
 
 pub(super) fn parse_summary(path: &Path, source: &Source) -> Result<(Value, String), String> {
     let meta = workspace_meta(path);
     let state = build_state(path, &meta)?;
     let mut summary = state.summary(path, source);
-    apply_workspace_meta(&mut summary, &meta);
+    apply_workspace_meta(&mut summary, &meta, path);
     let mut search = summary_search_text(&summary);
     append_limited(
         &mut search,
@@ -606,7 +610,7 @@ pub(super) fn visit_detail(
         marker["payload"]["omitted_events"] = json!(omitted_events);
     }
     let mut summary = state.summary(path, source);
-    apply_workspace_meta(&mut summary, &meta);
+    apply_workspace_meta(&mut summary, &meta, path);
     if omitted_messages + omitted_events > 0 {
         summary["detail_truncated"] = Value::Bool(true);
     }
@@ -654,6 +658,32 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn 自定义_home_的摘要与详情含同一恢复命令() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("custom home");
+        let root = home.join("session-state");
+        let path = write_session(
+            &root,
+            "test-id",
+            "{\"type\":\"session.start\",\"data\":{\"sessionId\":\"test-id\"}}\n",
+            "id: test-id\n",
+        );
+        let (summary, _) = parse_summary(&path, &source(&root)).unwrap();
+        let detail = parse_detail(&path, &source(&root)).unwrap();
+        assert_eq!(summary["resume_supported"], true);
+        assert_eq!(
+            summary["copilot_resume_command"],
+            detail["summary"]["copilot_resume_command"]
+        );
+        assert_eq!(
+            summary["copilot_resume_command"],
+            crate::resume::copilot_resume_command(&path, "test-id").unwrap()
+        );
+        assert!(crate::resume::session_resume_supported(&summary));
+    }
+
+    #[test]
     fn 解析事件流并合并工作区元数据() {
         let directory = tempdir().unwrap();
         let path = write_session(
@@ -681,6 +711,8 @@ mod tests {
         assert_eq!(summary["title"], "修复登录缺陷并补充测试");
         assert_eq!(summary["source_kind"], "copilot");
         assert_eq!(summary["source_read_only"], true);
+        assert_eq!(summary["resume_supported"], false);
+        assert!(summary["copilot_resume_command"].is_null());
         assert_eq!(summary["model_provider"], "github");
         assert_eq!(summary["originator"], "copilot_cli");
         // user + assistant 文本 + 工具调用 + 工具结果 = 4 条消息；

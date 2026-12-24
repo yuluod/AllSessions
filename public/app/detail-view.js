@@ -200,7 +200,10 @@ export function renderDetailTags(summary) {
 
   if (summary.id) {
     const shortId = summary.id.length > 8 ? summary.id.slice(0, 8) : summary.id;
-    const resumeCmd = resumeCommandForSession(summary);
+    // Qoder 的恢复命令依赖后端探测的 CLI 和扫描根；这里只复制 ID。
+    const resumeCmd = ["qoder", "qoder_cn"].includes(sourceKindValue(summary))
+      ? null
+      : resumeCommandForSession(summary);
     const idTag = document.createElement("button");
     idTag.type = "button";
     idTag.className = "detail-tag tag-session-id";

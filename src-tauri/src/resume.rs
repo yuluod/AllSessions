@@ -217,15 +217,12 @@ pub fn resume_session(summary: &Value, terminal: &str, custom: &str) -> Result<V
 /// 找不到 projects 层级说明该根不是标准布局，返回 None 让调用方拒绝恢复，
 /// 而不是猜测数据根把会话恢复到另一套数据上。
 fn qoder_config_dir(file_path: &Path) -> Option<PathBuf> {
-    file_path
-        .ancestors()
-        .find(|ancestor| {
-            ancestor
-                .file_name()
-                .and_then(|value| value.to_str())
-                .is_some_and(|value| value == "projects")
-        })
-        .and_then(|projects| projects.parent())
+    let projects = file_path.parent()?.parent()?;
+    if projects.file_name()?.to_str()? != "projects" {
+        return None;
+    }
+    projects
+        .parent()
         .map(Path::to_path_buf)
         .filter(|root| !root.as_os_str().is_empty())
 }
@@ -568,7 +565,7 @@ fn spawn_in_terminal(
     Err(ApiError::from("未找到可用的终端模拟器"))
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(unix)]
 fn command_exists(name: &str) -> bool {
     Command::new("which")
         .arg(name)
@@ -624,6 +621,14 @@ mod tests {
         assert_eq!(
             qoder_config_dir(&custom.join("projects/demo/same.jsonl")),
             Some(custom.to_path_buf())
+        );
+        assert_eq!(
+            qoder_config_dir(&custom.join("projects/projects/same.jsonl")),
+            Some(custom.to_path_buf())
+        );
+        assert_eq!(
+            qoder_config_dir(&custom.join("projects/demo/nested/same.jsonl")),
+            None
         );
         // 非标准布局（无 projects 层级）不猜测数据根。
         assert_eq!(

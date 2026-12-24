@@ -4,6 +4,7 @@
 //! 不接受前端传入的任意命令字符串。
 
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::ApiError;
@@ -27,7 +28,9 @@ fn resume_template(kind: &str) -> Option<&'static str> {
         "copilot" => "copilot --resume",
         "hermes" => "hermes --resume",
         "codebuddy" => "codebuddy --resume",
-        "qoder" => "qodercli --resume",
+        // Qoder 展示口径用官方命令；实际命令由 qoder_resume_command 按安装的
+        // 可执行文件与数据根构造（新版 qoder 支持 --config-dir，旧别名仅兜底默认根）。
+        "qoder" => "qoder --resume",
         "qoder_cn" => "qoderclicn --resume",
         // Antigravity CLI（agy）支持通过 `--resume <conversation_id>` 恢复指定会话。
         "antigravity" => "agy --resume",
@@ -53,7 +56,8 @@ pub(crate) fn session_resume_supported(summary: &Value) -> bool {
 }
 
 /// POSIX shell 单引号转义：' → '\''。
-/// 仅 Unix 终端分支使用；Windows 下缺失此门控会因死代码被 -D warnings 拒绝。
+/// Unix 终端分支与 --config-dir 路径转义共用；Windows 下缺失此门控会因
+/// 死代码被 -D warnings 拒绝。
 #[cfg(unix)]
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -177,7 +181,12 @@ fn terminal_option_values() -> &'static [(&'static str, &'static str)] {
 /// 返回实际下发的命令文本，供前端展示。
 pub fn resume_session(summary: &Value, terminal: &str, custom: &str) -> Result<Value, ApiError> {
     let (template, id) = resume_target(summary).map_err(ApiError::invalid)?;
-    let command = format!("{template} {id}");
+    let command = match summary["source_kind"].as_str().unwrap_or_default() {
+        "qoder" | "qoder_cn" => {
+            qoder_resume_from_summary(summary, id).map_err(ApiError::invalid)?
+        }
+        _ => format!("{template} {id}"),
+    };
     let cwd = summary["cwd"].as_str().unwrap_or_default();
 
     if terminal == "custom" && custom.trim().is_empty() {
@@ -185,6 +194,81 @@ pub fn resume_session(summary: &Value, terminal: &str, custom: &str) -> Result<V
     }
     spawn_in_terminal(&command, cwd, terminal, custom.trim())?;
     Ok(json!({ "ok": true, "command": command }))
+}
+
+/// 从会话文件路径推导 Qoder CLI 数据根。会话文件位于
+/// `<数据根>/projects/<slug>/<id>.jsonl`（workbuddy::sessions_root 的互逆推导）；
+/// 找不到 projects 层级说明该根不是标准布局，返回 None 让调用方拒绝恢复，
+/// 而不是猜测数据根把会话恢复到另一套数据上。
+fn qoder_config_dir(file_path: &Path) -> Option<PathBuf> {
+    file_path
+        .ancestors()
+        .find(|ancestor| {
+            ancestor
+                .file_name()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value == "projects")
+        })
+        .and_then(|projects| projects.parent())
+        .map(Path::to_path_buf)
+        .filter(|root| !root.as_os_str().is_empty())
+}
+
+/// Qoder 恢复命令构造。新版官方 CLI 为 `qoder`，支持 `--config-dir` 显式指定
+/// 数据根，始终携带以对齐扫描根；旧别名 qodercli/qoderclicn 的能力未证实，
+/// 仅在数据根为对应平台默认值时兜底，否则拒绝恢复。
+fn qoder_resume_command(
+    kind: &str,
+    id: &str,
+    config_dir: &Path,
+    installed: &dyn Fn(&str) -> bool,
+) -> Result<String, String> {
+    let cn = kind == "qoder_cn";
+    let legacy = if cn { "qoderclicn" } else { "qodercli" };
+    let default_root = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(if cn { ".qoder-cn" } else { ".qoder" });
+    if installed("qoder") {
+        return Ok(format!(
+            "qoder --config-dir {} --resume {id}",
+            quote_terminal_path(config_dir)
+        ));
+    }
+    if installed(legacy) {
+        if config_dir == default_root {
+            return Ok(format!("{legacy} --resume {id}"));
+        }
+        return Err(format!(
+            "检测到旧版 {legacy}，无法对齐自定义数据根；请安装新版 qoder CLI 后重试"
+        ));
+    }
+    Err(if cn {
+        "未找到可恢复 Qoder CN 会话的 CLI（尝试 qoderclicn 或 qoder）".to_string()
+    } else {
+        "未找到 Qoder CLI（尝试 qoder 或 qodercli）".to_string()
+    })
+}
+
+/// 汇总 summary 中的会话文件路径与当前机器的 CLI 安装情况，构造 Qoder 恢复命令。
+fn qoder_resume_from_summary(summary: &Value, id: &str) -> Result<String, String> {
+    let kind = summary["source_kind"].as_str().unwrap_or_default();
+    let file_path = summary["file_path"].as_str().unwrap_or_default();
+    let config_dir = qoder_config_dir(Path::new(file_path))
+        .ok_or_else(|| "无法从会话文件定位 Qoder CLI 数据根，请重新扫描后再恢复".to_string())?;
+    qoder_resume_command(kind, id, &config_dir, &|name| command_exists(name))
+}
+
+/// `--config-dir` 的路径按目标 shell 转义：Windows 终端统一走 `cmd /k`（双引号），
+/// 其余平台经 `bash -c` 执行（单引号）。
+#[cfg(target_os = "windows")]
+fn quote_terminal_path(path: &Path) -> String {
+    cmd_quote(&path.to_string_lossy())
+}
+
+/// `--config-dir` 的路径按目标 shell 转义（见 Windows 版说明）。
+#[cfg(not(target_os = "windows"))]
+fn quote_terminal_path(path: &Path) -> String {
+    shell_quote(&path.to_string_lossy())
 }
 
 #[cfg(target_os = "macos")]
@@ -460,7 +544,7 @@ mod tests {
             ("zcode", "abc", "zcode --resume"),
             ("hermes", "abc", "hermes --resume"),
             ("codebuddy", "abc", "codebuddy --resume"),
-            ("qoder", "abc", "qodercli --resume"),
+            ("qoder", "abc", "qoder --resume"),
             ("qoder_cn", "abc", "qoderclicn --resume"),
             ("minimax_code", "abc", "mcode --session"),
             ("devin", "trusted-judo", "devin --resume"),
@@ -471,6 +555,64 @@ mod tests {
         }
         let unknown = json!({"source_kind":"unknown","id":"abc"});
         assert_eq!(resume_target(&unknown), Err("该会话不支持终端恢复"));
+    }
+
+    #[test]
+    fn qoder数据根从会话文件路径推导() {
+        let custom = Path::new("/fixtures/qoder-root");
+        assert_eq!(
+            qoder_config_dir(&custom.join("projects/demo/same.jsonl")),
+            Some(custom.to_path_buf())
+        );
+        // 非标准布局（无 projects 层级）不猜测数据根。
+        assert_eq!(
+            qoder_config_dir(Path::new("/fixtures/other/same.jsonl")),
+            None
+        );
+        assert_eq!(qoder_config_dir(Path::new("")), None);
+    }
+
+    #[test]
+    fn qoder恢复命令按安装能力与数据根构造() {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let custom = home.join("allsessions-qoder-fixture");
+        let all = |name: &str| matches!(name, "qoder" | "qodercli" | "qoderclicn");
+        // 新版 CLI：始终显式携带 --config-dir 对齐扫描根。
+        assert_eq!(
+            qoder_resume_command("qoder", "abc", &custom, &all).unwrap(),
+            format!(
+                "qoder --config-dir {} --resume abc",
+                quote_terminal_path(&custom)
+            )
+        );
+        // 旧别名仅在数据根为平台默认值时兜底。
+        assert_eq!(
+            qoder_resume_command("qoder", "abc", &home.join(".qoder"), &|name| name
+                == "qodercli")
+            .unwrap(),
+            "qodercli --resume abc"
+        );
+        assert!(qoder_resume_command("qoder", "abc", &custom, &|name| name == "qodercli").is_err());
+        assert!(qoder_resume_command("qoder", "abc", &custom, &|_| false).is_err());
+        assert_eq!(
+            qoder_resume_command("qoder_cn", "abc", &home.join(".qoder-cn"), &|name| name
+                == "qoderclicn")
+            .unwrap(),
+            "qoderclicn --resume abc"
+        );
+        assert!(
+            qoder_resume_command("qoder_cn", "abc", &custom, &|name| name == "qoderclicn").is_err()
+        );
+        // CN 侧旧别名缺失时由新版 qoder 携带 CN 数据根接管。
+        assert_eq!(
+            qoder_resume_command("qoder_cn", "abc", &home.join(".qoder-cn"), &|name| name
+                == "qoder")
+            .unwrap(),
+            format!(
+                "qoder --config-dir {} --resume abc",
+                quote_terminal_path(&home.join(".qoder-cn"))
+            )
+        );
     }
 
     #[test]
@@ -491,6 +633,8 @@ mod tests {
             "hermes",
             "minimax_code",
             "antigravity",
+            "qoder",
+            "qoder_cn",
         ] {
             assert!(
                 session_resume_supported(
@@ -505,6 +649,8 @@ mod tests {
             "kilo",
             "deepseek",
             "claude_cowork",
+            "qoder_ide",
+            "qoder_desktop",
         ] {
             assert!(
                 !session_resume_supported(

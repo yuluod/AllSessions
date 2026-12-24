@@ -455,7 +455,8 @@ export function resumeCommandForSession(summary) {
     case "codebuddy":
       return `codebuddy --resume ${sessionId}`;
     case "qoder":
-      return `qodercli --resume ${sessionId}`;
+      // 展示口径用官方命令；实际命令由后端按安装的可执行文件与数据根构造。
+      return `qoder --resume ${sessionId}`;
     case "qoder_cn":
       return `qoderclicn --resume ${sessionId}`;
     case "antigravity":

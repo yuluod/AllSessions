@@ -26,7 +26,7 @@ fn resume_template(kind: &str) -> Option<&'static str> {
         // Devin CLI 的会话 id 即 `devin --resume <slug>` 所需的标识。
         "devin" => "devin --resume",
         "copilot" => "copilot --resume",
-        "hermes" => "hermes --resume",
+        "hermes" => "hermes -p default --resume",
         "codebuddy" => "codebuddy --resume",
         // Qoder 展示口径用官方命令；实际命令由 qoder_resume_command 按安装的
         // 可执行文件与数据根构造（新版 qoder 支持 --config-dir，旧别名仅兜底默认根）。
@@ -81,11 +81,16 @@ fn is_safe_session_id(id: &str) -> bool {
 /// profile 名只允许安全字符，供 `hermes -p <profile>` 拼入命令行。
 /// 扫描端（sessions::hermes）与恢复端共用同一判定，避免两侧放宽程度漂移。
 pub(crate) fn is_safe_profile_name(profile: &str) -> bool {
-    !profile.is_empty()
-        && !profile.starts_with('-')
+    // 与 Hermes v1.1.0 PROFILE_ID_RE 一致，避免 CLI 小写归一化后指向别的库。
+    profile != "default"
+        && profile.len() <= 64
         && profile
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .as_bytes()
+            .first()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && profile
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
 }
 
 /// 当前平台可选的终端应用，供设置界面渲染选项。
@@ -272,14 +277,46 @@ fn qoder_resume_from_summary(summary: &Value, id: &str) -> Result<String, String
 /// Hermes 恢复命令：命名 profile 是独立数据目录，用官方 wrapper 的
 /// `-p <profile>` 指向它；主库会话直接按 id 恢复。
 fn hermes_resume_command(summary: &Value, id: &str) -> Result<String, String> {
-    let profile = summary["profile"].as_str().unwrap_or_default();
-    if profile.is_empty() {
-        return Ok(format!("hermes --resume {id}"));
+    hermes_resume_command_in_root(summary, id, &crate::sessions::hermes_default_root())
+}
+
+pub(crate) fn hermes_database_matches_root(
+    database: &Path,
+    profile: Option<&str>,
+    root: &Path,
+) -> bool {
+    // 上游将 profile 形状的 HERMES_HOME 解析回其根目录；显式 -p 再选择该根下的库。
+    let root = if root
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        == Some("profiles")
+    {
+        root.parent().and_then(Path::parent).unwrap_or(root)
+    } else {
+        root
+    };
+    let expected = match profile {
+        Some(profile) if is_safe_profile_name(profile) => {
+            root.join("profiles").join(profile).join("state.db")
+        }
+        Some(_) => return false,
+        None => root.join("state.db"),
+    };
+    root.is_absolute() && database == expected
+}
+
+fn hermes_resume_command_in_root(summary: &Value, id: &str, root: &Path) -> Result<String, String> {
+    let profile = summary["profile"].as_str();
+    let database = Path::new(summary["file_path"].as_str().unwrap_or_default());
+    if !hermes_database_matches_root(database, profile, root) {
+        return Err("Hermes 数据目录或 profile 已变更，请重新扫描后再恢复".to_string());
     }
-    if !is_safe_profile_name(profile) {
-        return Err("profile 名称包含无法安全传递的字符".to_string());
-    }
-    Ok(format!("hermes -p {profile} --resume {id}"))
+    // 裸 hermes 会读取 sticky active_profile；主库也必须显式选择 default。
+    Ok(format!(
+        "hermes -p {} --resume {id}",
+        profile.unwrap_or("default")
+    ))
 }
 
 /// `--config-dir` 的路径按目标 shell 转义：Windows 终端统一走 `cmd /k`（双引号），
@@ -566,7 +603,7 @@ mod tests {
             ("codex", "abc", "codex resume"),
             ("codex_archived", "abc", "codex resume"),
             ("zcode", "abc", "zcode --resume"),
-            ("hermes", "abc", "hermes --resume"),
+            ("hermes", "abc", "hermes -p default --resume"),
             ("codebuddy", "abc", "codebuddy --resume"),
             ("qoder", "abc", "qoder --resume"),
             ("qoder_cn", "abc", "qoderclicn --resume"),
@@ -641,27 +678,39 @@ mod tests {
 
     #[test]
     fn hermes恢复命令携带命名profile且校验安全字符() {
-        let profile =
-            json!({"source_kind":"hermes","id":"abc","profile":"coder","resume_supported":true});
+        let root = std::env::temp_dir().join("hermes-fixture");
+        let profile = json!({"source_kind":"hermes","id":"abc","profile":"coder","file_path":root.join("profiles/coder/state.db"),"resume_supported":true});
         assert_eq!(
-            hermes_resume_command(&profile, "abc").unwrap(),
+            hermes_resume_command_in_root(&profile, "abc", &root).unwrap(),
             "hermes -p coder --resume abc"
         );
-        let main_db = json!({"source_kind":"hermes","id":"abc","resume_supported":true});
+        let main_db = json!({"source_kind":"hermes","id":"abc","file_path":root.join("state.db"),"resume_supported":true});
         assert_eq!(
-            hermes_resume_command(&main_db, "abc").unwrap(),
-            "hermes --resume abc"
+            hermes_resume_command_in_root(&main_db, "abc", &root).unwrap(),
+            "hermes -p default --resume abc"
         );
-        let unsafe_profile =
-            json!({"source_kind":"hermes","id":"abc","profile":"a b","resume_supported":true});
-        assert!(hermes_resume_command(&unsafe_profile, "abc").is_err());
-        for profile_name in ["-p", "a;b", "a/b", "中文"] {
+        // 原 summary 即使仍有 true，环境已换时也决不能恢复另一套库。
+        assert!(hermes_resume_command_in_root(&profile, "abc", &root.join("other")).is_err());
+        assert!(hermes_resume_command_in_root(&main_db, "abc", &root.join("other")).is_err());
+        assert_eq!(
+            hermes_resume_command_in_root(&profile, "abc", &root.join("profiles/coder")).unwrap(),
+            "hermes -p coder --resume abc"
+        );
+        for profile_name in [
+            "-p",
+            "a;b",
+            "a/b",
+            "中文",
+            "Coder",
+            "default",
+            "coder.work",
+        ] {
             assert!(
                 !is_safe_profile_name(profile_name),
                 "{profile_name} 不应通过 profile 名校验"
             );
         }
-        assert!(is_safe_profile_name("coder-work.2"));
+        assert!(is_safe_profile_name("coder-work_2"));
     }
 
     #[test]

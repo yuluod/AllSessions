@@ -8,4 +8,4 @@
 
 ## 不支持
 
-永久删除原始数据。位于默认数据环境（`HERMES_HOME` 或平台默认目录）中的库可通过 `hermes --resume <session-id>` 恢复，命名 profile 会话使用官方 wrapper 参数 `hermes -p <profile> --resume <session-id>`；设置覆盖指向其他位置、root 直接指向库文件等非默认环境的库不提供终端恢复（CLI 会连接默认环境的另一套数据），界面上会说明原因。
+永久删除原始数据。位于默认数据环境（`HERMES_HOME` 或平台默认目录）中的库可通过 `hermes -p default --resume <session-id>`（避免跟随 sticky active_profile） 恢复，命名 profile 会话使用官方 wrapper 参数 `hermes -p <profile> --resume <session-id>`；设置覆盖指向其他位置、root 直接指向库文件等非默认环境的库不提供终端恢复（CLI 会连接默认环境的另一套数据），界面上会说明原因。

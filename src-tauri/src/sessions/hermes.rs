@@ -791,7 +791,9 @@ fn hermes_summary(
     }
     // 只有位于 Hermes 默认环境（HERMES_HOME 或平台默认目录）的库才能交给
     // `hermes --resume`；配置覆盖指向别处时 CLI 会连到默认环境另一套数据。
-    let in_default_environment = super::roots::hermes_default_root() == source.root;
+    let default_root = super::roots::hermes_default_root();
+    let in_default_environment = default_root == source.root
+        && crate::resume::hermes_database_matches_root(database, profile, &default_root);
     let profile_resumable = profile
         .map(crate::resume::is_safe_profile_name)
         .unwrap_or(true);
@@ -938,12 +940,17 @@ struct CachedSourceRef<'a> {
 
 /// 缓存指纹版本：summary 引入 profile/key 段与恢复门控字段后递增，
 /// 防止升级后旧缓存按旧 key 与旧门控继续服务。
-const STAMP_VERSION: u32 = 2;
+const STAMP_VERSION: u32 = 3;
 
 /// 覆盖解析读取的全部库文件（主库与各 profile 库）。SQLite 库以 WAL
 /// 模式提交时只追加 -wal 而不改主库，边车也要进指纹。
 fn source_stamp(source: &Source) -> String {
-    let mut stamp = format!("v{STAMP_VERSION};");
+    source_stamp_for_root(source, &super::roots::hermes_default_root())
+}
+
+fn source_stamp_for_root(source: &Source, default_root: &Path) -> String {
+    // resume_supported 随 HERMES_HOME 改变，即使来源文件没有变动也必须失效。
+    let mut stamp = format!("v{STAMP_VERSION};default_root={default_root:?};");
     let mut push = |path: &Path| {
         let mut entry = |path: &Path| {
             if let Ok(metadata) = fs::metadata(path) {
@@ -1514,6 +1521,17 @@ mod tests {
     }
 
     #[test]
+    fn 默认环境变更使缓存指纹失效() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let source = source(root);
+        assert_ne!(
+            source_stamp_for_root(&source, root),
+            source_stamp_for_root(&source, &root.join("another"))
+        );
+    }
+
+    #[test]
     fn schema35迁移库正常读取且委托标记仍生效() {
         let directory = tempdir().unwrap();
         let root = directory.path();
@@ -1521,7 +1539,7 @@ mod tests {
         // v1.1.0 迁移到 schema 35：无 DDL，仅回填 sessions.model_config 的
         // delegate lineage 归属标记（$._delegate_from 指向真正的父会话）。
         connection
-            .execute_batch("pragma user_version = 35;")
+            .execute_batch("create table schema_version (version integer); insert into schema_version values (35);")
             .unwrap();
         connection
             .execute(
@@ -1532,7 +1550,7 @@ mod tests {
         // schema 35 修正后的委托子会话：标记指向正确的父会话。
         connection
             .execute(
-                "insert into sessions (id, source, model_config, started_at) values ('s-child', 'cli', '{\"$._delegate_from\":\"s-parent\"}', 1760000001.0)",
+                "insert into sessions (id, source, model_config, started_at) values ('s-child', 'cli', '{\"_delegate_from\":\"s-parent\"}', 1760000001.0)",
                 [],
             )
             .unwrap();

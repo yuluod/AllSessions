@@ -343,6 +343,15 @@ pub(super) fn read_local_image(
     roots: &[LocalImageRoot<'_>],
     limit: usize,
 ) -> Result<Value, String> {
+    let bytes = read_local_image_bytes(uri, roots, limit)?;
+    image_value_from_bytes(&bytes, limit, None)
+}
+
+pub(super) fn read_local_image_bytes(
+    uri: &str,
+    roots: &[LocalImageRoot<'_>],
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let target = if uri.starts_with("file:") {
         let decoded = percent_encoding::percent_decode_str(uri)
             .decode_utf8()
@@ -459,7 +468,7 @@ pub(super) fn read_local_image(
         }
         // 外部文件必须是实际的二进制图片。
         sniff_image_type(&bytes)?;
-        return image_value_from_bytes(&bytes, limit, None);
+        return Ok(bytes);
     }
     if rejected_storage_alias {
         return Err("图片路径不能包含符号链接".into());

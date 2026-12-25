@@ -571,23 +571,24 @@ mod tests {
         let root = std::env::temp_dir();
         for path in [
             root.join("export").join("id").join("events.jsonl"),
-            root.join("session-state").join("other").join("events.jsonl"),
+            root.join("session-state")
+                .join("other")
+                .join("events.jsonl"),
             root.join("session-state").join("id").join("workspace.yaml"),
         ] {
             let summary = json!({"source_kind":"copilot", "id":"id", "file_path":path, "resume_supported":true});
             assert!(!session_resume_supported(&summary));
             assert!(resume_session(&summary, "auto", "").is_err());
         }
-        assert!(
-            copilot_resume_command(Path::new("session-state/id/events.jsonl"), "id").is_none()
-        );
+        assert!(copilot_resume_command(Path::new("session-state/id/events.jsonl"), "id").is_none());
     }
 
     #[test]
     #[cfg(unix)]
     fn copilot_恢复显式指定并转义选中会话的_home() {
         let path = Path::new("/tmp/custom home's $data/session-state/id/events.jsonl");
-        let summary = json!({"source_kind":"copilot", "id":"id", "file_path":path, "resume_supported":true});
+        let summary =
+            json!({"source_kind":"copilot", "id":"id", "file_path":path, "resume_supported":true});
         assert_eq!(
             resume_command(&summary).unwrap(),
             "env COPILOT_HOME='/tmp/custom home'\\''s $data' copilot --resume id"

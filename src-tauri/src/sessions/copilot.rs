@@ -406,6 +406,13 @@ fn apply_workspace_meta(summary: &mut Value, meta: &WorkspaceMeta, path: &Path) 
     let command =
         crate::resume::copilot_resume_command(path, summary["id"].as_str().unwrap_or_default());
     summary["resume_supported"] = Value::Bool(command.is_some());
+    if command.is_none() {
+        summary["resume_unsupported_reason"] = json!(if cfg!(windows) {
+            "Windows 仅支持默认目录的一键恢复。请在终端将 COPILOT_HOME 设为该会话的配置目录后手动恢复。"
+        } else {
+            "无法确认 Copilot 会话目录与 ID 是否匹配，请检查来源路径和 COPILOT_HOME。"
+        });
+    }
     summary["copilot_resume_command"] = json!(command);
 }
 
@@ -672,6 +679,7 @@ mod tests {
         let (summary, _) = parse_summary(&path, &source(&root)).unwrap();
         let detail = parse_detail(&path, &source(&root)).unwrap();
         assert_eq!(summary["resume_supported"], true);
+        assert!(summary["resume_unsupported_reason"].is_null());
         assert_eq!(
             summary["copilot_resume_command"],
             detail["summary"]["copilot_resume_command"]
@@ -712,6 +720,12 @@ mod tests {
         assert_eq!(summary["source_kind"], "copilot");
         assert_eq!(summary["source_read_only"], true);
         assert_eq!(summary["resume_supported"], false);
+        assert!(
+            summary["resume_unsupported_reason"]
+                .as_str()
+                .unwrap()
+                .contains("COPILOT_HOME")
+        );
         assert!(summary["copilot_resume_command"].is_null());
         assert_eq!(summary["model_provider"], "github");
         assert_eq!(summary["originator"], "copilot_cli");

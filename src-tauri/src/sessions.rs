@@ -84,7 +84,7 @@ pub(crate) use roots::{
 };
 pub(crate) use roots::{
     describe_inherited_sources, describe_protected_sources, describe_sources, expand_tilde,
-    opencode_event_matches, path_identity, root_lists, watch_roots_for,
+    hermes_default_root, opencode_event_matches, path_identity, root_lists, watch_roots_for,
 };
 #[cfg(feature = "mcp-prototype")]
 pub(crate) use roots::{minimax_data_home, qoder_data_home};

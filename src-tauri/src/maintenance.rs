@@ -1182,7 +1182,7 @@ fn hash_file(path: &Path) -> Result<String, String> {
     std::io::copy(&mut file, &mut HashWriter(&mut hash)).map_err(error_text)?;
     Ok(encode_hex(hash.finalize()))
 }
-fn encode_hex(value: impl AsRef<[u8]>) -> String {
+pub(crate) fn encode_hex(value: impl AsRef<[u8]>) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let bytes = value.as_ref();
     let mut output = String::with_capacity(bytes.len() * 2);

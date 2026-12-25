@@ -177,6 +177,23 @@ pub(super) fn zcode_session_db(
     .map(|(_, value)| expand_tilde(PathBuf::from(value)))
 }
 
+pub(super) fn opencode_data_dir(home: &Path) -> PathBuf {
+    env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .map(expand_tilde)
+        .unwrap_or_else(|| home.join(".local").join("share"))
+        .join("opencode")
+}
+
+pub(super) fn opencode_db_path(data_dir: &Path, value: OsString) -> PathBuf {
+    let path = expand_tilde(PathBuf::from(value));
+    if path.is_absolute() {
+        path
+    } else {
+        data_dir.join(path)
+    }
+}
+
 pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Value) {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let codex_home = env::var_os("CODEX_HOME")
@@ -304,11 +321,7 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
     if kimi_origin == "default" && (kimi_home.is_some() || kimi_share.is_some()) {
         kimi_origin = "env";
     }
-    let opencode_data = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .map(expand_tilde)
-        .unwrap_or_else(|| home.join(".local").join("share"))
-        .join("opencode");
+    let opencode_data = opencode_data_dir(&home);
     let (opencode, opencode_origin) = if let Some(roots) = config.get("opencode") {
         (
             roots
@@ -319,15 +332,7 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
             "config",
         )
     } else if let Some(value) = env::var_os("OPENCODE_DB") {
-        let path = expand_tilde(PathBuf::from(value));
-        (
-            vec![if path.is_absolute() {
-                path
-            } else {
-                opencode_data.join(path)
-            }],
-            "env",
-        )
+        (vec![opencode_db_path(&opencode_data, value)], "env")
     } else {
         (vec![opencode_data.join("opencode.db")], "default")
     };
@@ -425,10 +430,7 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
         ],
     );
     let copilot_origin = inherited_origin(copilot_origin, copilot_home.is_some());
-    let hermes_home = env::var_os("HERMES_HOME")
-        .map(PathBuf::from)
-        .map(expand_tilde)
-        .unwrap_or_else(default_hermes_root);
+    let hermes_home = hermes_default_root();
     let (hermes, mut hermes_origin) = resolve_kind(
         config.get("hermes"),
         &["HERMES_SESSIONS_DIR"],
@@ -596,6 +598,16 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
         },
         description,
     )
+}
+
+/// Hermes 默认环境的数据根：`HERMES_HOME` 优先，否则平台默认目录。
+/// 恢复可用性按此判定：只有默认环境里的库才能交给 `hermes --resume`，
+/// 否则 CLI 会连接默认环境的另一套数据。
+pub(crate) fn hermes_default_root() -> PathBuf {
+    env::var_os("HERMES_HOME")
+        .map(PathBuf::from)
+        .map(expand_tilde)
+        .unwrap_or_else(default_hermes_root)
 }
 
 /// Hermes Agent 数据根：Windows 为 `%LOCALAPPDATA%\hermes`，

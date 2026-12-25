@@ -162,6 +162,25 @@ fn state_databases(root: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// profile 库形如 `<root>/profiles/<名称>/state.db`，主库为 `<root>/state.db`。
+/// 返回命名 profile 的目录名；主库或非标准布局（如 root 直接指向库文件）
+/// 返回 None。
+fn profile_name(database: &Path) -> Option<&str> {
+    if database.file_name().and_then(|value| value.to_str()) != Some(STATE_DB) {
+        return None;
+    }
+    let directory = database.parent()?;
+    if directory
+        .parent()?
+        .file_name()
+        .and_then(|value| value.to_str())
+        != Some("profiles")
+    {
+        return None;
+    }
+    directory.file_name().and_then(|value| value.to_str())
+}
+
 fn open_database(path: &Path) -> Result<Connection, String> {
     let connection = Connection::open_with_flags(
         path,
@@ -763,6 +782,30 @@ fn hermes_summary(
     source: &Source,
 ) -> (Value, String) {
     let mut summary = state.summary(database, source);
+    // 命名 profile 是独立数据目录：key 携带 profile 段，避免与主库或其他
+    // profile 的同名会话在入库去重时互相吞掉。
+    let profile = profile_name(database);
+    if let Some(profile) = profile {
+        summary["_key"] = json!(format!("hermes:{profile}:{}", state.id));
+        summary["profile"] = json!(profile);
+    }
+    // 只有位于 Hermes 默认环境（HERMES_HOME 或平台默认目录）的库才能交给
+    // `hermes --resume`；配置覆盖指向别处时 CLI 会连到默认环境另一套数据。
+    let default_root = super::roots::hermes_default_root();
+    let in_default_environment = default_root == source.root
+        && crate::resume::hermes_database_matches_root(database, profile, &default_root);
+    let profile_resumable = profile
+        .map(crate::resume::is_safe_profile_name)
+        .unwrap_or(true);
+    summary["resume_supported"] = Value::Bool(in_default_environment && profile_resumable);
+    if !summary["resume_supported"].as_bool().unwrap_or(false) {
+        let reason = if profile_resumable {
+            "该库不在 Hermes 默认数据目录（HERMES_HOME 或平台默认），恢复会连接默认环境的另一套数据"
+        } else {
+            "profile 名称包含无法安全传递的字符，已禁用终端恢复"
+        };
+        summary["resume_unsupported_reason"] = json!(reason);
+    }
     if !row.title.trim().is_empty() {
         summary["title"] = Value::String(row.title.trim().to_string());
     }
@@ -895,10 +938,19 @@ struct CachedSourceRef<'a> {
     active_paths: &'a BTreeSet<String>,
 }
 
+/// 缓存指纹版本：summary 引入 profile/key 段与恢复门控字段后递增，
+/// 防止升级后旧缓存按旧 key 与旧门控继续服务。
+const STAMP_VERSION: u32 = 3;
+
 /// 覆盖解析读取的全部库文件（主库与各 profile 库）。SQLite 库以 WAL
 /// 模式提交时只追加 -wal 而不改主库，边车也要进指纹。
 fn source_stamp(source: &Source) -> String {
-    let mut stamp = String::new();
+    source_stamp_for_root(source, &super::roots::hermes_default_root())
+}
+
+fn source_stamp_for_root(source: &Source, default_root: &Path) -> String {
+    // resume_supported 随 HERMES_HOME 改变，即使来源文件没有变动也必须失效。
+    let mut stamp = format!("v{STAMP_VERSION};default_root={default_root:?};");
     let mut push = |path: &Path| {
         let mut entry = |path: &Path| {
             if let Ok(metadata) = fs::metadata(path) {
@@ -1151,7 +1203,7 @@ mod tests {
     use rusqlite::{Connection, params};
     use tempfile::tempdir;
 
-    use super::{matches_path, parse_detail, parse_source};
+    use super::{matches_path, parse_detail, parse_source, source_stamp_for_root};
     use crate::sessions::{Source, SourceFormat};
 
     fn source(root: &Path) -> Source {
@@ -1400,9 +1452,62 @@ mod tests {
             )
             .unwrap();
         drop(profile);
+        // 第二个 profile 与 coder 同名会话 id：三者必须独立成键，不能互相吞掉。
+        let work = create_state_db(&root.join("profiles").join("work").join("state.db"), false);
+        work.execute(
+            "insert into sessions (id, source, started_at) values ('s-coder', 'cli', 1760000004.0)",
+            [],
+        )
+        .unwrap();
+        work.execute(
+            "insert into messages (session_id, role, content, timestamp) values ('s-coder', 'user', 'work 消息', 1760000005.0)",
+            [],
+        )
+        .unwrap();
+        drop(work);
 
         let parsed = parse_source(&source(root), &IndexCache::disabled()).unwrap();
-        assert_eq!(parsed.sessions.len(), 2);
+        assert_eq!(parsed.sessions.len(), 3);
+        let mut keys = parsed
+            .sessions
+            .iter()
+            .map(|session| {
+                session.summary["_key"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "hermes:coder:s-coder",
+                "hermes:s-main",
+                "hermes:work:s-coder"
+            ]
+        );
+        let coder = parsed
+            .sessions
+            .iter()
+            .find(|session| session.summary["profile"] == "coder")
+            .unwrap();
+        assert_eq!(coder.summary["id"], "s-coder");
+        assert_eq!(coder.summary["_key"], "hermes:coder:s-coder");
+        // 测试根目录不在 Hermes 默认环境，恢复应被禁用并说明原因。
+        assert_eq!(coder.summary["resume_supported"], false);
+        assert!(
+            coder.summary["resume_unsupported_reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("默认数据目录")
+        );
+        let main_session = parsed
+            .sessions
+            .iter()
+            .find(|session| session.summary["id"] == "s-main")
+            .unwrap();
+        assert!(main_session.summary["profile"].is_null());
         assert!(
             parsed.active_paths.contains(
                 &root
@@ -1413,6 +1518,58 @@ mod tests {
                     .into_owned()
             )
         );
+    }
+
+    #[test]
+    fn 默认环境变更使缓存指纹失效() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let source = source(root);
+        assert_ne!(
+            source_stamp_for_root(&source, root),
+            source_stamp_for_root(&source, &root.join("another"))
+        );
+    }
+
+    #[test]
+    fn schema35迁移库正常读取且委托标记仍生效() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let connection = create_state_db(&root.join("state.db"), false);
+        // v1.1.0 迁移到 schema 35：无 DDL，仅回填 sessions.model_config 的
+        // delegate lineage 归属标记（$._delegate_from 指向真正的父会话）。
+        connection
+            .execute_batch("create table schema_version (version integer); insert into schema_version values (35);")
+            .unwrap();
+        connection
+            .execute(
+                "insert into sessions (id, source, started_at) values ('s-parent', 'cli', 1760000000.0)",
+                [],
+            )
+            .unwrap();
+        // schema 35 修正后的委托子会话：标记指向正确的父会话。
+        connection
+            .execute(
+                "insert into sessions (id, source, model_config, started_at) values ('s-child', 'cli', '{\"_delegate_from\":\"s-parent\"}', 1760000001.0)",
+                [],
+            )
+            .unwrap();
+        for id in ["s-parent", "s-child"] {
+            connection
+                .execute(
+                    "insert into messages (session_id, role, content, timestamp)
+                     values (?1, 'user', 'schema 35 消息', 1760000002.0)",
+                    [id],
+                )
+                .unwrap();
+        }
+        drop(connection);
+
+        let parsed = parse_source(&source(root), &IndexCache::disabled()).unwrap();
+        assert_eq!(parsed.sessions.len(), 1);
+        assert_eq!(parsed.sessions[0].summary["id"], "s-parent");
+        assert_eq!(parsed.sessions[0].summary["resume_supported"], false);
+        assert_eq!(parsed.sessions[0].summary["message_count"], 1);
     }
 
     #[test]

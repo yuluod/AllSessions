@@ -295,9 +295,18 @@
   image-rendering: pixelated;
 }
 
+/* Chromium ≥121 在元素设置非 auto 的 scrollbar-color 时会忽略 ::-webkit-scrollbar
+   系列伪元素，故 pixel 主题内重置标准属性以启用下方的像素风样式；
+   不支持该伪元素的引擎（Firefox）在下方 @supports 回退中改用标准属性。 */
 [data-theme="pixel"] * {
-  scrollbar-color: var(--line) var(--surface-sunken);
+  scrollbar-color: auto;
   scrollbar-width: auto;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  [data-theme="pixel"] * {
+    scrollbar-color: var(--line) var(--surface-sunken);
+  }
 }
 
 [data-theme="pixel"] *::-webkit-scrollbar {

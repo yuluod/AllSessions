@@ -763,6 +763,100 @@ fn 官方环境变量采用自定义来源根且保留其他项目历史() {
 }
 
 #[test]
+fn hermes默认环境下profile会话可恢复() {
+    const CHILD_ROOT: &str = "ALLSESSIONS_HERMES_HOME_TEST_TMP";
+    if std::env::var_os(CHILD_ROOT).is_some() {
+        let mut config = codex_roots_config(&[]);
+        config.hermes = None;
+        let mut store = SessionStore {
+            summaries: Vec::new(),
+            records: HashMap::new(),
+            sources: Vec::new(),
+            sources_config: config,
+            index_cache: crate::cache::IndexCache::disabled(),
+            detail_cache: DetailCache::new(DETAIL_CACHE_BYTES),
+            scan_diagnostics: ScanDiagnostics::default(),
+        };
+        store.refresh().unwrap();
+        let detail = store.detail("hermes:coder:s-coder").unwrap();
+        assert_eq!(detail["summary"]["profile"], "coder");
+        assert_eq!(detail["summary"]["resume_supported"], true);
+        let main_detail = store.detail("hermes:s-main").unwrap();
+        assert!(main_detail["summary"]["profile"].is_null());
+        assert_eq!(main_detail["summary"]["resume_supported"], true);
+        return;
+    }
+    let directory = tempdir().unwrap();
+    let root = directory.path();
+    for (path, id, content) in [
+        ("state.db", "s-main", "主库消息"),
+        ("profiles/coder/state.db", "s-coder", "profile 消息"),
+    ] {
+        let database = root.join(path);
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "create table sessions (
+                    id text primary key,
+                    source text not null,
+                    model text,
+                    model_config text,
+                    title text,
+                    cwd text,
+                    git_branch text,
+                    git_repo_root text,
+                    started_at real not null,
+                    ended_at real,
+                    parent_session_id text
+                );
+                create table messages (
+                    id integer primary key autoincrement,
+                    session_id text not null references sessions(id),
+                    role text not null,
+                    content text,
+                    tool_call_id text,
+                    tool_calls text,
+                    tool_name text,
+                    timestamp real not null,
+                    reasoning text,
+                    reasoning_content text,
+                    codex_message_items text,
+                    active integer
+                );",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "insert into sessions (id, source, started_at) values (?1, 'cli', 1760000000.0)",
+                [id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "insert into messages (session_id, role, content, timestamp) values (?1, 'user', ?2, 1760000001.0)",
+                [id, content],
+            )
+            .unwrap();
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sessions::tests::hermes默认环境下profile会话可恢复",
+        ])
+        .env(CHILD_ROOT, root)
+        .env("HERMES_HOME", root)
+        .env_remove("HERMES_SESSIONS_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn omp共享变量只接管有来源依据的默认档目录() {
     const CHILD_ROOT: &str = "ALLSESSIONS_OMP_ROOT_REVIEW_TMP";
     if let Some(root) = std::env::var_os(CHILD_ROOT) {

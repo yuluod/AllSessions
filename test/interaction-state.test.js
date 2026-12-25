@@ -501,6 +501,32 @@ test("用户主动查询直接路径同样取消在途统计请求", async () =>
   assert.equal(globals.state.statsDirty, true);
 });
 
+test("终端恢复显示禁用原因，切换会话后清除旧提示", async () => {
+  const attributes = {};
+  const button = {
+    setAttribute: (key, value) => (attributes[key] = value),
+    removeAttribute: (key) => delete attributes[key],
+  };
+  const app = await loadModule("app/detail-view.js", {
+    elements: { resumeSessionBtn: button },
+    sessionWorkspace: () => ({}),
+    resumeCommandForSession: (summary) => summary.resume_supported,
+    t: (key) => key,
+  });
+  const reason = "该库不在 Hermes 默认数据目录";
+  app.syncSessionWorkspaceControls({
+    resume_supported: false,
+    resume_unsupported_reason: reason,
+  });
+  assert.equal(button.disabled, true);
+  assert.equal(button.title, reason);
+  assert.equal(attributes["aria-description"], reason);
+  app.syncSessionWorkspaceControls({ resume_supported: true });
+  assert.equal(button.disabled, false);
+  assert.equal(button.title, "resumeSessionTitle");
+  assert.equal(attributes["aria-description"], undefined);
+});
+
 test("原始事件页在首次切换到该页时才创建节点", async () => {
   let appended = 0;
   const raw = { append: () => appended++, innerHTML: "" };

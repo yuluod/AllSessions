@@ -416,10 +416,7 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
         &["COPILOT_SESSIONS_DIR"],
         vec![home.join(".copilot").join("session-state")],
     );
-    let hermes_home = env::var_os("HERMES_HOME")
-        .map(PathBuf::from)
-        .map(expand_tilde)
-        .unwrap_or_else(default_hermes_root);
+    let hermes_home = hermes_default_root();
     let (hermes, mut hermes_origin) = resolve_kind(
         config.get("hermes"),
         &["HERMES_SESSIONS_DIR"],
@@ -587,6 +584,16 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
         },
         description,
     )
+}
+
+/// Hermes 默认环境的数据根：`HERMES_HOME` 优先，否则平台默认目录。
+/// 恢复可用性按此判定：只有默认环境里的库才能交给 `hermes --resume`，
+/// 否则 CLI 会连接默认环境的另一套数据。
+pub(crate) fn hermes_default_root() -> PathBuf {
+    env::var_os("HERMES_HOME")
+        .map(PathBuf::from)
+        .map(expand_tilde)
+        .unwrap_or_else(default_hermes_root)
 }
 
 /// Hermes Agent 数据根：Windows 为 `%LOCALAPPDATA%\hermes`，

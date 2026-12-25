@@ -2,17 +2,15 @@
 
 ## 命令行
 
-只读扫描数据根下的 `projects/<项目>/<会话 ID>.jsonl`。设置中可指定数据根或其 `projects` 子目录。设置优先于路径列表变量，随后按表中顺序查找数据根变量，最后使用默认目录。
+只读扫描数据根下的 `projects/<项目>/<会话 ID>.jsonl`。设置中可指定数据根或其 `projects` 子目录。设置优先于路径列表变量，随后按下列顺序查找数据根变量，最后使用默认目录。
 
-| 来源           | 默认目录       | 路径列表                 | 数据根变量                               | 恢复命令                   |
-| -------------- | -------------- | ------------------------ | ---------------------------------------- | -------------------------- |
-| CodeBuddy Code | `~/.codebuddy` | `CODEBUDDY_SESSIONS_DIR` | `CODEBUDDY_CONFIG_DIR`、`CODEBUDDY_HOME` | `codebuddy --resume <ID>`  |
-| Qoder CLI      | `~/.qoder`     | `QODER_SESSIONS_DIR`     | `QODER_CONFIG_DIR`                       | `qodercli --resume <ID>`   |
-| Qoder CLI CN   | `~/.qoder-cn`  | `QODERCN_SESSIONS_DIR`   | `QODERCN_CONFIG_DIR`                     | `qoderclicn --resume <ID>` |
+- CodeBuddy Code：默认 `~/.codebuddy`；路径列表 `CODEBUDDY_SESSIONS_DIR`；数据根变量 `CODEBUDDY_CONFIG_DIR`、`CODEBUDDY_HOME`；恢复命令 `codebuddy --resume <ID>`。
+- Qoder CLI：默认 `~/.qoder`；路径列表 `QODER_SESSIONS_DIR`；数据根变量 `QODER_CONFIG_DIR`；恢复命令 `qoder --resume <ID>`（旧别名 `qodercli` 兜底）。
+- Qoder CLI CN：默认 `~/.qoder-cn`；路径列表 `QODERCN_SESSIONS_DIR`；数据根变量 `QODERCN_CONFIG_DIR`；恢复命令 `qoderclicn --resume <ID>`（新版 `qoder` 接管）。
 
 国际版可设置 `QODER_CONFIG_DIR_NAME`，国内版可设置 `QODERCN_CONFIG_DIR_NAME`，只接受单层目录名。完整的 `*_CONFIG_DIR` 优先。未指定完整路径时，在 `QODER_CLI_HOME` 或 `QODERCN_CLI_HOME`（默认用户主目录）下拼接目录名。会话读取该目录下的 `projects`，MCP 用户配置使用同目录的 `settings.json`。设置页会话路径和 `*_SESSIONS_DIR` 只覆盖扫描位置。
 
-Qoder CLI 两个版本在侧栏合并，设置与会话标识独立。恢复需要在终端环境中安装对应 CLI，并让它使用相同的数据根。自定义扫描目录不会自动改变 CLI 的环境变量。
+Qoder CLI 两个版本在侧栏合并，设置与会话标识独立。恢复命令按当前机器安装的可执行文件构造：新版 `qoder`（[官方 CLI 参考](https://docs.qoder.com/cli/cli-reference)）始终显式携带 `--config-dir <数据根>` 对齐扫描根；旧别名 `qodercli` 仅在数据根为默认 `~/.qoder` 时兜底，`qoderclicn` 仅在数据根为默认 `~/.qoder-cn` 时兜底，否则拒绝恢复以免连到另一套数据。会话详情的 ID 标签只复制 Qoder CLI 会话 ID；使用恢复按钮由后端构造完整命令。IDE/Desktop 来源仍只读，不提供终端恢复。
 
 CodeBuddy 读取 `message`、`reasoning`、工具调用和标题等事件，兼容带 `<user_query>` 的提问及普通文本。Qoder 读取 `user`、`assistant` 记录中的 `message.content`。不扫描回滚文件、嵌套的状态文件或子代理目录。
 

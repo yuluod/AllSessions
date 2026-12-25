@@ -80,8 +80,18 @@ export function syncSessionWorkspaceControls(summary) {
   if (elements.revealProjectBtn) {
     elements.revealProjectBtn.disabled = !summary.cwd;
   }
-  if (elements.resumeSessionBtn) {
-    elements.resumeSessionBtn.disabled = !resumeCommandForSession(summary);
+  syncResumeButton(summary);
+}
+
+function syncResumeButton(summary) {
+  const button = elements.resumeSessionBtn;
+  if (!button) return;
+  button.disabled = !summary || !resumeCommandForSession(summary);
+  button.title = summary?.resume_unsupported_reason || t("resumeSessionTitle");
+  if (summary?.resume_unsupported_reason) {
+    button.setAttribute("aria-description", summary.resume_unsupported_reason);
+  } else {
+    button.removeAttribute("aria-description");
   }
 }
 
@@ -99,7 +109,7 @@ export async function resumeCurrentSession() {
   } catch (error) {
     showError(`${t("resumeFailed")}: ${error.message || error}`);
   } finally {
-    elements.resumeSessionBtn.disabled = false;
+    syncResumeButton(state.currentDetail?.summary);
   }
 }
 
@@ -200,7 +210,10 @@ export function renderDetailTags(summary) {
 
   if (summary.id) {
     const shortId = summary.id.length > 8 ? summary.id.slice(0, 8) : summary.id;
-    const resumeCmd = resumeCommandForSession(summary);
+    // Qoder 的恢复命令依赖后端探测的 CLI 和扫描根；这里只复制 ID。
+    const resumeCmd = ["qoder", "qoder_cn"].includes(sourceKindValue(summary))
+      ? null
+      : resumeCommandForSession(summary);
     const idTag = document.createElement("button");
     idTag.type = "button";
     idTag.className = "detail-tag tag-session-id";
@@ -268,6 +281,12 @@ export function renderPropsPanel(summary) {
     { label: t("systemContext"), value: String(summary.context_count || 0) },
     { label: t("toolCalls"), value: String(summary.tool_count || 0) },
   ];
+  if (summary.resume_unsupported_reason) {
+    basic.push({
+      label: t("resumeSessionShort"),
+      value: summary.resume_unsupported_reason,
+    });
+  }
   const tech = [
     { label: t("sessionId"), value: summary.id, copyable: true },
     { label: t("filePath"), value: summary.file_path, copyable: true },

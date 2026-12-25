@@ -424,7 +424,9 @@ export function resumeCommandForSession(summary) {
   }
   switch (kind) {
     case "claude_code":
-      return `claude --resume ${sessionId}`;
+      return typeof summary.resume_command === "string"
+        ? summary.resume_command
+        : `claude --resume ${sessionId}`;
     case "codex":
     case "codex_archived":
       return `codex resume ${sessionId}`;
@@ -435,13 +437,20 @@ export function resumeCommandForSession(summary) {
     case "pi":
       return `pi --session ${sessionId}`;
     case "omp":
-      return `omp --resume ${sessionId}`;
+      return typeof summary.resume_command === "string"
+        ? summary.resume_command
+        : `omp --resume ${sessionId}`;
     case "kimi":
       return `kimi --resume ${sessionId}`;
     case "minimax_code":
       return `mcode --session ${sessionId}`;
     case "opencode":
       return `opencode --session ${sessionId}`;
+    case "kilo":
+      return summary.resume_supported === true &&
+        typeof summary.resume_command === "string"
+        ? summary.resume_command
+        : null;
     case "zcode":
       return `zcode --resume ${sessionId}`;
     case "devin":
@@ -461,6 +470,11 @@ export function resumeCommandForSession(summary) {
       return summary.profile
         ? `hermes -p ${summary.profile} --resume ${sessionId}`
         : `hermes -p default --resume ${sessionId}`;
+    case "deepseek":
+      return summary.resume_supported === true &&
+        typeof summary.resume_command === "string"
+        ? summary.resume_command
+        : null;
     case "codebuddy":
       return `codebuddy --resume ${sessionId}`;
     case "qoder":
@@ -469,7 +483,14 @@ export function resumeCommandForSession(summary) {
     case "qoder_cn":
       return `qoderclicn --resume ${sessionId}`;
     case "antigravity":
-      return `agy --resume ${sessionId}`;
+      if (
+        summary.resume_supported === false ||
+        summary.antigravity_import === true
+      )
+        return null;
+      return typeof summary.resume_command === "string"
+        ? summary.resume_command
+        : `agy --conversation ${sessionId}`;
     default:
       return null;
   }

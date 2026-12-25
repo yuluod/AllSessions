@@ -9,6 +9,98 @@ use std::process::Command;
 
 use crate::error::ApiError;
 
+/// 统一的类型化恢复命令契约：可执行文件名必须来自静态白名单，
+/// 参数区分字面量、校验后的会话 ID 与绝对路径，避免任意命令注入。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResumeSpec {
+    executable: &'static str,
+    env: Vec<(&'static str, String)>,
+    args: Vec<ResumeArg>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResumeArg {
+    Literal(&'static str),
+    SafeId(String),
+    Path(PathBuf),
+}
+
+impl ResumeSpec {
+    fn new(executable: &'static str) -> Self {
+        Self {
+            executable,
+            env: Vec::new(),
+            args: Vec::new(),
+        }
+    }
+
+    fn with_env(mut self, key: &'static str, value: impl Into<String>) -> Self {
+        self.env.push((key, value.into()));
+        self
+    }
+
+    fn arg(mut self, literal: &'static str) -> Self {
+        self.args.push(ResumeArg::Literal(literal));
+        self
+    }
+
+    fn safe_id(mut self, id: impl Into<String>) -> Self {
+        self.args.push(ResumeArg::SafeId(id.into()));
+        self
+    }
+
+    fn path(mut self, path: PathBuf) -> Self {
+        self.args.push(ResumeArg::Path(path));
+        self
+    }
+
+    fn format_command(&self) -> Result<String, String> {
+        let mut parts = Vec::with_capacity(self.env.len() + self.args.len() + 2);
+        if !self.env.is_empty() {
+            #[cfg(unix)]
+            {
+                parts.push("env".to_string());
+                for (key, value) in &self.env {
+                    if value.chars().any(char::is_control) {
+                        return Err("恢复环境变量包含非法控制字符".to_string());
+                    }
+                    parts.push(format!("{key}={}", shell_quote(value)));
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                return Err("Windows 终端暂不支持自定义数据根环境变量注入".to_string());
+            }
+        }
+        parts.push(self.executable.to_string());
+        for arg in &self.args {
+            match arg {
+                ResumeArg::Literal(text) => parts.push((*text).to_string()),
+                ResumeArg::SafeId(id) => {
+                    if !is_safe_session_id(id) {
+                        return Err("会话 ID 包含无法安全传递的字符".to_string());
+                    }
+                    parts.push(id.clone());
+                }
+                ResumeArg::Path(path) => {
+                    if !is_safe_absolute_path(path) {
+                        return Err("恢复路径必须是无控制字符的绝对路径".to_string());
+                    }
+                    parts.push(quote_terminal_path(path));
+                }
+            }
+        }
+        Ok(parts.join(" "))
+    }
+}
+
+fn is_safe_absolute_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .to_str()
+            .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control))
+}
+
 /// 与前端 `resumeCommandForSession` 保持一致的恢复命令模板。
 fn resume_template(kind: &str) -> Option<&'static str> {
     Some(match kind {
@@ -17,23 +109,25 @@ fn resume_template(kind: &str) -> Option<&'static str> {
         "gemini" => "gemini --resume",
         "grok" => "grok --resume",
         "pi" => "pi --session",
-        // Oh My Pi 的 CLI 为 omp；`--resume <id>` 恢复指定会话（上游 Args 定义）。
+        // Oh My Pi 的 CLI 为 omp；默认根使用 `omp --resume <id>`，自定义根附加 `--session-dir`。
         "omp" => "omp --resume",
         "kimi" => "kimi --resume",
         "minimax_code" => "mcode --session",
         "opencode" => "opencode --session",
+        "kilo" => "kilo --session",
         "zcode" => "zcode --resume",
         // Devin CLI 的会话 id 即 `devin --resume <slug>` 所需的标识。
         "devin" => "devin --resume",
         "copilot" => "copilot --resume",
         "hermes" => "hermes -p default --resume",
+        "deepseek" => "dsh tui --resume",
         "codebuddy" => "codebuddy --resume",
         // Qoder 展示口径用官方命令；实际命令由 qoder_resume_command 按安装的
         // 可执行文件与数据根构造（新版 qoder 支持 --config-dir，旧别名仅兜底默认根）。
         "qoder" => "qoder --resume",
         "qoder_cn" => "qoderclicn --resume",
-        // Antigravity CLI（agy）支持通过 `--resume <conversation_id>` 恢复指定会话。
-        "antigravity" => "agy --resume",
+        // Antigravity CLI（agy）官方推荐 `--conversation <id>`（区分桌面导入记录）。
+        "antigravity" => "agy --conversation",
         _ => return None,
     })
 }
@@ -44,9 +138,13 @@ fn resume_target(summary: &Value) -> Result<(&'static str, &str), &'static str> 
     if !is_safe_session_id(id) {
         return Err("会话 ID 包含无法安全传递的字符");
     }
+    if summary["resume_supported"] == false {
+        return Err("该会话不支持终端恢复");
+    }
     let template = resume_template(kind)
         .filter(|_| {
-            !matches!(kind, "devin" | "hermes" | "copilot") || summary["resume_supported"] == true
+            !matches!(kind, "devin" | "hermes" | "copilot" | "kilo" | "deepseek")
+                || summary["resume_supported"] == true
         })
         .ok_or("该会话不支持终端恢复")?;
     Ok((template, id))
@@ -54,10 +152,216 @@ fn resume_target(summary: &Value) -> Result<(&'static str, &str), &'static str> 
 
 /// 托盘菜单和终端入口用同一条件判断会话是否可恢复。
 pub(crate) fn session_resume_supported(summary: &Value) -> bool {
-    if summary["source_kind"] == "copilot" {
-        return resume_command(summary).is_ok();
+    match summary["source_kind"].as_str().unwrap_or_default() {
+        "copilot" => resume_command(summary).is_ok(),
+        "kilo" => {
+            summary["resume_supported"] == true
+                && kilo_resume_command(
+                    Path::new(summary["file_path"].as_str().unwrap_or_default()),
+                    summary["id"].as_str().unwrap_or_default(),
+                )
+                .is_some()
+        }
+        "deepseek" => {
+            summary["resume_supported"] == true
+                && deepseek_resume_command(
+                    Path::new(summary["file_path"].as_str().unwrap_or_default()),
+                    summary["id"].as_str().unwrap_or_default(),
+                )
+                .is_some()
+        }
+        "antigravity" => {
+            summary["resume_supported"] != false
+                && summary["antigravity_import"] != true
+                && resume_target(summary).is_ok()
+        }
+        _ => resume_target(summary).is_ok(),
     }
-    resume_target(summary).is_ok()
+}
+
+/// Kilo 官方 CLI 支持 `kilo --session <id>`；非默认数据库路径在 Unix 下通过
+/// `KILO_DB` 与扫描数据库对齐，避免恢复到其他频道或另一套数据库。
+pub(crate) fn kilo_resume_command(path: &Path, id: &str) -> Option<String> {
+    let default_db = default_kilo_db();
+    kilo_resume_command_with_default(path, id, default_db.as_deref())
+}
+
+fn default_kilo_db() -> Option<PathBuf> {
+    let kilo_data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".local").join("share")))?
+        .join("kilo");
+    if let Some(value) = std::env::var_os("KILO_DB") {
+        let custom = PathBuf::from(value);
+        return Some(if custom.is_absolute() {
+            custom
+        } else {
+            kilo_data.join(custom)
+        });
+    }
+    Some(kilo_data.join("kilo.db"))
+}
+
+fn kilo_resume_command_with_default(
+    path: &Path,
+    id: &str,
+    default_db: Option<&Path>,
+) -> Option<String> {
+    if !is_safe_session_id(id) || !is_safe_absolute_path(path) {
+        return None;
+    }
+    let file_name = path.file_name()?.to_str()?;
+    if !file_name.ends_with(".db") && !file_name.ends_with(".sqlite") {
+        return None;
+    }
+    let spec = if default_db.is_some_and(|default| path == default) {
+        ResumeSpec::new("kilo").arg("--session").safe_id(id)
+    } else {
+        ResumeSpec::new("kilo")
+            .with_env("KILO_DB", path.to_string_lossy().into_owned())
+            .arg("--session")
+            .safe_id(id)
+    };
+    spec.format_command().ok()
+}
+
+/// DeepSeek Harness 官方命令为 `dsh tui --resume <id>`；从会话文件路径
+/// `<DSH_HOME>/sessions/<workspace>/<id>/session.v*.jsonl*` 反推 `DSH_HOME`。
+pub(crate) fn deepseek_resume_command(path: &Path, id: &str) -> Option<String> {
+    let default_home = default_dsh_home();
+    deepseek_resume_command_with_default(path, id, default_home.as_deref())
+}
+
+fn default_dsh_home() -> Option<PathBuf> {
+    std::env::var_os("DSH_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".dsh")))
+}
+
+fn deepseek_home_from_path(path: &Path, id: &str) -> Option<PathBuf> {
+    if !is_safe_absolute_path(path) {
+        return None;
+    }
+    let session_dir = path.parent()?;
+    if session_dir.file_name()?.to_str()? != id {
+        return None;
+    }
+    let workspace_dir = session_dir.parent()?;
+    let sessions_dir = workspace_dir.parent()?;
+    if sessions_dir.file_name()?.to_str()? != "sessions" {
+        return None;
+    }
+    let dsh_home = sessions_dir.parent()?;
+    is_safe_absolute_path(dsh_home).then(|| dsh_home.to_path_buf())
+}
+
+fn deepseek_resume_command_with_default(
+    path: &Path,
+    id: &str,
+    default_home: Option<&Path>,
+) -> Option<String> {
+    if !is_safe_session_id(id) {
+        return None;
+    }
+    let dsh_home = deepseek_home_from_path(path, id)?;
+    let spec = if default_home.is_some_and(|default| dsh_home == default) {
+        ResumeSpec::new("dsh")
+            .arg("tui")
+            .arg("--resume")
+            .safe_id(id)
+    } else {
+        ResumeSpec::new("dsh")
+            .with_env("DSH_HOME", dsh_home.to_string_lossy().into_owned())
+            .arg("tui")
+            .arg("--resume")
+            .safe_id(id)
+    };
+    spec.format_command().ok()
+}
+
+/// Oh My Pi CLI 支持 `--session-dir` 与 `--resume`；自定义根下仅传 ID 可能找不到会话。
+fn omp_resume_command(summary: &Value, id: &str, default_root: Option<&Path>) -> Result<String, String> {
+    let file_path = summary["file_path"].as_str().unwrap_or_default();
+    let path = Path::new(file_path);
+    if let Some(session_dir) = path.parent().filter(|dir| is_safe_absolute_path(dir)) {
+        let in_default = default_root.is_some_and(|root| session_dir.starts_with(root));
+        if !in_default {
+            return ResumeSpec::new("omp")
+                .arg("--session-dir")
+                .path(session_dir.to_path_buf())
+                .arg("--resume")
+                .safe_id(id)
+                .format_command();
+        }
+    }
+    ResumeSpec::new("omp")
+        .arg("--resume")
+        .safe_id(id)
+        .format_command()
+}
+
+/// Claude Code 支持 UUID 或绝对转录路径；自定义目录的 `.jsonl` 传绝对路径以避免跨根丢失。
+fn claude_resume_command(
+    summary: &Value,
+    id: &str,
+    default_root: Option<&Path>,
+) -> Result<String, String> {
+    let file_path = summary["file_path"].as_str().unwrap_or_default();
+    let path = Path::new(file_path);
+    if is_safe_absolute_path(path)
+        && path.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
+        && default_root.is_none_or(|root| !path.starts_with(root))
+    {
+        return ResumeSpec::new("claude")
+            .arg("--resume")
+            .path(path.to_path_buf())
+            .format_command();
+    }
+    ResumeSpec::new("claude")
+        .arg("--resume")
+        .safe_id(id)
+        .format_command()
+}
+
+/// Antigravity CLI 优先使用官方当前推荐的 `agy --conversation <id>`；
+/// 桌面 Import 来源标记为不可恢复；若探测到仅支持旧版 `--resume` 则回退旧参数。
+fn antigravity_resume_command(
+    summary: &Value,
+    id: &str,
+    supports_conversation_flag: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    if summary["antigravity_import"] == true || summary["resume_supported"] == false {
+        return Err("Antigravity 桌面导入会话不支持 CLI 恢复".to_string());
+    }
+    let flag = if supports_conversation_flag() {
+        "--conversation"
+    } else {
+        "--resume"
+    };
+    ResumeSpec::new("agy")
+        .arg(flag)
+        .safe_id(id)
+        .format_command()
+}
+
+fn agy_supports_conversation_flag() -> bool {
+    static SUPPORTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTS.get_or_init(|| {
+        let Ok(output) = Command::new("agy").arg("--help").output() else {
+            // 未安装或无法探测时默认按官方当前推荐口径输出 --conversation。
+            return true;
+        };
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if combined.contains("--conversation") {
+            true
+        } else {
+            !combined.contains("--resume")
+        }
+    })
 }
 
 /// Copilot 只认 <COPILOT_HOME>/session-state/<id>/events.jsonl。
@@ -258,8 +562,49 @@ fn resume_command(summary: &Value) -> Result<String, String> {
             id,
         )
         .ok_or_else(|| "无法确认 Copilot 会话对应的恢复目录".to_string()),
+        "kilo" => kilo_resume_from_summary(summary, id, &|name| command_exists(name)),
+        "deepseek" => deepseek_resume_from_summary(summary, id, &|name| command_exists(name)),
+        "omp" => {
+            let default_root = dirs::home_dir().map(|home| home.join(".omp").join("agent").join("sessions"));
+            omp_resume_command(summary, id, default_root.as_deref())
+        }
+        "claude_code" => {
+            let default_root = dirs::home_dir().map(|home| home.join(".claude").join("projects"));
+            claude_resume_command(summary, id, default_root.as_deref())
+        }
+        "antigravity" => antigravity_resume_command(summary, id, &agy_supports_conversation_flag),
         _ => Ok(format!("{template} {id}")),
     }
+}
+
+fn kilo_resume_from_summary(
+    summary: &Value,
+    id: &str,
+    installed: &dyn Fn(&str) -> bool,
+) -> Result<String, String> {
+    if !installed("kilo") {
+        return Err("未找到 Kilo CLI（kilo），请先安装后再恢复".to_string());
+    }
+    kilo_resume_command(
+        Path::new(summary["file_path"].as_str().unwrap_or_default()),
+        id,
+    )
+    .ok_or_else(|| "无法确认 Kilo 会话对应的数据库路径，请重新扫描后再恢复".to_string())
+}
+
+fn deepseek_resume_from_summary(
+    summary: &Value,
+    id: &str,
+    installed: &dyn Fn(&str) -> bool,
+) -> Result<String, String> {
+    if !installed("dsh") {
+        return Err("未找到 DeepSeek Harness CLI（dsh），请先安装后再恢复".to_string());
+    }
+    deepseek_resume_command(
+        Path::new(summary["file_path"].as_str().unwrap_or_default()),
+        id,
+    )
+    .ok_or_else(|| "无法确认 DeepSeek 会话对应的 DSH_HOME，请重新扫描后再恢复".to_string())
 }
 
 /// 从会话文件路径推导 Qoder CLI 数据根。会话文件位于
@@ -644,6 +989,7 @@ mod tests {
         for (kind, id, template) in [
             ("grok", "abc", "grok --resume"),
             ("opencode", "ses_abc", "opencode --session"),
+            ("kilo", "ses_abc", "kilo --session"),
             ("pi", "abc", "pi --session"),
             ("omp", "abc", "omp --resume"),
             ("claude_code", "abc", "claude --resume"),
@@ -651,12 +997,13 @@ mod tests {
             ("codex_archived", "abc", "codex resume"),
             ("zcode", "abc", "zcode --resume"),
             ("hermes", "abc", "hermes -p default --resume"),
+            ("deepseek", "session-abc", "dsh tui --resume"),
             ("codebuddy", "abc", "codebuddy --resume"),
             ("qoder", "abc", "qoder --resume"),
             ("qoder_cn", "abc", "qoderclicn --resume"),
             ("minimax_code", "abc", "mcode --session"),
             ("devin", "trusted-judo", "devin --resume"),
-            ("antigravity", "conv-123", "agy --resume"),
+            ("antigravity", "conv-123", "agy --conversation"),
         ] {
             let summary = json!({"source_kind":kind,"id":id,"resume_supported":true});
             assert_eq!(resume_target(&summary), Ok((template, id)), "{kind}");
@@ -799,8 +1146,6 @@ mod tests {
         for kind in [
             "cursor",
             "vscode_copilot",
-            "kilo",
-            "deepseek",
             "claude_cowork",
             "qoder_ide",
             "qoder_desktop",
@@ -810,6 +1155,15 @@ mod tests {
                     &json!({"source_kind":kind,"id":"example-session","resume_supported":true})
                 ),
                 "{kind} 不应支持恢复"
+            );
+        }
+        // kilo 和 deepseek 缺少合法绝对路径时不应允许恢复。
+        for kind in ["kilo", "deepseek"] {
+            assert!(
+                !session_resume_supported(
+                    &json!({"source_kind":kind,"id":"example-session","resume_supported":true})
+                ),
+                "{kind} 缺少合法文件路径时不应支持恢复"
             );
         }
         let desktop = json!({"source_kind":"devin","id":"11111111-1111-4111-8111-111111111111","resume_supported":false});
@@ -898,5 +1252,92 @@ mod tests {
         assert!(!is_safe_session_id("id; rm -rf /"));
         assert!(!is_safe_session_id("$(whoami)"));
         assert!(!is_safe_session_id("a b"));
+    }
+
+    #[test]
+    fn kilo_恢复命令按数据库路径对齐并校验安装() {
+        let default_db = Path::new("/fixtures/default/kilo.db");
+        assert_eq!(
+            kilo_resume_command_with_default(default_db, "ses_1", Some(default_db)).as_deref(),
+            Some("kilo --session ses_1")
+        );
+        let custom_db = Path::new("/fixtures/custom/kilo-alt.db");
+        #[cfg(unix)]
+        assert_eq!(
+            kilo_resume_command_with_default(custom_db, "ses_1", Some(default_db)).as_deref(),
+            Some("env KILO_DB='/fixtures/custom/kilo-alt.db' kilo --session ses_1")
+        );
+        // 非法文件扩展名或相对路径拒绝。
+        assert!(kilo_resume_command_with_default(Path::new("/tmp/kilo.txt"), "ses_1", None).is_none());
+        assert!(kilo_resume_command_with_default(Path::new("kilo.db"), "ses_1", None).is_none());
+        let summary = json!({"source_kind":"kilo","id":"ses_1","file_path":custom_db,"resume_supported":true});
+        assert!(kilo_resume_from_summary(&summary, "ses_1", &|_| false).is_err());
+    }
+
+    #[test]
+    fn omp_claude_antigravity_deepseek_按来源根目录与版本构造恢复命令() {
+        // OMP: 默认根仅传 --resume，自定义根附加 --session-dir。
+        let omp_default = Path::new("/fixtures/home/.omp/agent/sessions");
+        let omp_in_default = json!({"source_kind":"omp","id":"s1","file_path":omp_default.join("proj/s1.jsonl")});
+        assert_eq!(
+            omp_resume_command(&omp_in_default, "s1", Some(omp_default)).unwrap(),
+            "omp --resume s1"
+        );
+        let omp_custom = json!({"source_kind":"omp","id":"s1","file_path":"/fixtures/custom-omp/proj/s1.jsonl"});
+        assert_eq!(
+            omp_resume_command(&omp_custom, "s1", Some(omp_default)).unwrap(),
+            format!(
+                "omp --session-dir {} --resume s1",
+                quote_terminal_path(Path::new("/fixtures/custom-omp/proj"))
+            )
+        );
+
+        // Claude Code: 默认根传 UUID，自定义根传绝对转录路径。
+        let claude_default = Path::new("/fixtures/home/.claude/projects");
+        let claude_in_default = json!({"source_kind":"claude_code","id":"uuid-1","file_path":claude_default.join("demo/uuid-1.jsonl")});
+        assert_eq!(
+            claude_resume_command(&claude_in_default, "uuid-1", Some(claude_default)).unwrap(),
+            "claude --resume uuid-1"
+        );
+        let claude_custom = json!({"source_kind":"claude_code","id":"uuid-1","file_path":"/fixtures/alt-claude/demo/uuid-1.jsonl"});
+        assert_eq!(
+            claude_resume_command(&claude_custom, "uuid-1", Some(claude_default)).unwrap(),
+            format!(
+                "claude --resume {}",
+                quote_terminal_path(Path::new("/fixtures/alt-claude/demo/uuid-1.jsonl"))
+            )
+        );
+
+        // Antigravity: 推荐 --conversation，兼容旧版 --resume，拒绝桌面 Import。
+        let agy_cli = json!({"source_kind":"antigravity","id":"conv-1"});
+        assert_eq!(
+            antigravity_resume_command(&agy_cli, "conv-1", &|| true).unwrap(),
+            "agy --conversation conv-1"
+        );
+        assert_eq!(
+            antigravity_resume_command(&agy_cli, "conv-1", &|| false).unwrap(),
+            "agy --resume conv-1"
+        );
+        let agy_import = json!({"source_kind":"antigravity","id":"conv-1","antigravity_import":true});
+        assert!(antigravity_resume_command(&agy_import, "conv-1", &|| true).is_err());
+        assert!(!session_resume_supported(&agy_import));
+
+        // DeepSeek: 按 sessions/<ws>/<id>/ 反推 DSH_HOME，未安装 dsh 明确报错。
+        let dsh_default = Path::new("/fixtures/home/.dsh");
+        let dsh_default_file = dsh_default.join("sessions/--repo--/ses-1/session.v4.jsonl.zstd");
+        assert_eq!(
+            deepseek_resume_command_with_default(&dsh_default_file, "ses-1", Some(dsh_default))
+                .as_deref(),
+            Some("dsh tui --resume ses-1")
+        );
+        let dsh_custom_file = Path::new("/fixtures/custom-dsh/sessions/--repo--/ses-1/session.v4.jsonl.zstd");
+        #[cfg(unix)]
+        assert_eq!(
+            deepseek_resume_command_with_default(dsh_custom_file, "ses-1", Some(dsh_default))
+                .as_deref(),
+            Some("env DSH_HOME='/fixtures/custom-dsh' dsh tui --resume ses-1")
+        );
+        let dsh_summary = json!({"source_kind":"deepseek","id":"ses-1","file_path":dsh_custom_file,"resume_supported":true});
+        assert!(deepseek_resume_from_summary(&dsh_summary, "ses-1", &|_| false).is_err());
     }
 }

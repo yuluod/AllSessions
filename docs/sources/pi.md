@@ -8,10 +8,11 @@
 
 永久删除原始数据。恢复会话使用 `pi --session <id>`；`--resume` 仅打开 Pi 的交互选择器，不接受目标会话 ID。自定义来源目录需要同时配置 Pi 的会话查找目录。
 
-## Pi 1.0.0 兼容性核对
+## Pi 1.0.0 兼容性核对与后续版本状态
 
 - 依据官方 `v1.0.0` 标签核对：目录及 JSONL v3 的 `id` / `parentId` 树结构未变，无需迁移来源数据。
 - 验证采用依据官方格式构造的合成 JSONL 与命令生成测试，未执行真实 Pi 终端恢复。
+- `v1.11.0` 及后续版本的完整实机兼容状态待核实，如有新增事件类型或命令变更请通过 [Source compatibility 模板](../../.github/ISSUE_TEMPLATE/source_compatibility.yml) 提交脱敏样本。
 
 版本固定参考：[1.0.0 发布说明](https://github.com/earendil-works/pi/releases/tag/v1.0.0)、[会话格式](https://github.com/earendil-works/pi/blob/v1.0.0/packages/coding-agent/docs/session-format.md)、[消息类型](https://github.com/earendil-works/pi/blob/v1.0.0/packages/coding-agent/docs/message-types.md)、[命令行参数](https://github.com/earendil-works/pi/blob/v1.0.0/packages/coding-agent/src/cli/args.ts)。
 

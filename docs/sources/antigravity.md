@@ -9,4 +9,4 @@
 - 加密的 `conversations/*.pb` 与内部二进制 `conversations/<id>.db` 不参与解析；既无转录又无 FTS 正文与预览的空占位会话不进入列表。
 - 文件监听覆盖 `conversation_summaries.db`（及 `-wal`，刻意排除 `-shm` 避免只读连接触发自我刷新）与 `brain/<id>/.system_generated/logs/transcript*.jsonl`，变更后触发刷新并通知前端；扫描与读取均不跟随符号链接。
 - 新版转录中 `USER_INPUT.media` 引用的本地图片可在会话详情中预览，包括只有图片的消息。图片须仍保存在对应的 `brain/<conversation-id>` 目录内，每条消息最多显示 8 张，单张上限 8 MiB。远程图片只保留消息记录。仅有索引库正文的历史会话无法还原图片。
-- 支持收藏、标签、备注、本地归档/移除、搜索、用量统计（新版转录）、导出与终端恢复。Antigravity CLI 1.5.25 将 `--resume` 列为 `--conversation` 的别名，恢复命令为 `agy --resume <conversation_id>`。当前不提供永久删除原始数据。
+- 支持收藏、标签、备注、本地归档/移除、搜索、用量统计（新版转录）、导出与终端恢复。Antigravity CLI（`agy`）当前官方推荐 `agy --conversation <conversation_id>`（旧版 `--resume` 在探测到仅支持旧参数时自动兼容），桌面导入记录（Import）不支持 CLI 恢复。当前不提供永久删除原始数据。

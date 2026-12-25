@@ -416,11 +416,20 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
             devin_cli_root(&home),
         ],
     );
+    // Copilot CLI 的 COPILOT_HOME 搬移整个配置目录，session-state 随之变化；
+    // 空值视为未设置，与 CLAUDE_CONFIG_DIR 的处理一致。
+    let copilot_home = inherited_home("COPILOT_HOME");
     let (copilot, copilot_origin) = resolve_kind(
         config.get("copilot"),
         &["COPILOT_SESSIONS_DIR"],
-        vec![home.join(".copilot").join("session-state")],
+        vec![
+            copilot_home
+                .clone()
+                .unwrap_or_else(|| home.join(".copilot"))
+                .join("session-state"),
+        ],
     );
+    let copilot_origin = inherited_origin(copilot_origin, copilot_home.is_some());
     let hermes_home = hermes_default_root();
     let (hermes, mut hermes_origin) = resolve_kind(
         config.get("hermes"),

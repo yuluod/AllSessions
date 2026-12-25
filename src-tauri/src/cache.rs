@@ -29,7 +29,8 @@ use serde_json::Value;
 /// 版本 17：重建 Claude 标题和 Codex 工具事件摘要。
 /// 版本 18：更新 Codex 回退、OpenCode 新库、Hermes 历史和 VS Code 副本的摘要。
 /// 版本 19：重建 Devin 会话摘要以补齐终端恢复标记。
-const CACHE_VERSION: i32 = 20;
+/// 版本 21：重建 Copilot 摘要以补齐按实际 Home 生成的恢复命令。
+const CACHE_VERSION: i32 = 21;
 
 type SummaryRow<'a> = (&'a Path, &'a str, (i64, i64), &'a Value, &'a str);
 

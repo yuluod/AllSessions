@@ -45,14 +45,57 @@ fn resume_target(summary: &Value) -> Result<(&'static str, &str), &'static str> 
         return Err("会话 ID 包含无法安全传递的字符");
     }
     let template = resume_template(kind)
-        .filter(|_| !matches!(kind, "devin" | "hermes") || summary["resume_supported"] == true)
+        .filter(|_| {
+            !matches!(kind, "devin" | "hermes" | "copilot") || summary["resume_supported"] == true
+        })
         .ok_or("该会话不支持终端恢复")?;
     Ok((template, id))
 }
 
 /// 托盘菜单和终端入口用同一条件判断会话是否可恢复。
 pub(crate) fn session_resume_supported(summary: &Value) -> bool {
+    if summary["source_kind"] == "copilot" {
+        return resume_command(summary).is_ok();
+    }
     resume_target(summary).is_ok()
+}
+
+/// Copilot 只认 <COPILOT_HOME>/session-state/<id>/events.jsonl。
+/// 从已发现记录的位置推导 Home，不从会话事件或终端继承的环境猜测。
+pub(crate) fn copilot_resume_command(path: &Path, id: &str) -> Option<String> {
+    if !is_safe_session_id(id)
+        || !path.is_absolute()
+        || path.file_name()?.to_str()? != "events.jsonl"
+    {
+        return None;
+    }
+    let session_dir = path.parent()?;
+    if session_dir.file_name()?.to_str()? != id {
+        return None;
+    }
+    let root = session_dir.parent()?;
+    if root.file_name()?.to_str()? != "session-state" {
+        return None;
+    }
+    let home = root.parent()?;
+    let home_text = home.to_str()?;
+    if home_text.chars().any(char::is_control) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        Some(format!(
+            "env COPILOT_HOME={} copilot --resume {id}",
+            shell_quote(home_text)
+        ))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // 保留默认目录的既有恢复方式；自定义目录不经 cmd 多层解析传入。
+        // 默认方式仍要求终端没有另行设置 COPILOT_HOME。
+        (home == dirs::home_dir()?.join(".copilot").as_path())
+            .then(|| format!("copilot --resume {id}"))
+    }
 }
 
 /// POSIX shell 单引号转义：' → '\''。
@@ -195,14 +238,7 @@ fn terminal_option_values() -> &'static [(&'static str, &'static str)] {
 /// "custom" 使用 `custom` 指定的应用名称或可执行文件路径。
 /// 返回实际下发的命令文本，供前端展示。
 pub fn resume_session(summary: &Value, terminal: &str, custom: &str) -> Result<Value, ApiError> {
-    let (template, id) = resume_target(summary).map_err(ApiError::invalid)?;
-    let command = match summary["source_kind"].as_str().unwrap_or_default() {
-        "qoder" | "qoder_cn" => {
-            qoder_resume_from_summary(summary, id).map_err(ApiError::invalid)?
-        }
-        "hermes" => hermes_resume_command(summary, id).map_err(ApiError::invalid)?,
-        _ => format!("{template} {id}"),
-    };
+    let command = resume_command(summary).map_err(ApiError::invalid)?;
     let cwd = summary["cwd"].as_str().unwrap_or_default();
 
     if terminal == "custom" && custom.trim().is_empty() {
@@ -210,6 +246,20 @@ pub fn resume_session(summary: &Value, terminal: &str, custom: &str) -> Result<V
     }
     spawn_in_terminal(&command, cwd, terminal, custom.trim())?;
     Ok(json!({ "ok": true, "command": command }))
+}
+
+fn resume_command(summary: &Value) -> Result<String, String> {
+    let (template, id) = resume_target(summary)?;
+    match summary["source_kind"].as_str().unwrap_or_default() {
+        "qoder" | "qoder_cn" => qoder_resume_from_summary(summary, id),
+        "hermes" => hermes_resume_command(summary, id),
+        "copilot" => copilot_resume_command(
+            Path::new(summary["file_path"].as_str().unwrap_or_default()),
+            id,
+        )
+        .ok_or_else(|| "无法确认 Copilot 会话对应的恢复目录".to_string()),
+        _ => Ok(format!("{template} {id}")),
+    }
 }
 
 /// 从会话文件路径推导 Qoder CLI 数据根。会话文件位于
@@ -733,7 +783,6 @@ mod tests {
             "opencode",
             "zcode",
             "devin",
-            "copilot",
             "hermes",
             "minimax_code",
             "antigravity",
@@ -766,6 +815,57 @@ mod tests {
         let desktop = json!({"source_kind":"devin","id":"11111111-1111-4111-8111-111111111111","resume_supported":false});
         assert!(!session_resume_supported(&desktop));
         assert!(resume_session(&desktop, "auto", "").is_err());
+    }
+
+    #[test]
+    fn copilot_恢复拒绝非标准目录或不匹配的会话() {
+        let root = std::env::temp_dir();
+        for path in [
+            root.join("export").join("id").join("events.jsonl"),
+            root.join("session-state")
+                .join("other")
+                .join("events.jsonl"),
+            root.join("session-state").join("id").join("workspace.yaml"),
+        ] {
+            let summary = json!({"source_kind":"copilot", "id":"id", "file_path":path, "resume_supported":true});
+            assert!(!session_resume_supported(&summary));
+            assert!(resume_session(&summary, "auto", "").is_err());
+        }
+        assert!(copilot_resume_command(Path::new("session-state/id/events.jsonl"), "id").is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn copilot_恢复显式指定并转义选中会话的_home() {
+        let path = Path::new("/tmp/custom home's $data/session-state/id/events.jsonl");
+        let summary =
+            json!({"source_kind":"copilot", "id":"id", "file_path":path, "resume_supported":true});
+        assert_eq!(
+            resume_command(&summary).unwrap(),
+            "env COPILOT_HOME='/tmp/custom home'\\''s $data' copilot --resume id"
+        );
+        assert!(session_resume_supported(&summary));
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn copilot_恢复仅保留默认目录() {
+        let path = dirs::home_dir()
+            .unwrap()
+            .join(".copilot")
+            .join("session-state")
+            .join("id")
+            .join("events.jsonl");
+        assert_eq!(
+            copilot_resume_command(&path, "id").as_deref(),
+            Some("copilot --resume id")
+        );
+        let other = std::env::temp_dir()
+            .join("different-home")
+            .join("session-state")
+            .join("id")
+            .join("events.jsonl");
+        assert!(copilot_resume_command(&other, "id").is_none());
     }
 
     #[test]

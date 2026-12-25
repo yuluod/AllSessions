@@ -44,15 +44,21 @@ pub(crate) struct DetailLocator {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum Layout {
     Legacy,
+    /// `session` 表与新版 `session_message`/`session_part` 并存的数据库布局（如部分 Kilo v7.11+）。
+    CurrentLegacySession,
     Current,
 }
 
 impl Layout {
     fn session_table(self) -> &'static str {
         match self {
-            Self::Legacy => "session",
+            Self::Legacy | Self::CurrentLegacySession => "session",
             Self::Current => "session_v2",
         }
+    }
+
+    fn is_current(self) -> bool {
+        matches!(self, Self::Current | Self::CurrentLegacySession)
     }
 }
 
@@ -124,11 +130,20 @@ fn session_row(row: &Row<'_>) -> rusqlite::Result<SessionRow> {
     })
 }
 
-fn load_sessions(connection: &Connection, layout: Layout) -> Result<Vec<SessionRow>, String> {
+fn load_sessions(
+    connection: &Connection,
+    layout: Layout,
+    has_legacy: bool,
+) -> Result<Vec<SessionRow>, String> {
+    let filter = if layout == Layout::CurrentLegacySession && has_legacy {
+        "where exists (select 1 from session_message m where m.session_id = session.id) "
+    } else {
+        ""
+    };
     let mut statement = connection
         .prepare(&format!(
             "select id, parent_id, directory, coalesce(title, ''), agent, model, time_created, time_updated \
-             from {} order by time_updated desc, id", layout.session_table(),
+             from {} {filter}order by time_updated desc, id", layout.session_table(),
         ))
         .map_err(|error| format!("OpenCode 数据库不是受支持的最新格式：{error}"))?;
     let rows = statement
@@ -157,18 +172,20 @@ fn visit_parts(
     connection: &Connection,
     layout: Layout,
     scope: Option<(&str, Option<&str>)>,
-    exclude_migrated: bool,
+    exclude_current_table: Option<&'static str>,
     mut visitor: impl FnMut(MessageRow, PartRow) -> Result<(), String>,
 ) -> Result<(), String> {
-    if layout == Layout::Current {
+    if layout.is_current() {
         return visit_current_parts(connection, scope, visitor);
     }
     let filter = if matches!(scope, Some((_, Some(_)))) {
         "where p.session_id = ?1 and p.message_id = ?2"
     } else if scope.is_some() {
         "where p.session_id = ?1"
-    } else if exclude_migrated {
+    } else if exclude_current_table == Some("session_v2") {
         "where not exists (select 1 from session_v2 s where s.id = p.session_id)"
+    } else if exclude_current_table == Some("session_message") {
+        "where not exists (select 1 from session_message m where m.session_id = p.session_id)"
     } else {
         ""
     };
@@ -426,16 +443,23 @@ fn layouts(connection: &Connection, source: &Source) -> Result<Vec<Layout>, Stri
     if tables.contains("session") && tables.contains("message") && tables.contains("part") {
         layouts.push(Layout::Legacy);
     }
-    if source.kind != "kilo"
-        && tables.contains("session_v2")
+    if tables.contains("session_v2")
         && tables.contains("session_message")
         && tables.contains("session_part")
     {
         layouts.push(Layout::Current);
+    } else if tables.contains("session")
+        && tables.contains("session_message")
+        && tables.contains("session_part")
+    {
+        layouts.push(Layout::CurrentLegacySession);
     }
     // 安装后尚未使用的空库按来源暂无数据处理。
     if layouts.is_empty() && !tables.is_empty() {
-        return Err("OpenCode 数据库缺少会话、消息或片段表，无法识别会话格式".into());
+        return Err(format!(
+            "{} 数据库缺少会话、消息或片段表（需要 session/message/part 或 session_v2/session_message/session_part），无法识别会话格式",
+            source.display_name
+        ));
     }
     Ok(layouts)
 }
@@ -709,7 +733,7 @@ fn record_message_usage(
     }
     let tokens = &message.data["tokens"];
     let mut output = tokens["output"].as_u64().unwrap_or(0);
-    if layout == Layout::Current {
+    if layout.is_current() {
         output = output.saturating_add(tokens["reasoning"].as_u64().unwrap_or(0));
     }
     let usage = TokenUsage {
@@ -764,6 +788,14 @@ fn finish_summary(
         summary["title"] = Value::String(row.title.clone());
     }
     summary["source_read_only"] = Value::Bool(true);
+    if source.kind == "kilo" {
+        if let Some(command) = crate::resume::kilo_resume_command(path, &row.id) {
+            summary["resume_supported"] = Value::Bool(true);
+            summary["resume_command"] = Value::String(command);
+        } else {
+            summary["resume_supported"] = Value::Bool(false);
+        }
+    }
     let mut search_text = summary_search_text(&summary);
     append_limited(&mut search_text, &[&state.search_text], SEARCH_TEXT_LIMIT);
     (summary, search_text)
@@ -815,9 +847,10 @@ fn parse_source_uncached(source: &Source) -> Result<ParsedSource, String> {
     let connection = open_database(path)?;
     let connection = connection.unchecked_transaction().map_err(error_text)?;
     let layouts = layouts(&connection, source)?;
+    let has_legacy = layouts.contains(&Layout::Legacy);
     let mut accumulators = BTreeMap::new();
     for &layout in layouts.iter().rev() {
-        for row in load_sessions(&connection, layout)? {
+        for row in load_sessions(&connection, layout, has_legacy)? {
             if accumulators.contains_key(&row.id) {
                 continue;
             }
@@ -833,9 +866,20 @@ fn parse_source_uncached(source: &Source) -> Result<ParsedSource, String> {
             );
         }
     }
-    let has_current = layouts.contains(&Layout::Current);
+    let exclude_current_table = if layouts.contains(&Layout::Current) {
+        Some("session_v2")
+    } else if layouts.contains(&Layout::CurrentLegacySession) {
+        Some("session_message")
+    } else {
+        None
+    };
     for layout in layouts {
-        visit_parts(&connection, layout, None, has_current, |message, part| {
+        visit_parts(
+            &connection,
+            layout,
+            None,
+            exclude_current_table,
+            |message, part| {
             if message.session_id != part.session_id {
                 return Ok(());
             }
@@ -927,7 +971,7 @@ pub(super) fn read_attachment(locator: &DetailLocator, request: &Value) -> Resul
         &transaction,
         locator.layout,
         Some((&locator.session_id, Some(message_id))),
-        false,
+        None,
         |message, part| {
             if part.id == part_id
                 && message.session_id == locator.session_id
@@ -1077,7 +1121,7 @@ pub(super) fn visit_detail(
         &connection,
         locator.layout,
         Some((&locator.session_id, None)),
-        false,
+        None,
         |message, part| {
             for mut value in accept_part(&mut state, &message, &part, locator.layout) {
                 add_images(&mut value, &part);
@@ -1914,5 +1958,134 @@ mod tests {
         let wal = directory.path().join("opencode.db-wal");
         std::fs::write(&wal, b"wal frames").unwrap();
         assert!(cached_source(&source, &cache).is_none());
+    }
+
+    #[test]
+    fn kilo_支持_session_message_新表且双表并存不重复计数() {
+        let directory = tempdir().unwrap();
+        let db_path = directory.path().join("kilo.db");
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "create table session (id text primary key, parent_id text, directory text, title text, agent text, model text, time_created integer, time_updated integer);
+                 create table message (id text primary key, session_id text, time_created integer, data text);
+                 create table part (id text primary key, message_id text, session_id text, time_created integer, data text);
+                 create table session_message (id text primary key, session_id text, type text, seq integer, time_created integer, time_updated integer, data text);
+                 create table session_part (session_id text, message_id text, ordinal integer, type text, call_id text, time_created integer, data text);",
+            )
+            .unwrap();
+        // ses_both 同时存在于 legacy 和 session_message，仅应按新表计一次。
+        connection
+            .execute(
+                "insert into session values ('ses_both', null, '/work/kilo', 'Kilo 新表会话', 'build', null, 1787184000000, 1787184005000)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "insert into message values ('msg_old', 'ses_both', 1787184000000, ?1)",
+                [json!({"role":"user","time":{"created":1787184000000_i64}}).to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "insert into part values ('prt_old', 'msg_old', 'ses_both', 1787184000000, ?1)",
+                [json!({"type":"text","text":"旧表重复副本"}).to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "insert into session_message values ('msg_u1', 'ses_both', 'user', 1, 1787184001000, 1787184001000, ?1)",
+                [json!({"text":"检查 Kilo v7.11 新表"}).to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "insert into session_message values ('msg_a1', 'ses_both', 'assistant', 2, 1787184002000, 1787184003000, ?1)",
+                [json!({
+                    "modelID": "claude-sonnet-4",
+                    "tokens": {"input": 120, "output": 45, "reasoning": 15, "cache": {"read": 10, "write": 0}}
+                }).to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "insert into session_part values ('ses_both', 'msg_a1', 0, 'text', null, 1787184002500, ?1)",
+                [json!({"text":"已完成检查"}).to_string()],
+            )
+            .unwrap();
+        // ses_legacy_only 仅存在于旧表，必须保留可读。
+        connection
+            .execute(
+                "insert into session values ('ses_legacy_only', null, '/work/kilo', 'Kilo 旧表会话', 'build', null, 1787183000000, 1787183005000)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "insert into message values ('msg_leg', 'ses_legacy_only', 1787183000000, ?1)",
+                [json!({"role":"user","time":{"created":1787183000000_i64}}).to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "insert into part values ('prt_leg', 'msg_leg', 'ses_legacy_only', 1787183000000, ?1)",
+                [json!({"type":"text","text":"仅旧表内容"}).to_string()],
+            )
+            .unwrap();
+        drop(connection);
+
+        let source = Source {
+            kind: "kilo",
+            display_name: "Kilo",
+            root: db_path,
+            format: SourceFormat::Kilo,
+            archived: false,
+        };
+        let parsed = parse_source(&source, &IndexCache::disabled()).unwrap();
+        assert_eq!(parsed.sessions.len(), 2);
+        let both = parsed
+            .sessions
+            .iter()
+            .find(|session| session.summary["id"] == "ses_both")
+            .unwrap();
+        assert_eq!(both.summary["message_count"], 2);
+        assert_eq!(both.summary["input_tokens"], 120);
+        assert_eq!(both.summary["output_tokens"], 60);
+        assert!(both.search_text.contains("检查 Kilo v7.11 新表"));
+        assert!(!both.search_text.contains("旧表重复副本"));
+        assert_eq!(both.summary["resume_supported"], cfg!(unix));
+
+        let legacy = parsed
+            .sessions
+            .iter()
+            .find(|session| session.summary["id"] == "ses_legacy_only")
+            .unwrap();
+        assert_eq!(legacy.summary["message_count"], 1);
+        assert!(legacy.search_text.contains("仅旧表内容"));
+    }
+
+    #[test]
+    fn kilo_缺表时返回可理解错误() {
+        let directory = tempdir().unwrap();
+        let db_path = directory.path().join("kilo.db");
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute("create table unrelated (id text primary key)", [])
+            .unwrap();
+        drop(connection);
+
+        let source = Source {
+            kind: "kilo",
+            display_name: "Kilo",
+            root: db_path,
+            format: SourceFormat::Kilo,
+            archived: false,
+        };
+        let error = parse_source(&source, &IndexCache::disabled())
+            .err()
+            .expect("缺表应报错");
+        assert!(error.contains("Kilo"));
+        assert!(error.contains("session_message"));
     }
 }

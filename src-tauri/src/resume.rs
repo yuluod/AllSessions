@@ -701,15 +701,7 @@ mod tests {
             hermes_resume_command_in_root(&profile, "abc", &root.join("profiles/coder")).unwrap(),
             "hermes -p coder --resume abc"
         );
-        for profile_name in [
-            "-p",
-            "a;b",
-            "a/b",
-            "中文",
-            "Coder",
-            "default",
-            "coder.work",
-        ] {
+        for profile_name in ["-p", "a;b", "a/b", "中文", "Coder", "default", "coder.work"] {
             assert!(
                 !is_safe_profile_name(profile_name),
                 "{profile_name} 不应通过 profile 名校验"

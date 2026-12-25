@@ -1203,7 +1203,7 @@ mod tests {
     use rusqlite::{Connection, params};
     use tempfile::tempdir;
 
-    use super::{matches_path, parse_detail, parse_source};
+    use super::{matches_path, parse_detail, parse_source, source_stamp_for_root};
     use crate::sessions::{Source, SourceFormat};
 
     fn source(root: &Path) -> Source {

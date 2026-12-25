@@ -404,6 +404,35 @@ fn event_messages(
                 .into_iter()
                 .collect()
         }
+        "developer/message" => {
+            let (content, content_path) = if !record["data"]["message"]["content"].is_null() {
+                (
+                    &record["data"]["message"]["content"],
+                    vec![json!("data"), json!("message"), json!("content")],
+                )
+            } else {
+                (
+                    &record["data"]["content"],
+                    vec![json!("data"), json!("content")],
+                )
+            };
+            let text = content_text(content);
+            (!text.trim().is_empty())
+                .then(|| {
+                    let mut value = message_value(
+                        "system",
+                        &text,
+                        timestamp,
+                        "developer/message",
+                        "developer",
+                        true,
+                    );
+                    attach_content_images(&mut value, content, &content_path);
+                    value
+                })
+                .into_iter()
+                .collect()
+        }
         "tool/call" => {
             let data = &record["data"];
             if let (Some(id), Some(name)) = (data["callId"].as_str(), data["name"].as_str()) {
@@ -414,6 +443,292 @@ fn event_messages(
         "tool/result" => vec![tool_result_message(record, timestamp, tool_names)],
         _ => Vec::new(),
     }
+}
+
+struct ProjectedEvent {
+    line_number: usize,
+    seq: Option<i64>,
+    event_id: Option<String>,
+    messages: Vec<Value>,
+}
+
+fn surface_op_object(record: &Value) -> Option<&Value> {
+    record
+        .get("surfaceOp")
+        .filter(|value| !value.is_null())
+        .or_else(|| {
+            record["data"]
+                .get("surfaceOp")
+                .filter(|value| !value.is_null())
+        })
+}
+
+fn surface_op_name<'a>(record: &'a Value, op: Option<&'a Value>) -> Option<&'a str> {
+    if let Some(op) = op {
+        if let Some(name) = op.as_str() {
+            return Some(name);
+        }
+        if let Some(name) = op["op"]
+            .as_str()
+            .or_else(|| op["type"].as_str())
+            .or_else(|| op["kind"].as_str())
+            .or_else(|| op["action"].as_str())
+        {
+            return Some(name);
+        }
+    }
+    match record["type"].as_str().unwrap_or_default() {
+        "context/compact" | "session/compact" | "compaction" => Some("compact"),
+        "session/rewind" | "session/rollback" | "context/rewind" => Some("rewind"),
+        _ => None,
+    }
+}
+
+fn compaction_summary_text(record: &Value, op: Option<&Value>) -> String {
+    for candidate in [
+        op.and_then(|value| value.get("summary")),
+        op.and_then(|value| value.get("content")),
+        record["data"].get("summary"),
+        record["data"].get("content"),
+        record["data"]["message"].get("content"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let text = content_text(candidate);
+        if !text.trim().is_empty() {
+            return text;
+        }
+    }
+    String::new()
+}
+
+fn apply_surface_op(
+    projected: &mut Vec<ProjectedEvent>,
+    record: &Value,
+    timestamp: &str,
+    line_number: usize,
+    new_messages: Vec<Value>,
+) -> usize {
+    let op = surface_op_object(record);
+    let Some(op_name) = surface_op_name(record, op) else {
+        if !new_messages.is_empty() {
+            projected.push(ProjectedEvent {
+                line_number,
+                seq: record["seq"].as_i64(),
+                event_id: record["id"].as_str().map(str::to_string),
+                messages: new_messages,
+            });
+        }
+        return 0;
+    };
+
+    let seq = record["seq"].as_i64();
+    let event_id = record["id"].as_str().map(str::to_string);
+    let mut superseded = 0usize;
+
+    match op_name {
+        "replace" | "edit" | "update" => {
+            let target_seq = op
+                .and_then(|value| {
+                    value["targetSeq"]
+                        .as_i64()
+                        .or_else(|| value["seq"].as_i64())
+                        .or_else(|| value["replaceSeq"].as_i64())
+                })
+                .or_else(|| record["data"]["targetSeq"].as_i64());
+            let target_id = op
+                .and_then(|value| {
+                    value["targetId"]
+                        .as_str()
+                        .or_else(|| value["id"].as_str())
+                        .or_else(|| value["targetEventId"].as_str())
+                })
+                .or_else(|| record["data"]["targetId"].as_str());
+
+            let replacement_messages = if !new_messages.is_empty() {
+                new_messages
+            } else {
+                let text = op
+                    .and_then(|value| value.get("content").or_else(|| value.get("text")))
+                    .map(content_text)
+                    .unwrap_or_default();
+                if text.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![message_value(
+                        "system",
+                        &text,
+                        timestamp,
+                        record["type"].as_str().unwrap_or("surfaceOp"),
+                        "replace",
+                        true,
+                    )]
+                }
+            };
+
+            let target_pos = projected.iter().position(|entry| {
+                (target_seq.is_some() && entry.seq == target_seq)
+                    || (target_id.is_some() && entry.event_id.as_deref() == target_id)
+            });
+
+            if let Some(position) = target_pos {
+                superseded += projected[position].messages.len();
+                if replacement_messages.is_empty() {
+                    projected.remove(position);
+                } else {
+                    projected[position] = ProjectedEvent {
+                        line_number,
+                        seq,
+                        event_id,
+                        messages: replacement_messages,
+                    };
+                }
+            } else if !replacement_messages.is_empty() {
+                projected.push(ProjectedEvent {
+                    line_number,
+                    seq,
+                    event_id,
+                    messages: replacement_messages,
+                });
+            }
+        }
+        "compact" | "compaction" => {
+            let cutoff_seq = op
+                .and_then(|value| {
+                    value["upToSeq"]
+                        .as_i64()
+                        .or_else(|| value["throughSeq"].as_i64())
+                        .or_else(|| value["beforeSeq"].as_i64())
+                })
+                .or_else(|| {
+                    record["data"]["upToSeq"]
+                        .as_i64()
+                        .or_else(|| record["data"]["throughSeq"].as_i64())
+                        .or_else(|| record["data"]["beforeSeq"].as_i64())
+                });
+            let before_exclusive = op
+                .and_then(|value| value["beforeSeq"].as_i64())
+                .or_else(|| record["data"]["beforeSeq"].as_i64())
+                .is_some();
+            let replaced_seqs: Vec<i64> = op
+                .and_then(|value| value["replacedSeqs"].as_array())
+                .or_else(|| record["data"]["replacedSeqs"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_i64)
+                .collect();
+
+            projected.retain(|entry| {
+                let drop_entry = if !replaced_seqs.is_empty() {
+                    entry.seq.is_some_and(|s| replaced_seqs.contains(&s))
+                } else if let Some(cutoff) = cutoff_seq {
+                    entry.seq.is_some_and(|s| {
+                        if before_exclusive {
+                            s < cutoff
+                        } else {
+                            s <= cutoff
+                        }
+                    })
+                } else {
+                    true
+                };
+                if drop_entry {
+                    superseded += entry.messages.len();
+                }
+                !drop_entry
+            });
+
+            let mut compact_messages = new_messages;
+            if compact_messages.is_empty() {
+                let summary = compaction_summary_text(record, op);
+                let text = if summary.trim().is_empty() {
+                    "[DeepSeek context compaction]".to_string()
+                } else {
+                    format!("[DeepSeek context compaction]\n{summary}")
+                };
+                compact_messages.push(message_value(
+                    "system",
+                    &text,
+                    timestamp,
+                    record["type"].as_str().unwrap_or("context/compact"),
+                    "compaction",
+                    true,
+                ));
+            }
+            projected.push(ProjectedEvent {
+                line_number,
+                seq,
+                event_id,
+                messages: compact_messages,
+            });
+        }
+        "rewind" | "rollback" | "truncate" => {
+            let to_seq = op
+                .and_then(|value| {
+                    value["toSeq"]
+                        .as_i64()
+                        .or_else(|| value["targetSeq"].as_i64())
+                        .or_else(|| value["keepThroughSeq"].as_i64())
+                })
+                .or_else(|| {
+                    record["data"]["toSeq"]
+                        .as_i64()
+                        .or_else(|| record["data"]["targetSeq"].as_i64())
+                });
+            let from_seq = op
+                .and_then(|value| value["fromSeq"].as_i64())
+                .or_else(|| record["data"]["fromSeq"].as_i64());
+
+            projected.retain(|entry| {
+                let drop_entry = if let Some(keep) = to_seq {
+                    entry.seq.is_some_and(|s| s > keep)
+                } else if let Some(from) = from_seq {
+                    entry.seq.is_some_and(|s| s >= from)
+                } else {
+                    false
+                };
+                if drop_entry {
+                    superseded += entry.messages.len();
+                }
+                !drop_entry
+            });
+            if !new_messages.is_empty() {
+                projected.push(ProjectedEvent {
+                    line_number,
+                    seq,
+                    event_id,
+                    messages: new_messages,
+                });
+            }
+        }
+        "clear" | "reset" => {
+            for entry in projected.drain(..) {
+                superseded += entry.messages.len();
+            }
+            if !new_messages.is_empty() {
+                projected.push(ProjectedEvent {
+                    line_number,
+                    seq,
+                    event_id,
+                    messages: new_messages,
+                });
+            }
+        }
+        _ => {
+            // 未知 surfaceOp：不破坏既有投影，若本事件含常规消息则安全追加。
+            if !new_messages.is_empty() {
+                projected.push(ProjectedEvent {
+                    line_number,
+                    seq,
+                    event_id,
+                    messages: new_messages,
+                });
+            }
+        }
+    }
+
+    superseded
 }
 
 fn parse(
@@ -435,9 +750,10 @@ fn parse(
     let mut title = String::new();
     let mut model = String::new();
     let mut tool_names = HashMap::<String, String>::new();
+    let mut projected = Vec::<ProjectedEvent>::new();
+    let mut superseded_messages = 0usize;
     let mut messages = HeadTail::new(DETAIL_MESSAGE_LIMIT);
     let mut events = detail.then(|| HeadTail::new(DETAIL_EVENT_LIMIT));
-    let mut sequence = 0;
 
     for (index, line) in open_events(path)?.lines().enumerate() {
         // 撕裂的尾部 zstd frame 或非 UTF-8 行：首行就失败说明文件整体损坏，
@@ -561,18 +877,30 @@ fn parse(
             }
             _ => {}
         }
-        for mut message in event_messages(&record, &time, &mut tool_names) {
+        let generated = event_messages(&record, &time, &mut tool_names);
+        superseded_messages += apply_surface_op(
+            &mut projected,
+            &record,
+            &time,
+            index + 1,
+            generated,
+        );
+    }
+
+    let mut sequence = 0;
+    for entry in projected {
+        for mut message in entry.messages {
             state.accept_message(message.clone());
             if detail {
                 attach_message_key(
                     &mut message,
                     json!({
                         "kind": "deepseek_event",
-                        "seq": record["seq"],
+                        "seq": entry.seq,
                         "message_index": sequence,
                     }),
                 );
-                attach_deepseek_locator(&mut message, index + 1, record["seq"].as_i64());
+                attach_deepseek_locator(&mut message, entry.line_number, entry.seq);
                 visitor(&message);
                 truncate_message(&mut message);
                 messages.push(message);
@@ -587,6 +915,15 @@ fn parse(
     }
     if !model.is_empty() {
         summary["model"] = Value::String(model);
+    }
+    if superseded_messages > 0 {
+        summary["superseded_message_count"] = json!(superseded_messages);
+    }
+    if let Some(command) = crate::resume::deepseek_resume_command(path, &state.id) {
+        summary["resume_supported"] = Value::Bool(true);
+        summary["resume_command"] = Value::String(command);
+    } else {
+        summary["resume_supported"] = Value::Bool(false);
     }
     summary["source_read_only"] = Value::Bool(true);
     if !detail {
@@ -1124,5 +1461,71 @@ mod tests {
                 .unwrap_err()
                 .contains("符号链接")
         );
+    }
+
+    #[test]
+    fn 归一化_developer_message_和_surface_op_且详情搜索导出一致() {
+        let directory = tempdir().unwrap();
+        let session = directory
+            .path()
+            .join("sessions/--work-repo--/session-surface")
+            .to_path_buf();
+        let records = vec![
+            json!({"type":"session","version":4,"id":"session-surface","createdAt":1792377434881_i64,"cwd":"/work/repo"}),
+            json!({"seq":1,"type":"developer/message","time":1792377435000_i64,"data":{"message":{"role":"developer","content":"遵循只读规则"}}}),
+            json!({"seq":2,"type":"user/message","time":1792377436000_i64,"data":{"content":"初版草稿提问","source":{"kind":"user"}}}),
+            json!({"seq":3,"type":"user/message","time":1792377437000_i64,"surfaceOp":{"op":"replace","targetSeq":2},"data":{"content":"修订后的有效提问","source":{"kind":"user"}}}),
+            json!({"seq":4,"type":"assistant/message","time":1792377438000_i64,"data":{"message":{"role":"assistant","content":[{"type":"text","text":"准备执行回退前的回答"}]}}}),
+            json!({"seq":5,"type":"user/message","time":1792377439000_i64,"data":{"content":"将被回退的分支提问","source":{"kind":"user"}}}),
+            json!({"seq":6,"type":"session/rewind","time":1792377440000_i64,"surfaceOp":{"op":"rewind","toSeq":4}}),
+            json!({"seq":7,"type":"context/compact","time":1792377441000_i64,"surfaceOp":{"op":"compact","upToSeq":4},"data":{"summary":"前文已压缩为背景摘要"}}),
+            json!({"seq":8,"type":"user/message","time":1792377442000_i64,"data":{"content":"压缩后的当前问题","source":{"kind":"user"}}}),
+            json!({"seq":9,"type":"unknown/future_event","time":1792377443000_i64,"surfaceOp":{"op":"future_op"},"data":{"note":"保留未知事件"}}),
+        ];
+        let path = write_session(&session, &records, false);
+        let src = source(directory.path());
+
+        let (summary, search) = parse_summary(&path, &src).unwrap();
+        let mut exported = Vec::new();
+        let detail = super::visit_detail(&path, &src, &mut |message| exported.push(message.clone())).unwrap();
+        let detail_messages = detail["conversation_messages"].as_array().unwrap();
+        let raw_events = detail["raw_events"].as_array().unwrap();
+
+        // 原始历史事件（含未知事件、被替换/回退/压缩的原始记录）必须全部保留。
+        assert_eq!(raw_events.len(), records.len());
+        assert_eq!(raw_events.last().unwrap()["type"], "unknown/future_event");
+        assert!(summary["superseded_message_count"].as_u64().unwrap() >= 4);
+
+        // 详情与导出消息完全一致：包含压缩摘要与压缩后的当前问题，不包含被替换/回退/压缩的旧文本。
+        assert_eq!(detail_messages.len(), exported.len());
+        assert_eq!(detail_messages.len(), 2);
+        assert!(detail_messages[0]["text"].as_str().unwrap().contains("前文已压缩为背景摘要"));
+        assert_eq!(detail_messages[1]["text"], "压缩后的当前问题");
+        assert_eq!(exported[1]["text"], "压缩后的当前问题");
+
+        // 搜索正文与当前有效上下文一致。
+        assert!(search.contains("压缩后的当前问题"));
+        assert!(!search.contains("初版草稿提问"));
+        assert!(!search.contains("将被回退的分支提问"));
+
+        // 单独验证 developer/message 与 replace 保留在未压缩上下文中。
+        let uncompacted_records = vec![
+            json!({"type":"session","version":4,"id":"session-dev","createdAt":1792377434881_i64,"cwd":"/work/repo"}),
+            json!({"seq":1,"type":"developer/message","time":1792377435000_i64,"data":{"content":"开发者约束说明"}}),
+            json!({"seq":2,"type":"user/message","time":1792377436000_i64,"data":{"content":"旧提问","source":{"kind":"user"}}}),
+            json!({"seq":3,"type":"user/message","time":1792377437000_i64,"surfaceOp":{"op":"replace","targetSeq":2},"data":{"content":"新提问","source":{"kind":"user"}}}),
+        ];
+        let dev_path = write_session(&directory.path().join("sessions/w/session-dev"), &uncompacted_records, false);
+        let (dev_summary, dev_search) = parse_summary(&dev_path, &src).unwrap();
+        let dev_detail = parse_detail(&dev_path, &src).unwrap();
+        let dev_messages = dev_detail["conversation_messages"].as_array().unwrap();
+        assert_eq!(dev_messages.len(), 2);
+        assert_eq!(dev_messages[0]["source_type"], "developer/message");
+        assert_eq!(dev_messages[0]["source_subtype"], "developer");
+        assert_eq!(dev_messages[0]["text"], "开发者约束说明");
+        assert_eq!(dev_messages[1]["text"], "新提问");
+        assert_eq!(dev_summary["role_counts"]["user"], 1);
+        assert!(dev_search.contains("新提问"));
+        assert!(!dev_search.contains("旧提问"));
     }
 }

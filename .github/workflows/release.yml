@@ -67,7 +67,11 @@ jobs:
         run: pnpm build
 
       - name: 检查 Rust 代码规范
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+        # 旧标签使用其声明的 Clippy 规则，新标签跟随 stable。
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          cargo clippy --version
+          cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 
       - name: 检查 Rust 格式
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check

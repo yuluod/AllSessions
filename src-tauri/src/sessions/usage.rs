@@ -36,104 +36,6 @@ pub(super) struct ModelUsage {
     pub by_date: BTreeMap<String, TokenUsage>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn 事件明细有界且不进入摘要序列化() {
-        let mut ledger = UsageLedger::default();
-        for _ in 0..350 {
-            ledger.record(
-                "2026-09-01",
-                TokenUsage {
-                    input: 10,
-                    ..Default::default()
-                },
-                "claude-sonnet-4-5",
-            );
-        }
-        ledger.record(
-            "invalid timestamp",
-            TokenUsage {
-                input: 7,
-                ..Default::default()
-            },
-            "",
-        );
-        assert_eq!(ledger.events.len(), MAX_USAGE_EVENTS);
-        assert_eq!(ledger.event_count, 350);
-        assert_eq!(ledger.undated.input, 7);
-        let serialized = serde_json::to_value(&ledger).unwrap();
-        assert!(serialized.get("events").is_none());
-        assert_eq!(serialized["totals"]["input"], 3507);
-    }
-
-    #[test]
-    fn 跨日合并保留缓存读写与无日期用量() {
-        let mut ledger = UsageLedger::default();
-        ledger.record(
-            "2026-09-01",
-            TokenUsage {
-                input: 10,
-                cache_read: 30,
-                cache_write: 5,
-                output: 2,
-            },
-            "claude-sonnet-4-5",
-        );
-        let mut other = UsageLedger::default();
-        other.record(
-            "2026-09-02",
-            TokenUsage {
-                input: 20,
-                ..Default::default()
-            },
-            "gpt-5",
-        );
-        other.record(
-            "",
-            TokenUsage {
-                output: 7,
-                ..Default::default()
-            },
-            "",
-        );
-        ledger.merge(other);
-        assert_eq!(ledger.totals.input, 30);
-        assert_eq!(ledger.totals.cache_read, 30);
-        assert_eq!(ledger.totals.cache_write, 5);
-        assert_eq!(ledger.by_date.len(), 2);
-        assert_eq!(ledger.undated.output, 7);
-        assert_eq!(ledger.by_model.len(), 3);
-        assert_eq!(ledger.by_model["claude-sonnet-4-5"].totals.input, 10);
-        assert_eq!(ledger.by_model["gpt-5"].by_date["2026-09-02"].input, 20);
-        assert_eq!(ledger.by_model[""].totals.output, 7);
-        assert!(ledger.by_model[""].by_date.is_empty());
-    }
-
-    #[test]
-    fn 日期超过上限后保留未分配总量() {
-        let mut ledger = UsageLedger::default();
-        for day in 0..MAX_USAGE_DAYS {
-            ledger
-                .by_date
-                .insert(format!("date-{day}"), TokenUsage::default());
-        }
-        ledger.record(
-            "2026-09-01",
-            TokenUsage {
-                input: 11,
-                ..Default::default()
-            },
-            "",
-        );
-        assert_eq!(ledger.by_date.len(), MAX_USAGE_DAYS);
-        assert_eq!(ledger.undated.input, 11);
-        assert_eq!(ledger.totals.input, 11);
-    }
-}
-
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct UsageLedger {
     pub known: bool,
@@ -229,5 +131,103 @@ impl UsageLedger {
         while self.events.len() > MAX_USAGE_EVENTS {
             self.events.pop_front();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 事件明细有界且不进入摘要序列化() {
+        let mut ledger = UsageLedger::default();
+        for _ in 0..350 {
+            ledger.record(
+                "2026-09-01",
+                TokenUsage {
+                    input: 10,
+                    ..Default::default()
+                },
+                "claude-sonnet-4-5",
+            );
+        }
+        ledger.record(
+            "invalid timestamp",
+            TokenUsage {
+                input: 7,
+                ..Default::default()
+            },
+            "",
+        );
+        assert_eq!(ledger.events.len(), MAX_USAGE_EVENTS);
+        assert_eq!(ledger.event_count, 350);
+        assert_eq!(ledger.undated.input, 7);
+        let serialized = serde_json::to_value(&ledger).unwrap();
+        assert!(serialized.get("events").is_none());
+        assert_eq!(serialized["totals"]["input"], 3507);
+    }
+
+    #[test]
+    fn 跨日合并保留缓存读写与无日期用量() {
+        let mut ledger = UsageLedger::default();
+        ledger.record(
+            "2026-09-01",
+            TokenUsage {
+                input: 10,
+                cache_read: 30,
+                cache_write: 5,
+                output: 2,
+            },
+            "claude-sonnet-4-5",
+        );
+        let mut other = UsageLedger::default();
+        other.record(
+            "2026-09-02",
+            TokenUsage {
+                input: 20,
+                ..Default::default()
+            },
+            "gpt-5",
+        );
+        other.record(
+            "",
+            TokenUsage {
+                output: 7,
+                ..Default::default()
+            },
+            "",
+        );
+        ledger.merge(other);
+        assert_eq!(ledger.totals.input, 30);
+        assert_eq!(ledger.totals.cache_read, 30);
+        assert_eq!(ledger.totals.cache_write, 5);
+        assert_eq!(ledger.by_date.len(), 2);
+        assert_eq!(ledger.undated.output, 7);
+        assert_eq!(ledger.by_model.len(), 3);
+        assert_eq!(ledger.by_model["claude-sonnet-4-5"].totals.input, 10);
+        assert_eq!(ledger.by_model["gpt-5"].by_date["2026-09-02"].input, 20);
+        assert_eq!(ledger.by_model[""].totals.output, 7);
+        assert!(ledger.by_model[""].by_date.is_empty());
+    }
+
+    #[test]
+    fn 日期超过上限后保留未分配总量() {
+        let mut ledger = UsageLedger::default();
+        for day in 0..MAX_USAGE_DAYS {
+            ledger
+                .by_date
+                .insert(format!("date-{day}"), TokenUsage::default());
+        }
+        ledger.record(
+            "2026-09-01",
+            TokenUsage {
+                input: 11,
+                ..Default::default()
+            },
+            "",
+        );
+        assert_eq!(ledger.by_date.len(), MAX_USAGE_DAYS);
+        assert_eq!(ledger.undated.input, 11);
+        assert_eq!(ledger.totals.input, 11);
     }
 }

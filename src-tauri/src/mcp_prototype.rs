@@ -702,7 +702,6 @@ pub fn run() -> Result<(), String> {
         "标准输入输出桥接：allsessions-mcp --connect <端口>"
     );
     if args
-        .as_slice()
         .first()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {

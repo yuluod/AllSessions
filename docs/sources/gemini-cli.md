@@ -5,7 +5,7 @@
 两类数据来源，同一会话以 `chats/` 为准：
 
 - `tmp/**/logs.json`（顶层 JSON 数组）：旧版共享日志，同一会话可能跨多个文件，按 `sessionId` 聚合。
-- `tmp/<projectHash>/chats/session-*.json[l]`（v0.61+）：会话独占文件，按上游 `chatRecordingService` 的回放规则读取——元数据行合并、`$set.messages` 检查点重建、`$rewindTo` 截断、消息按 id 原位更新。子代理会话嵌套在 `chats/<parentShortId>/` 下且不带 `session-` 前缀，不进入主会话列表。
+- `tmp/<projectHash>/chats/session-*.json[l]`（v0.61+）：会话独占文件，按上游 `chatRecordingService` 的回放规则读取——元数据行合并、`$set.messages` 检查点重建、`$rewindTo` 截断、`$patch` 按 id 更新正文与工具结果、删除和重排记录、完整消息按 id 原位更新。子代理会话嵌套在 `chats/<parentShortId>/` 下且不带 `session-` 前缀，不进入主会话列表。
 - `chats/` 中有回放消息的会话以它为准，`logs.json` 中同一会话的贡献被丢弃，避免重复计数；同一主名的旧版 `.json` 与迁移后的 `.jsonl` 只保留 `.jsonl`。
 
 ## Token 统计
@@ -18,4 +18,4 @@
 - `logs.json` 消息仍支持永久删除，操作前备份。
 - 旧版 `brain/<sessionId>/` 中带伴随文件的产物组支持备份和永久删除。删除单条消息时，若同组文件依赖该文件确认归属，则清空消息正文并保留空文件。永久删除整个会话时会清理已确认归属的产物组。
 
-核对依据：[官方会话管理](https://geminicli.com/docs/cli/session-management/)、[v0.61.0 会话存储实现](https://github.com/google-gemini/gemini-cli/blob/v0.61.0/packages/core/src/services/chatRecordingService.ts)。
+核对依据：[官方会话管理](https://geminicli.com/docs/cli/session-management/)、[v0.74.1 会话存储实现](https://github.com/google-gemini/gemini-cli/blob/v0.74.1/packages/core/src/services/chatRecordingService.ts)。

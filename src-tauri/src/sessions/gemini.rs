@@ -25,7 +25,8 @@ use crate::cache::IndexCache;
 use crate::error::ApiError;
 
 const GEMINI_CACHE_KIND: &str = "gemini_file_v1";
-const GEMINI_CHAT_CACHE_KIND: &str = "gemini_chat_v2";
+// v2 适配器曾把 $patch 行当未知行忽略并缓存错误结果，bump 强制重放。
+const GEMINI_CHAT_CACHE_KIND: &str = "gemini_chat_v3";
 const MIN_DUPLICATE_PREFIX_CHARS: usize = 16;
 // 旧版 chats/session-*.json 是单个 ConversationRecord 对象，无法逐行流式解析；
 // 读取时限制字节数，超限文件报错而不是无界占用内存。
@@ -303,6 +304,9 @@ fn chat_file_key(path: &Path) -> (Option<PathBuf>, std::ffi::OsString) {
 /// - 元数据行（含 `sessionId`）合并标量字段，`messages` 数组是完整快照，直接替换；
 /// - `{"$set": ...}` 元数据补丁同样合并，`$set.messages` 是检查点（清空后重建）；
 /// - `{"$rewindTo": id}` 删除该消息及其后的全部消息，找不到时清空；
+/// - `{"$patch": ...}` 按 id 修补已存在的消息：`content` 整体替换；`toolCalls[].result`
+///   按工具调用 id 更新（仅 gemini 消息）；`removeIds` 删除；`orderIds` 重排（未提及的
+///   保持当前顺序在前）；四个分支独立生效，不存在的 id 不创建、忽略；
 /// - 其余含 `id` + `type` 的行是消息记录，按 id 原位更新（upsert 保持插入顺序）。
 ///
 /// 单行解析失败按上游行为忽略。
@@ -428,6 +432,111 @@ impl ReplayedChat {
         }
         Ok(())
     }
+
+    /// `$patch` 事件（上游 processLine）：单条、updates、removeIds、orderIds
+    /// 四个分支按顺序独立生效，可共存于同一行。
+    fn apply_patch(&mut self, patch: &Value) -> Result<(), String> {
+        if let Some(id) = patch.get("id").and_then(Value::as_str) {
+            self.patch_message(id, patch)?;
+        }
+        if let Some(updates) = patch.get("updates").and_then(Value::as_array) {
+            for update in updates {
+                if let Some(id) = update.get("id").and_then(Value::as_str) {
+                    self.patch_message(id, update)?;
+                }
+            }
+        }
+        if let Some(remove_ids) = patch.get("removeIds").and_then(Value::as_array) {
+            self.remove_messages(remove_ids);
+        }
+        if let Some(order_ids) = patch.get("orderIds").and_then(Value::as_array) {
+            self.reorder(order_ids);
+        }
+        Ok(())
+    }
+
+    /// 上游 applySinglePatch：仅作用于已存在的消息，`content` 整体替换；
+    /// `toolCalls` 补丁只对 gemini 消息按工具调用 id 更新 `result`，
+    /// name/args/timestamp 不动。不存在的 id 是 no-op，不创建消息。
+    fn patch_message(&mut self, id: &str, patch: &Value) -> Result<(), String> {
+        let Some(index) = self.message_ids.get(id).copied() else {
+            return Ok(());
+        };
+        let mut record = self.messages[index].clone();
+        if let Some(content) = patch.get("content") {
+            record["content"] = content.clone();
+        }
+        if let Some(tool_patches) = patch.get("toolCalls").and_then(Value::as_array)
+            && record.get("type").and_then(Value::as_str) == Some("gemini")
+            && record.get("toolCalls").is_some_and(Value::is_array)
+        {
+            for tool_patch in tool_patches {
+                let Some(tool_id) = tool_patch.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(result) = tool_patch.get("result")
+                    && let Some(call) = record["toolCalls"]
+                        .as_array_mut()
+                        .and_then(|calls| calls.iter_mut().find(|call| call["id"] == tool_id))
+                {
+                    call["result"] = result.clone();
+                }
+            }
+        }
+        let (bytes, total) = self.check_message_size(&record, self.message_bytes[index])?;
+        self.messages[index] = record;
+        self.message_bytes[index] = bytes;
+        self.retained_bytes = total;
+        Ok(())
+    }
+
+    /// 上游 removeIds：逐个删除存在的消息，未知 id 忽略。
+    fn remove_messages(&mut self, ids: &[Value]) {
+        let mut indexes = ids
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|id| self.message_ids.get(id).copied())
+            .collect::<Vec<_>>();
+        indexes.sort_unstable();
+        indexes.dedup();
+        for index in indexes.into_iter().rev() {
+            self.messages.remove(index);
+            self.message_bytes.remove(index);
+        }
+        self.retained_bytes = self.message_bytes.iter().sum();
+        self.rebuild_ids();
+    }
+
+    /// 上游 orderIds：按给定 id 序列重排，未提及的记录保持当前顺序作为前缀，
+    /// 提及但不存在的 id 忽略。
+    fn reorder(&mut self, order_ids: &[Value]) {
+        // Map insertion in upstream keeps the first occurrence of each ID.
+        let mut mentioned = BTreeSet::new();
+        let ordered = order_ids
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|id| self.message_ids.get(id).copied())
+            .filter(|index| mentioned.insert(*index))
+            .collect::<Vec<_>>();
+        if ordered.is_empty() {
+            return;
+        }
+        let mut messages = Vec::with_capacity(self.messages.len());
+        let mut message_bytes = Vec::with_capacity(self.message_bytes.len());
+        for index in 0..self.messages.len() {
+            if !mentioned.contains(&index) {
+                messages.push(self.messages[index].clone());
+                message_bytes.push(self.message_bytes[index]);
+            }
+        }
+        for index in ordered {
+            messages.push(self.messages[index].clone());
+            message_bytes.push(self.message_bytes[index]);
+        }
+        self.messages = messages;
+        self.message_bytes = message_bytes;
+        self.rebuild_ids();
+    }
 }
 
 /// 逐块读取一行（不含换行符），单行超过 `cap` 字节时报错；输入结束时返回 None。
@@ -485,6 +594,8 @@ fn replay_chat_file(path: &Path) -> Result<ReplayedChat, String> {
         };
         if let Some(target) = record.get("$rewindTo").and_then(Value::as_str) {
             chat.rewind(target);
+        } else if record.get("$patch").is_some_and(Value::is_object) {
+            chat.apply_patch(&record["$patch"])?;
         } else if record.get("$set").is_some_and(Value::is_object) {
             chat.merge_metadata(&record["$set"])?;
         } else if record.get("sessionId").is_some() {
@@ -2941,6 +3052,89 @@ mod tests {
     }
 
     #[test]
+    fn chats_patch事件更新后的状态贯穿摘要详情搜索与缓存() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let path = chat_file(root, "session-2026-01-03T10-00-00-c3abcd12.jsonl");
+        write_chat_lines(
+            &path,
+            &[
+                json!({
+                    "sessionId": "c3",
+                    "projectHash": "hash1",
+                    "startTime": "2026-01-03T10:00:00Z",
+                    "lastUpdated": "2026-01-03T10:10:00Z",
+                    "kind": "main",
+                    "directories": ["/work/demo"]
+                }),
+                json!({"id":"m1","timestamp":"2026-01-03T10:00:01Z","type":"user","content":"被替换的提问"}),
+                json!({"id":"m2","timestamp":"2026-01-03T10:00:02Z","type":"gemini","content":"旧回答",
+                    "toolCalls":[{"id":"t1","name":"read","args":{"path":"a.rs"},"result":[{"text":"旧结果"}]}],
+                    "tokens":{"input":100,"output":20,"cached":40,"thoughts":0,"tool":2,"total":162}}),
+                json!({"id":"m3","timestamp":"2026-01-03T10:05:00Z","type":"user","content":"被删除的提问"}),
+                json!({"$patch":{
+                    "updates":[
+                        {"id":"m1","content":"修订后的提问"},
+                        {"id":"m2","content":"新回答","toolCalls":[{"id":"t1","result":[{"text":"新结果"}]}]}
+                    ],
+                    "removeIds":["m3"],
+                    "orderIds":["m2","m1"]
+                }}),
+            ],
+        );
+
+        let source = source(root);
+        let parsed = parse_source(&source, &IndexCache::disabled()).unwrap();
+        assert_eq!(parsed.sessions.len(), 1);
+        let session = &parsed.sessions[0];
+        let summary = &session.summary;
+        // m3 被移除；m2 展开为正文 + 工具调用 + 工具结果，加 m1 共 4 条。
+        assert_eq!(summary["message_count"], 4);
+        // token 只统计存活的 gemini 消息（input 扣 cached 加 tool）。
+        assert_eq!(summary["input_tokens"], 62);
+        assert_eq!(summary["cached_input_tokens"], 40);
+        assert_eq!(summary["output_tokens"], 20);
+        // 搜索与导出使用更新后的状态，被替换/移除的内容不残留。
+        assert!(session.search_text.contains("新回答"));
+        assert!(session.search_text.contains("新结果"));
+        assert!(session.search_text.contains("修订后的提问"));
+        assert!(!session.search_text.contains("旧回答"));
+        assert!(!session.search_text.contains("旧结果"));
+        assert!(!session.search_text.contains("被删除的提问"));
+
+        let detail = parse_detail(&source, &session.detail_locator).unwrap();
+        let messages = detail["conversation_messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        // orderIds 重排后 m2 在前：正文、工具调用、工具结果，最后是 m1。
+        assert_eq!(messages[0]["text"], "新回答");
+        assert_eq!(messages[1]["tool_kind"], "tool_call");
+        assert_eq!(messages[2]["tool_kind"], "tool_result");
+        assert_eq!(messages[2]["text"], "新结果");
+        assert_eq!(messages[3]["text"], "修订后的提问");
+        // raw_events 只含回放后存活的记录，$patch 控制行按既有设计消费不保留。
+        let raw_events = detail["raw_events"].as_array().unwrap();
+        assert_eq!(raw_events.len(), 2);
+        assert_eq!(raw_events[0]["payload"]["id"], "m2");
+        assert_eq!(raw_events[1]["payload"]["id"], "m1");
+
+        // 追加新的 $patch 行后缓存失效并按更新后的状态重放。
+        let replay_cache = super::Mutex::new(None);
+        let first = super::cached_attachment_chat(&session.detail_locator, &replay_cache).unwrap();
+        use std::io::Write;
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(path).unwrap(),
+            "{}",
+            json!({"$patch":{"removeIds":["m1"]}}),
+        )
+        .unwrap();
+        let updated =
+            super::cached_attachment_chat(&session.detail_locator, &replay_cache).unwrap();
+        assert!(!super::Arc::ptr_eq(&first, &updated));
+        assert_eq!(updated.messages.len(), 1);
+        assert_eq!(updated.messages[0]["id"], "m2");
+    }
+
+    #[test]
     fn chats会话优先于logs_json避免重复计数() {
         let directory = tempdir().unwrap();
         let root = directory.path();
@@ -3262,6 +3456,89 @@ mod tests {
         chat.rewind("missing");
         assert_eq!(chat.retained_bytes, 0);
         assert!(chat.message_bytes.is_empty());
+    }
+
+    #[test]
+    fn patch事件按上游语义修补删除与重排() {
+        let mut chat = super::ReplayedChat::default();
+        for record in [
+            json!({"id":"m1","type":"user","content":"第一问"}),
+            json!({"id":"m2","type":"gemini","content":"回答","toolCalls":[
+                {"id":"call_1","name":"read","args":{"path":"a"},"result":"旧结果"},
+                {"id":"call_2","name":"ls","args":{}}
+            ]}),
+            json!({"id":"m3","type":"user","content":"第二问"}),
+        ] {
+            chat.upsert_message(record).unwrap();
+        }
+        // 单条补丁：content 整体替换。
+        chat.apply_patch(&json!({"id":"m1","content":"修订后的第一问"}))
+            .unwrap();
+        assert_eq!(chat.messages[0]["content"], "修订后的第一问");
+        // toolCalls 补丁只更新对应 id 的 result，name/args 不动。
+        chat.apply_patch(&json!({"id":"m2","toolCalls":[{"id":"call_1","result":"新结果"}]}))
+            .unwrap();
+        assert_eq!(chat.messages[1]["toolCalls"][0]["result"], "新结果");
+        assert_eq!(chat.messages[1]["toolCalls"][0]["name"], "read");
+        assert_eq!(chat.messages[1]["toolCalls"][1]["result"], Value::Null);
+        // updates 批量 + removeIds 删除 + orderIds 重排可共存于同一行。
+        chat.apply_patch(&json!({
+            "updates":[{"id":"m3","content":"修订后的第二问"}],
+            "removeIds":["m1","missing"],
+            "orderIds":["m3","m2"]
+        }))
+        .unwrap();
+        let ids = chat
+            .messages
+            .iter()
+            .map(|record| record["id"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["m3", "m2"]);
+        assert_eq!(chat.messages[0]["content"], "修订后的第二问");
+        assert_eq!(
+            chat.retained_bytes,
+            chat.message_bytes.iter().sum::<usize>()
+        );
+        assert_eq!(chat.message_ids.get("m3"), Some(&0));
+        // 已删除的 id 再 patch 是 no-op，不复活消息。
+        chat.apply_patch(&json!({"id":"m1","content":"复活"}))
+            .unwrap();
+        assert_eq!(chat.messages.len(), 2);
+        // orderIds 只含未知 id 时保持原序。
+        chat.apply_patch(&json!({"orderIds":["missing"]})).unwrap();
+        let ids = chat
+            .messages
+            .iter()
+            .map(|record| record["id"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["m3", "m2"]);
+    }
+
+    #[test]
+    fn patch重复排序id不复制消息且删除不残留() {
+        let mut chat = super::ReplayedChat::default();
+        for id in ["m1", "m2", "m3"] {
+            chat.upsert_message(json!({"id":id,"type":"user","content":id}))
+                .unwrap();
+        }
+        let retained = chat.retained_bytes;
+        chat.apply_patch(&json!({"orderIds":["m2","m3","m2","missing"]}))
+            .unwrap();
+        let ids = chat
+            .messages
+            .iter()
+            .map(|record| record["id"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["m1", "m2", "m3"]);
+        assert_eq!(chat.retained_bytes, retained);
+        assert_eq!(
+            chat.retained_bytes,
+            chat.message_bytes.iter().sum::<usize>()
+        );
+        chat.apply_patch(&json!({"removeIds":["m2"]})).unwrap();
+        assert!(chat.messages.iter().all(|record| record["id"] != "m2"));
+        assert_eq!(chat.messages.len(), 2);
+        assert!(!chat.message_ids.contains_key("m2"));
     }
 
     #[test]

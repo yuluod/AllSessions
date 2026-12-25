@@ -1017,9 +1017,9 @@ fn read_media_bytes(
                 |row| row.get::<_, i64>(0),
             )
             .map(|count| count == 1)
-            .unwrap_or(false)
+            .map_err(error_text)
     };
-    if table_present("blob_v2") && table_present("blob_ref_v2") {
+    if table_present("blob_v2")? && table_present("blob_ref_v2")? {
         let declared: Option<i64> = connection
             .query_row(
                 "select bv.bytes from blob_v2 bv join blob_ref_v2 r on r.blob_id = bv.id
@@ -1037,16 +1037,16 @@ fn read_media_bytes(
                     hash,
                     &[attachment::LocalImageRoot::Storage(root)],
                     declared as usize,
-                )
-                    && bytes.len() == declared as usize
-                    && format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(hash)
+                ) && bytes.len() == declared as usize
+                    && crate::maintenance::encode_hex(Sha256::digest(&bytes))
+                        .eq_ignore_ascii_case(hash)
                 {
                     return Ok(bytes);
                 }
             }
         }
     }
-    if table_present("blob") && table_present("blob_ref") {
+    if table_present("blob")? && table_present("blob_ref")? {
         return connection
             .query_row(
                 "select b.data from blob b join blob_ref r on r.hash = b.hash
@@ -1154,7 +1154,10 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
-    use super::{cached_source, parse_detail, parse_source, parse_source_uncached, visit_detail};
+    use super::{
+        cached_source, parse_detail, parse_source, parse_source_uncached, read_media_bytes,
+        resolve_media_blob_roots, visit_detail,
+    };
     use crate::sessions::{Source, SourceFormat};
 
     #[test]
@@ -1436,7 +1439,7 @@ mod tests {
             .unwrap();
         assert_eq!(read_main(v2_blob).unwrap()["data_url"], TEST_IMAGE);
 
-        // OPENCODE_DB can name a database outside the official data directory.
+        // OPENCODE_DB 可以指向全局数据目录之外的数据库。
         let data_dir = directory.path().join("official-data");
         let blob_dir = data_dir.join("blobs");
         std::fs::create_dir_all(&blob_dir).unwrap();
@@ -1457,7 +1460,7 @@ mod tests {
             resolve_media_blob_roots(&data_dir.join("nested/custom.db"), &data_dir, None),
             vec![blob_dir.clone()]
         );
-        // Same-length but different content must not be returned for this content address.
+        // 即使长度一致，也不能返回摘要不匹配的内容。
         let mut wrong_bytes = TEST_IMAGE_BYTES.to_vec();
         let last = wrong_bytes.len() - 1;
         wrong_bytes[last] ^= 1;

@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeSet,
-    fs,
-    io::ErrorKind,
+    fs::{self, OpenOptions},
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
@@ -241,8 +241,102 @@ pub fn save(path: &Path, config: &AppConfig) -> Result<(), String> {
     let temporary = path.with_extension("json.tmp");
     fs::write(&temporary, format!("{text}\n"))
         .map_err(|error| format!("无法写入配置文件（{}）：{error}", temporary.display()))?;
-    fs::rename(&temporary, path)
-        .map_err(|error| format!("无法保存配置文件（{}）：{error}", path.display()))
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("无法保存配置文件（{}）：{error}", path.display()));
+    }
+    Ok(())
+}
+
+/// 显式修复损坏配置时调用：先将原文件按字节保留为时间戳命名的 `.broken` 副本
+/// （继承原访问权限），再原子替换配置文件；任意步骤失败都保持原件不变，
+/// 且不把损坏配置正文写入错误或日志。
+pub fn save_with_broken_backup(path: &Path, config: &AppConfig) -> Result<Option<PathBuf>, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("无法创建配置目录（{}）：{error}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(config).map_err(|error| error.to_string())?;
+    let temporary = path.with_extension("json.tmp");
+    fs::write(&temporary, format!("{text}\n"))
+        .map_err(|error| format!("无法写入配置文件（{}）：{error}", temporary.display()))?;
+
+    let backup = match backup_broken_file(path) {
+        Ok(backup) => backup,
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+    };
+
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        if let Some(backup_path) = &backup {
+            let _ = fs::remove_file(backup_path);
+        }
+        return Err(format!("无法保存配置文件（{}）：{error}", path.display()));
+    }
+    Ok(backup)
+}
+
+fn backup_broken_file(path: &Path) -> Result<Option<PathBuf>, String> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "无法读取待修复配置文件信息（{}）：{error}",
+                path.display()
+            ));
+        }
+    };
+    let bytes = fs::read(path)
+        .map_err(|error| format!("无法读取待修复配置文件（{}）：{error}", path.display()))?;
+    let permissions = metadata.permissions();
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.json");
+    let stamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string();
+
+    for suffix in 0u32..1000 {
+        let candidate_name = if suffix == 0 {
+            format!("{file_name}.{stamp}.broken")
+        } else {
+            format!("{file_name}.{stamp}-{suffix}.broken")
+        };
+        let candidate = parent.join(candidate_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file
+                    .write_all(&bytes)
+                    .and_then(|()| file.sync_all())
+                    .and_then(|()| fs::set_permissions(&candidate, permissions.clone()))
+                {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!(
+                        "无法保留损坏配置文件副本（{}）：{error}",
+                        candidate.display()
+                    ));
+                }
+                return Ok(Some(candidate));
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "无法创建损坏配置文件副本（{}）：{error}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err("无法生成唯一的损坏配置文件副本名称".to_string())
 }
 
 fn normalize_root_list(value: &Value, kind: &str) -> Result<Vec<String>, String> {

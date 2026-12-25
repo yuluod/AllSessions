@@ -1337,7 +1337,11 @@ export function createSettingsController({
         },
       });
       applyPayload(payload);
-      setStatus(t("settingsSaved"));
+      setStatus(
+        payload?.recovery_backup_path
+          ? t("settingsSavedWithBackup", { path: payload.recovery_backup_path })
+          : t("settingsSaved")
+      );
       onSaved?.();
     } catch (error) {
       setStatus(error.message, true);

@@ -11,7 +11,7 @@ use super::parse::parse_detail;
 use super::{
     DetailLocator, EXPORT_MESSAGE_LIMIT, EXPORT_MESSAGE_OVERHEAD, EXPORT_TOTAL_LIMIT, SessionStore,
     SourceFormat, StoredSession, antigravity, copilot, cursor, deepseek, devin, gemini, grok,
-    hermes, jetbrains_air, minimax_code, opencode, vscode_copilot, workbuddy, zcode,
+    hermes, jetbrains_air, kiro, minimax_code, opencode, vscode_copilot, workbuddy, zcode,
 };
 
 impl SessionStore {
@@ -290,6 +290,7 @@ impl StoredSession {
             Some(DetailLocator::MiniMaxCode(locator)) => {
                 minimax_code::read_attachment(&self.source, locator, request)
             }
+            Some(DetailLocator::Kiro(_)) => Err(super::attachment::INVALID_LOCATOR.into()),
             None => match self.source.format {
                 SourceFormat::DeepSeek => {
                     deepseek::read_attachment(&self.path, &self.source, request)
@@ -708,6 +709,9 @@ impl DetailPlan {
                 DetailLocator::MiniMaxCode(locator) => {
                     minimax_code::visit_detail(&self.record.source, locator, &mut |_| {})
                 }
+                DetailLocator::Kiro(locator) => {
+                    kiro::visit_detail(&self.record.source, locator, &mut |_| {})
+                }
                 DetailLocator::Antigravity(locator) => {
                     antigravity::parse_detail(&self.record.source, locator)
                 }
@@ -801,6 +805,9 @@ impl ExportPlan {
                 }
                 Some(DetailLocator::MiniMaxCode(locator)) => {
                     minimax_code::visit_detail(&self.record.source, locator, visitor)
+                }
+                Some(DetailLocator::Kiro(locator)) => {
+                    kiro::visit_detail(&self.record.source, locator, visitor)
                 }
                 Some(DetailLocator::Antigravity(locator)) => {
                     antigravity::visit_detail(&self.record.source, locator, visitor)

@@ -112,6 +112,7 @@ fn resume_template(kind: &str) -> Option<&'static str> {
         // Oh My Pi 的 CLI 为 omp；默认根使用 `omp --resume <id>`，自定义根附加 `--session-dir`。
         "omp" => "omp --resume",
         "kimi" => "kimi --resume",
+        "kiro" => "kiro-cli chat --resume-id",
         "minimax_code" => "mcode --session",
         "opencode" => "opencode --session",
         "kilo" => "kilo --session",
@@ -143,7 +144,7 @@ fn resume_target(summary: &Value) -> Result<(&'static str, &str), &'static str> 
     }
     let template = resume_template(kind)
         .filter(|_| {
-            !matches!(kind, "devin" | "hermes" | "copilot" | "kilo" | "deepseek")
+            !matches!(kind, "devin" | "hermes" | "copilot" | "kilo" | "deepseek" | "kiro")
                 || summary["resume_supported"] == true
         })
         .ok_or("该会话不支持终端恢复")?;
@@ -165,6 +166,15 @@ pub(crate) fn session_resume_supported(summary: &Value) -> bool {
         "deepseek" => {
             summary["resume_supported"] == true
                 && deepseek_resume_command(
+                    Path::new(summary["file_path"].as_str().unwrap_or_default()),
+                    summary["id"].as_str().unwrap_or_default(),
+                )
+                .is_some()
+        }
+        "kiro" => {
+            summary["resume_supported"] == true
+                && summary["kiro_variant"].as_str() == Some("cli_local")
+                && kiro_resume_command(
                     Path::new(summary["file_path"].as_str().unwrap_or_default()),
                     summary["id"].as_str().unwrap_or_default(),
                 )
@@ -220,6 +230,46 @@ fn kilo_resume_command_with_default(
         ResumeSpec::new("kilo")
             .with_env("KILO_DB", path.to_string_lossy().into_owned())
             .arg("--session")
+            .safe_id(id)
+    };
+    spec.format_command().ok()
+}
+
+/// Kiro CLI 本地数据库会话支持 `kiro-cli chat --resume-id <id>`；
+/// 仅接受确认的本地数据库路径，非默认 `KIRO_HOME` 在 Unix 下通过环境变量对齐。
+pub(crate) fn kiro_resume_command(path: &Path, id: &str) -> Option<String> {
+    let default_home = std::env::var_os("KIRO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".kiro")));
+    kiro_resume_command_with_default(path, id, default_home.as_deref())
+}
+
+fn kiro_resume_command_with_default(
+    path: &Path,
+    id: &str,
+    default_home: Option<&Path>,
+) -> Option<String> {
+    if !is_safe_session_id(id) || !is_safe_absolute_path(path) {
+        return None;
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    if !matches!(ext, "sqlite3" | "db" | "sqlite") {
+        return None;
+    }
+    let home_dir = path.parent()?;
+    if !is_safe_absolute_path(home_dir) {
+        return None;
+    }
+    let spec = if default_home.is_some_and(|default| home_dir == default) {
+        ResumeSpec::new("kiro-cli")
+            .arg("chat")
+            .arg("--resume-id")
+            .safe_id(id)
+    } else {
+        ResumeSpec::new("kiro-cli")
+            .with_env("KIRO_HOME", home_dir.to_string_lossy().into_owned())
+            .arg("chat")
+            .arg("--resume-id")
             .safe_id(id)
     };
     spec.format_command().ok()
@@ -564,6 +614,7 @@ fn resume_command(summary: &Value) -> Result<String, String> {
         .ok_or_else(|| "无法确认 Copilot 会话对应的恢复目录".to_string()),
         "kilo" => kilo_resume_from_summary(summary, id, &|name| command_exists(name)),
         "deepseek" => deepseek_resume_from_summary(summary, id, &|name| command_exists(name)),
+        "kiro" => kiro_resume_from_summary(summary, id, &|name| command_exists(name)),
         "omp" => {
             let default_root = dirs::home_dir().map(|home| home.join(".omp").join("agent").join("sessions"));
             omp_resume_command(summary, id, default_root.as_deref())
@@ -590,6 +641,24 @@ fn kilo_resume_from_summary(
         id,
     )
     .ok_or_else(|| "无法确认 Kilo 会话对应的数据库路径，请重新扫描后再恢复".to_string())
+}
+
+fn kiro_resume_from_summary(
+    summary: &Value,
+    id: &str,
+    installed: &dyn Fn(&str) -> bool,
+) -> Result<String, String> {
+    if summary["kiro_variant"].as_str() != Some("cli_local") {
+        return Err("仅 Kiro CLI 本地数据库会话支持 --resume-id 恢复".to_string());
+    }
+    if !installed("kiro-cli") {
+        return Err("未找到 Kiro CLI（kiro-cli），请先安装后再恢复".to_string());
+    }
+    kiro_resume_command(
+        Path::new(summary["file_path"].as_str().unwrap_or_default()),
+        id,
+    )
+    .ok_or_else(|| "无法确认 Kiro CLI 本地数据根，请重新扫描后再恢复".to_string())
 }
 
 fn deepseek_resume_from_summary(

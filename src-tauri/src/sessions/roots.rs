@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use walkdir::WalkDir;
 
 use super::{
-    Source, SourceFormat, antigravity, claude_cowork, copilot, cursor, deepseek, devin, gemini,
-    grok, hermes, jetbrains_air, kimi, minimax_code, vscode_copilot, workbuddy,
+    Source, SourceFormat, antigravity, claude_cowork, copilot, crush, cursor, deepseek, devin,
+    gemini, grok, hermes, jetbrains_air, kimi, minimax_code, vscode_copilot, workbuddy,
 };
 
 pub(crate) struct RootLists {
@@ -32,6 +32,7 @@ pub(crate) struct RootLists {
     pub copilot: Vec<PathBuf>,
     pub hermes: Vec<PathBuf>,
     pub minimax_code: Vec<PathBuf>,
+    pub crush: Vec<PathBuf>,
     pub vscode_copilot: Vec<PathBuf>,
     pub deepseek: Vec<PathBuf>,
     pub jetbrains_air: Vec<PathBuf>,
@@ -446,6 +447,22 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
         vec![minimax_data_dir],
     );
     let minimax_origin = inherited_origin(minimax_origin, has_minimax_override);
+    let crush_data_dir = env::var_os("CRUSH_DATA_DIR")
+        .map(PathBuf::from)
+        .map(expand_tilde);
+    let crush_default = crush_data_dir.clone().unwrap_or_else(|| {
+        env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .map(expand_tilde)
+            .unwrap_or_else(|| home.join(".local").join("share"))
+            .join("crush")
+    });
+    let (crush, crush_origin) = resolve_kind(
+        config.get("crush"),
+        &["CRUSH_SESSIONS_DIR"],
+        vec![crush_default],
+    );
+    let crush_origin = inherited_origin(crush_origin, crush_data_dir.is_some());
     let vscode_user_dirs = ["Code", "Code - Insiders"]
         .iter()
         .map(|app| {
@@ -556,6 +573,7 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
         "copilot": { "roots": copilot.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": copilot_origin },
         "hermes": { "roots": hermes.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": hermes_origin },
         "minimax_code": { "roots": minimax_code.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": minimax_origin },
+        "crush": { "roots": crush.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": crush_origin },
         "vscode_copilot": { "roots": vscode_copilot.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": vscode_copilot_origin },
         "deepseek": { "roots": deepseek.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": deepseek_origin },
         "jetbrains_air": { "roots": jetbrains_air.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": jetbrains_air_origin },
@@ -586,6 +604,7 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
             copilot,
             hermes,
             minimax_code,
+            crush,
             vscode_copilot,
             deepseek,
             jetbrains_air,
@@ -739,6 +758,7 @@ pub(crate) fn describe_protected_sources(config: &crate::config::SourceRoots) ->
         "copilot": describe_protected_source_roots(config.copilot.as_deref().unwrap_or_default(), &inherited.copilot),
         "hermes": describe_protected_source_roots(config.hermes.as_deref().unwrap_or_default(), &inherited.hermes),
         "minimax_code": describe_protected_source_roots(config.minimax_code.as_deref().unwrap_or_default(), &inherited.minimax_code),
+        "crush": describe_protected_source_roots(config.crush.as_deref().unwrap_or_default(), &inherited.crush),
         "vscode_copilot": describe_protected_source_roots(config.vscode_copilot.as_deref().unwrap_or_default(), &inherited.vscode_copilot),
         "deepseek": describe_protected_source_roots(config.deepseek.as_deref().unwrap_or_default(), &inherited.deepseek),
         "jetbrains_air": describe_protected_source_roots(config.jetbrains_air.as_deref().unwrap_or_default(), &inherited.jetbrains_air),
@@ -849,6 +869,13 @@ pub(crate) fn configured_sources(config: &crate::config::SourceRoots) -> Vec<Sou
         display_name: "MiniMax Code",
         root: minimax_code::database_path(root),
         format: SourceFormat::MiniMaxCode,
+        archived: false,
+    }));
+    sources.extend(lists.crush.iter().map(|root| Source {
+        kind: "crush",
+        display_name: "Crush",
+        root: crush::database_path(root),
+        format: SourceFormat::Crush,
         archived: false,
     }));
     sources.extend(lists.vscode_copilot.iter().map(|root| Source {
@@ -1154,6 +1181,7 @@ pub(crate) fn discover_files(source: &Source) -> Vec<PathBuf> {
             | SourceFormat::Devin
             | SourceFormat::Hermes
             | SourceFormat::MiniMaxCode
+            | SourceFormat::Crush
             | SourceFormat::Antigravity
     ) {
         return source
@@ -1235,6 +1263,7 @@ pub(crate) fn source_matches_path(source: &Source, path: &Path) -> bool {
             | SourceFormat::ZCode
             | SourceFormat::QoderDb
             | SourceFormat::MiniMaxCode
+            | SourceFormat::Crush
     ) {
         return opencode_event_matches(&source.root, path);
     }

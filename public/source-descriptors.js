@@ -145,6 +145,14 @@ export const SOURCE_DESCRIPTORS = [
     colorToken: "--text",
   },
   {
+    key: "crush",
+    agent: "crush",
+    label: "Crush",
+    railAgent: "crush",
+    kinds: ["crush"],
+    colorToken: "--text",
+  },
+  {
     key: "vscode_copilot",
     agent: "copilot",
     label: "VS Code Copilot Chat",

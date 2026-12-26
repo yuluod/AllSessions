@@ -744,6 +744,7 @@ impl ParseState {
                 // 未记录时不做推断。
                 SourceFormat::Hermes => "unknown",
                 SourceFormat::MiniMaxCode => "unknown",
+                SourceFormat::Crush => "unknown",
                 // VS Code Copilot Chat 同样由 GitHub 代理模型。
                 SourceFormat::VsCodeCopilot => "github",
                 // dsh 消息 source.provider 形如 deepseek-account；未记录时回退 deepseek。
@@ -781,6 +782,7 @@ impl ParseState {
                 SourceFormat::Copilot => "copilot_cli",
                 SourceFormat::Hermes => "hermes_agent",
                 SourceFormat::MiniMaxCode => "minimax_code",
+                SourceFormat::Crush => "crush",
                 SourceFormat::VsCodeCopilot => "vscode_copilot_chat",
                 SourceFormat::DeepSeek => "deepseek_harness",
                 SourceFormat::JetBrainsAir => "jetbrains_air",
@@ -826,6 +828,7 @@ pub(super) fn parse_summary_with_history(
         SourceFormat::Devin => return Err("Devin 消息库必须通过聚合来源解析".into()),
         SourceFormat::Hermes => return Err("Hermes 状态库必须通过聚合来源解析".into()),
         SourceFormat::MiniMaxCode => return Err("MiniMax Code 状态库必须通过聚合来源解析".into()),
+        SourceFormat::Crush => return Err("Crush 数据库必须通过聚合来源解析".into()),
         SourceFormat::Antigravity => return Err("Antigravity 来源必须通过聚合来源解析".into()),
         _ => {}
     }
@@ -944,6 +947,7 @@ pub(super) fn visit_detail_with_history(
         SourceFormat::Devin => return Err("Devin 消息库必须通过详情定位器解析".into()),
         SourceFormat::Hermes => return Err("Hermes 状态库必须通过详情定位器解析".into()),
         SourceFormat::MiniMaxCode => return Err("MiniMax Code 状态库必须通过详情定位器解析".into()),
+        SourceFormat::Crush => return Err("Crush 数据库必须通过详情定位器解析".into()),
         SourceFormat::Antigravity => return Err("Antigravity 来源必须通过详情定位器解析".into()),
         _ => {}
     }

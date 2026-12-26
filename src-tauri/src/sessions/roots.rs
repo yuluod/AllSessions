@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 use walkdir::WalkDir;
 
 use super::{
-    Source, SourceFormat, antigravity, claude_cowork, copilot, cursor, deepseek, devin, gemini,
-    grok, hermes, jetbrains_air, kimi, minimax_code, vscode_copilot, workbuddy,
+    Source, SourceFormat, antigravity, claude_cowork, copilot, cursor, deepseek, devin,
+    factory_droid, gemini, grok, hermes, jetbrains_air, kimi, minimax_code, vscode_copilot,
+    workbuddy,
 };
 
 pub(crate) struct RootLists {
@@ -32,6 +33,7 @@ pub(crate) struct RootLists {
     pub copilot: Vec<PathBuf>,
     pub hermes: Vec<PathBuf>,
     pub minimax_code: Vec<PathBuf>,
+    pub factory_droid: Vec<PathBuf>,
     pub vscode_copilot: Vec<PathBuf>,
     pub deepseek: Vec<PathBuf>,
     pub jetbrains_air: Vec<PathBuf>,
@@ -446,6 +448,20 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
         vec![minimax_data_dir],
     );
     let minimax_origin = inherited_origin(minimax_origin, has_minimax_override);
+    let factory_home = env::var_os("FACTORY_HOME")
+        .map(PathBuf::from)
+        .map(expand_tilde);
+    let (factory_droid, factory_droid_origin) = resolve_kind(
+        config.get("factory_droid"),
+        &["FACTORY_DROID_SESSIONS_DIR"],
+        vec![
+            factory_home
+                .clone()
+                .unwrap_or_else(|| home.join(".factory"))
+                .join("sessions"),
+        ],
+    );
+    let factory_droid_origin = inherited_origin(factory_droid_origin, factory_home.is_some());
     let vscode_user_dirs = ["Code", "Code - Insiders"]
         .iter()
         .map(|app| {
@@ -556,6 +572,7 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
         "copilot": { "roots": copilot.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": copilot_origin },
         "hermes": { "roots": hermes.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": hermes_origin },
         "minimax_code": { "roots": minimax_code.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": minimax_origin },
+        "factory_droid": { "roots": factory_droid.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": factory_droid_origin },
         "vscode_copilot": { "roots": vscode_copilot.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": vscode_copilot_origin },
         "deepseek": { "roots": deepseek.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": deepseek_origin },
         "jetbrains_air": { "roots": jetbrains_air.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(), "origin": jetbrains_air_origin },
@@ -586,6 +603,7 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
             copilot,
             hermes,
             minimax_code,
+            factory_droid,
             vscode_copilot,
             deepseek,
             jetbrains_air,
@@ -739,6 +757,7 @@ pub(crate) fn describe_protected_sources(config: &crate::config::SourceRoots) ->
         "copilot": describe_protected_source_roots(config.copilot.as_deref().unwrap_or_default(), &inherited.copilot),
         "hermes": describe_protected_source_roots(config.hermes.as_deref().unwrap_or_default(), &inherited.hermes),
         "minimax_code": describe_protected_source_roots(config.minimax_code.as_deref().unwrap_or_default(), &inherited.minimax_code),
+        "factory_droid": describe_protected_source_roots(config.factory_droid.as_deref().unwrap_or_default(), &inherited.factory_droid),
         "vscode_copilot": describe_protected_source_roots(config.vscode_copilot.as_deref().unwrap_or_default(), &inherited.vscode_copilot),
         "deepseek": describe_protected_source_roots(config.deepseek.as_deref().unwrap_or_default(), &inherited.deepseek),
         "jetbrains_air": describe_protected_source_roots(config.jetbrains_air.as_deref().unwrap_or_default(), &inherited.jetbrains_air),
@@ -849,6 +868,13 @@ pub(crate) fn configured_sources(config: &crate::config::SourceRoots) -> Vec<Sou
         display_name: "MiniMax Code",
         root: minimax_code::database_path(root),
         format: SourceFormat::MiniMaxCode,
+        archived: false,
+    }));
+    sources.extend(lists.factory_droid.iter().map(|root| Source {
+        kind: "factory_droid",
+        display_name: "Factory Droid",
+        root: factory_droid::sessions_root(root),
+        format: SourceFormat::FactoryDroid,
         archived: false,
     }));
     sources.extend(lists.vscode_copilot.iter().map(|root| Source {
@@ -1154,6 +1180,7 @@ pub(crate) fn discover_files(source: &Source) -> Vec<PathBuf> {
             | SourceFormat::Devin
             | SourceFormat::Hermes
             | SourceFormat::MiniMaxCode
+            | SourceFormat::FactoryDroid
             | SourceFormat::Antigravity
     ) {
         return source
@@ -1227,6 +1254,9 @@ pub(crate) fn source_matches_path(source: &Source, path: &Path) -> bool {
     }
     if matches!(source.format, SourceFormat::Antigravity) {
         return antigravity::matches_path(&source.root, path);
+    }
+    if matches!(source.format, SourceFormat::FactoryDroid) {
+        return factory_droid::matches_path(&source.root, path);
     }
     if matches!(
         source.format,

@@ -447,14 +447,27 @@ pub(crate) fn root_lists(config: &crate::config::SourceRoots) -> (RootLists, Val
         vec![minimax_data_dir],
     );
     let minimax_origin = inherited_origin(minimax_origin, has_minimax_override);
-    let cline_dir = env::var_os("CLINE_DIR")
+    let cline_dir = env::var_os("CLINE_DATA_DIR")
+        .or_else(|| env::var_os("CLINE_DIR"))
         .map(PathBuf::from)
         .map(expand_tilde);
-    let (cline, cline_origin) = resolve_kind(
-        config.get("cline"),
-        &["CLINE_SESSIONS_DIR"],
-        vec![cline_dir.clone().unwrap_or_else(|| home.join(".cline"))],
-    );
+    let mut cline_defaults = vec![cline_dir.clone().unwrap_or_else(|| home.join(".cline"))];
+    if cline_dir.is_none()
+        && let Some(config_dir) = dirs::config_dir()
+    {
+        for ide in ["Code", "Code - Insiders", "Cursor"] {
+            let legacy_ide = config_dir
+                .join(ide)
+                .join("User")
+                .join("globalStorage")
+                .join("saoudrizwan.claude-dev");
+            if legacy_ide.is_dir() && !cline_defaults.contains(&legacy_ide) {
+                cline_defaults.push(legacy_ide);
+            }
+        }
+    }
+    let (cline, cline_origin) =
+        resolve_kind(config.get("cline"), &["CLINE_SESSIONS_DIR"], cline_defaults);
     let cline_origin = inherited_origin(cline_origin, cline_dir.is_some());
     let vscode_user_dirs = ["Code", "Code - Insiders"]
         .iter()

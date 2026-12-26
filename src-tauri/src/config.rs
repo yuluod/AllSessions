@@ -304,7 +304,9 @@ fn backup_broken_file(path: &Path) -> Result<Option<PathBuf>, String> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("config.json");
-    let stamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string();
+    let stamp = jiff::Timestamp::now()
+        .strftime("%Y%m%dT%H%M%SZ")
+        .to_string();
 
     for suffix in 0u32..1000 {
         let candidate_name = if suffix == 0 {
@@ -313,17 +315,32 @@ fn backup_broken_file(path: &Path) -> Result<Option<PathBuf>, String> {
             format!("{file_name}.{stamp}-{suffix}.broken")
         };
         let candidate = parent.join(candidate_name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut open_options = OpenOptions::new();
+        open_options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            // 创建时即限定 0600，避免在 POSIX 普通 umask 下写入期间比原件权限更宽。
+            open_options.mode(0o600);
+        }
+        match open_options.open(&candidate) {
             Ok(mut file) => {
-                if let Err(error) = file
-                    .write_all(&bytes)
-                    .and_then(|()| file.sync_all())
-                    .and_then(|()| fs::set_permissions(&candidate, permissions.clone()))
-                {
+                let write_result = file.write_all(&bytes).and_then(|()| file.sync_all());
+                let perm_result = write_result.and_then(|()| {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        // 仅允许比 0600 更严格（例如原件为 0400），绝不放宽组/其他用户权限。
+                        let strict_mode = permissions.mode() & 0o600;
+                        let target_mode = if strict_mode == 0 { 0o600 } else { strict_mode };
+                        fs::set_permissions(&candidate, fs::Permissions::from_mode(target_mode))
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        fs::set_permissions(&candidate, permissions.clone())
+                    }
+                });
+                if let Err(error) = perm_result {
                     let _ = fs::remove_file(&candidate);
                     return Err(format!(
                         "无法保留损坏配置文件副本（{}）：{error}",
@@ -564,5 +581,67 @@ mod tests {
         );
         assert!(parse_preferences(&json!({ "app_icon": "diamond" })).is_err());
         assert!(parse_preferences(&json!({ "app_icon": 3 })).is_err());
+    }
+
+    #[test]
+    fn 损坏配置备份遵循安全权限与冲突递增且失败保留原件() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        std::fs::write(&path, "{broken json").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // 连续两次备份同一损坏文件，验证同秒冲突会自动递增后缀且不覆盖已有备份。
+        let first = super::backup_broken_file(&path).unwrap().unwrap();
+        let second = super::backup_broken_file(&path).unwrap().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "{broken json");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "{broken json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(&second).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // 即使原件权限偏宽（如 0o644），备份文件也必须收紧到 0o600。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let third = super::backup_broken_file(&path).unwrap().unwrap();
+            assert_eq!(
+                std::fs::metadata(&third).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // 备份目录不可写时：save_with_backup 失败且原件完好保留。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = tempdir().unwrap();
+            let ro_config = ro_dir.path().join("config.json");
+            std::fs::write(&ro_config, "{original broken").unwrap();
+            std::fs::set_permissions(ro_dir.path(), std::fs::Permissions::from_mode(0o500))
+                .unwrap();
+            let save_result = super::save_with_broken_backup(&ro_config, &AppConfig::default());
+            std::fs::set_permissions(ro_dir.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            assert!(save_result.is_err());
+            assert_eq!(
+                std::fs::read_to_string(&ro_config).unwrap(),
+                "{original broken"
+            );
+        }
     }
 }

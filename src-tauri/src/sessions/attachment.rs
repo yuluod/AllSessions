@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::{DetailLocator, StoredSession, json_fingerprint};
 
@@ -106,42 +107,48 @@ pub(crate) fn read_image_with_limit(
     let record_value: Value =
         serde_json::from_str(&line).map_err(|error| format!("会话记录解析失败：{error}"))?;
     let block = located_block(&record_value, locator)?;
-    if record.source.format == super::SourceFormat::Codex && block["type"] == "local_image" {
-        if !matches!(
-            (
-                record_value["type"].as_str(),
-                record_value["payload"]["type"].as_str()
-            ),
-            (Some("event_msg"), Some("item_completed"))
-        ) || record_value["payload"]["item"]["type"] != "UserMessage"
-            || !locator["path"].as_array().is_some_and(|path| {
-                path.len() == 4 && path[..3] == [json!("payload"), json!("item"), json!("content")]
-            })
-        {
-            return Err(INVALID_LOCATOR.into());
+    if record.source.format == super::SourceFormat::Codex {
+        if let Some(image_ref) = codex_external_image_ref(&record_value, locator) {
+            return read_codex_image_blob(record, image_ref, limit);
         }
-        let history = match &record.detail_locator {
-            Some(DetailLocator::Codex(history)) => Some(history),
-            _ => None,
-        };
-        if !super::parse::codex_line_is_active(
-            &record.path,
-            history,
-            usize::try_from(line_number - 1).map_err(super::error_text)?,
-        )? {
-            return Err(STALE_LOCATOR.into());
+        if block["type"] == "local_image" {
+            if !matches!(
+                (
+                    record_value["type"].as_str(),
+                    record_value["payload"]["type"].as_str()
+                ),
+                (Some("event_msg"), Some("item_completed"))
+            ) || record_value["payload"]["item"]["type"] != "UserMessage"
+                || !locator["path"].as_array().is_some_and(|path| {
+                    path.len() == 4
+                        && path[..3] == [json!("payload"), json!("item"), json!("content")]
+                })
+            {
+                return Err(INVALID_LOCATOR.into());
+            }
+            let history = match &record.detail_locator {
+                Some(DetailLocator::Codex(history)) => Some(history),
+                _ => None,
+            };
+            if !super::parse::codex_line_is_active(
+                &record.path,
+                history,
+                usize::try_from(line_number - 1).map_err(super::error_text)?,
+            )? {
+                return Err(STALE_LOCATOR.into());
+            }
+            let path = block["path"].as_str().ok_or(INVALID_LOCATOR)?;
+            return read_local_image(
+                path,
+                &[
+                    LocalImageRoot::Project(Path::new(
+                        record.summary["cwd"].as_str().unwrap_or_default(),
+                    )),
+                    LocalImageRoot::Storage(&record.source.root),
+                ],
+                limit,
+            );
         }
-        let path = block["path"].as_str().ok_or(INVALID_LOCATOR)?;
-        return read_local_image(
-            path,
-            &[
-                LocalImageRoot::Project(Path::new(
-                    record.summary["cwd"].as_str().unwrap_or_default(),
-                )),
-                LocalImageRoot::Storage(&record.source.root),
-            ],
-            limit,
-        );
     }
     image_value_from_block(block, limit)
 }
@@ -673,4 +680,287 @@ fn validate_base64(data: &str) -> Result<usize, String> {
         return Err("图片数据不是有效的 base64".into());
     }
     Ok(body.len() / 4 * 3 + remainder.saturating_sub(1))
+}
+
+fn pointer_from_locator_path(path: &Value) -> Option<(String, Option<String>)> {
+    let items = path.as_array()?;
+    let mut full = String::new();
+    for item in items {
+        full.push('/');
+        match item {
+            Value::String(key) => {
+                full.push_str(&key.replace('~', "~0").replace('/', "~1"));
+            }
+            Value::Number(num) => full.push_str(&num.to_string()),
+            _ => return None,
+        }
+    }
+    let without_payload = full.strip_prefix("/payload").map(str::to_string);
+    Some((full, without_payload))
+}
+
+/// 识别 Codex v0.180.0 `rollout_image_blobs` 顶层 `images[]` 外置引用，
+/// 防止将原始位置写入的 fallback 占位图误当成真实图片展示。
+fn codex_external_image_ref<'a>(record_value: &'a Value, locator: &Value) -> Option<&'a Value> {
+    let images = record_value
+        .get("images")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())?;
+    let (full_ptr, payload_ptr) = pointer_from_locator_path(&locator["path"])?;
+    for entry in images {
+        let candidate = entry["pointer"]
+            .as_str()
+            .or_else(|| entry["json_pointer"].as_str())
+            .or_else(|| entry["path"].as_str())
+            .or_else(|| entry["target_path"].as_str());
+        if let Some(ptr) = candidate {
+            let normalized = ptr.trim_end_matches("/image_url").trim_end_matches("/url");
+            if normalized == full_ptr || payload_ptr.as_deref().is_some_and(|p| normalized == p) {
+                return Some(entry);
+            }
+        }
+    }
+    // 若 images[] 未携带 pointer 字段但存在外置记录，则当仅有单条引用时直接按外置引用处理，
+    // 避免把 fallback 占位图当作真实原图返回。
+    let has_any_pointer = images.iter().any(|entry| {
+        entry["pointer"].is_string()
+            || entry["json_pointer"].is_string()
+            || entry["path"].is_string()
+            || entry["target_path"].is_string()
+    });
+    if !has_any_pointer && images.len() == 1 {
+        return images.first();
+    }
+    None
+}
+
+fn is_safe_single_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.contains('\0')
+}
+
+fn codex_home_dir(root: &Path) -> &Path {
+    match root.file_name().and_then(|name| name.to_str()) {
+        Some("sessions" | "archived_sessions") => root.parent().unwrap_or(root),
+        _ => root,
+    }
+}
+
+fn read_codex_image_blob(
+    record: &StoredSession,
+    image_ref: &Value,
+    limit: usize,
+) -> Result<Value, String> {
+    let session_id = record.summary["id"].as_str().unwrap_or_default().trim();
+    if !is_safe_single_segment(session_id) {
+        return Err("Codex 外置图片缺少有效会话归属信息，无法加载".into());
+    }
+    if let Some(ref_thread) = image_ref["thread_id"]
+        .as_str()
+        .or_else(|| image_ref["session_id"].as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && ref_thread != session_id
+    {
+        return Err("Codex 外置图片归属与当前会话不匹配，已拒绝读取".into());
+    }
+
+    let raw_digest = image_ref["sha256"]
+        .as_str()
+        .or_else(|| image_ref["digest"].as_str())
+        .or_else(|| image_ref["blob_id"].as_str())
+        .unwrap_or_default()
+        .trim();
+    let digest = raw_digest.strip_prefix("sha256:").unwrap_or(raw_digest);
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Codex 外置图片引用未加载或缺少有效校验摘要".into());
+    }
+
+    let declared_bytes = image_ref["byte_len"]
+        .as_u64()
+        .or_else(|| image_ref["bytes"].as_u64())
+        .or_else(|| image_ref["size"].as_u64());
+    if let Some(expected) = declared_bytes
+        && (expected == 0 || expected > limit as u64)
+    {
+        return Err(format!(
+            "图片体积超过 {} MB 上限或大小无效",
+            limit / 1024 / 1024
+        ));
+    }
+
+    let media_hint = image_ref["media_type"]
+        .as_str()
+        .or_else(|| image_ref["mime_type"].as_str());
+    let read_limit = declared_bytes
+        .and_then(|value| usize::try_from(value).ok())
+        .map_or(limit, |expected| expected.min(limit));
+
+    let codex_home = codex_home_dir(&record.source.root);
+    // 严格按当前会话/线程归属目录查找，不按 digest 做全局无归属查找。
+    let owned_roots = [
+        codex_home.join("image_blobs").join(session_id),
+        codex_home.join("blobs").join(session_id),
+    ];
+    for owned_root in &owned_roots {
+        if let Ok(bytes) =
+            read_local_image_bytes(digest, &[LocalImageRoot::Storage(owned_root)], read_limit)
+        {
+            if let Some(expected) = declared_bytes
+                && bytes.len() as u64 != expected
+            {
+                return Err("Codex 外置图片体积与引用声明不一致，已拒绝加载".into());
+            }
+            let actual_digest = crate::maintenance::encode_hex(Sha256::digest(&bytes));
+            if !actual_digest.eq_ignore_ascii_case(digest) {
+                return Err("Codex 外置图片完整性校验失败，已拒绝加载".into());
+            }
+            return image_value_from_bytes(&bytes, limit, media_hint);
+        }
+    }
+    Err("Codex 外置图片 blob 未加载或已缺失，无法显示原图".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sessions::{Source, SourceFormat};
+    use tempfile::tempdir;
+
+    fn tiny_png() -> Vec<u8> {
+        // 合法的最小 PNG 字节头 + 内容
+        vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89,
+        ]
+    }
+
+    fn codex_record(root: &Path, path: &Path, session_id: &str) -> StoredSession {
+        StoredSession {
+            summary: json!({ "id": session_id, "cwd": root.to_string_lossy() }),
+            search_text: String::new(),
+            path: path.to_path_buf(),
+            source: Source {
+                kind: "codex",
+                display_name: "Codex",
+                root: root.join("sessions"),
+                format: SourceFormat::Codex,
+                archived: false,
+            },
+            detail_locator: None,
+        }
+    }
+
+    #[test]
+    fn codex_rollout_image_blobs_缺失时不回退占位图且按线程所有权校验读取() {
+        let dir = tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let session_file = sessions_dir.join("rollout-test.jsonl");
+
+        let real_png = tiny_png();
+        let real_digest = crate::maintenance::encode_hex(Sha256::digest(&real_png));
+        // 原始位置被 Codex 写入 fallback 占位图，顶层 images[] 保存真实外置引用。
+        let line_value = json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_image", "image_url": "data:image/png;base64,QUJD" }
+                ]
+            },
+            "images": [
+                {
+                    "pointer": "/payload/content/0/image_url",
+                    "thread_id": "thread-1",
+                    "sha256": real_digest,
+                    "byte_len": real_png.len(),
+                    "media_type": "image/png"
+                }
+            ]
+        });
+        fs::write(&session_file, format!("{line_value}\n")).unwrap();
+
+        let stored = codex_record(dir.path(), &session_file, "thread-1");
+        let locator = json!({
+            "line_number": 1,
+            "path": ["payload", "content", 0],
+            "record_fingerprint": json_fingerprint(&line_value),
+        });
+
+        // 1) 本地无对应线程归属 blob 时：必须报错，绝不能返回 fallback 占位图 QUJD。
+        let err = read_image(&stored, &locator).unwrap_err();
+        assert!(err.contains("缺失") || err.contains("未加载"));
+
+        // 2) 仅在全局无归属目录放置同 digest 文件时：仍拒绝读取。
+        let global_blob = dir.path().join("image_blobs").join(&real_digest);
+        fs::create_dir_all(global_blob.parent().unwrap()).unwrap();
+        fs::write(&global_blob, &real_png).unwrap();
+        assert!(read_image(&stored, &locator).is_err());
+
+        // 3) 放入当前线程归属目录但内容被篡改（摘要不匹配）：拒绝读取。
+        let owned_blob = dir
+            .path()
+            .join("image_blobs")
+            .join("thread-1")
+            .join(&real_digest);
+        fs::create_dir_all(owned_blob.parent().unwrap()).unwrap();
+        let mut tampered = real_png.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        fs::write(&owned_blob, &tampered).unwrap();
+        assert!(
+            read_image(&stored, &locator)
+                .unwrap_err()
+                .contains("完整性")
+        );
+
+        // 4) 放入正确归属且完整的 blob：成功返回真实图片（非 fallback QUJD）。
+        fs::write(&owned_blob, &real_png).unwrap();
+        let payload = read_image(&stored, &locator).unwrap();
+        assert_eq!(payload["media_type"], "image/png");
+        assert_eq!(payload["bytes"], real_png.len());
+        assert_ne!(payload["data_url"], "data:image/png;base64,QUJD");
+
+        // 5) 跨线程会话 ID 尝试读取：拒绝。
+        let other_stored = codex_record(dir.path(), &session_file, "thread-other");
+        assert!(
+            read_image(&other_stored, &locator)
+                .unwrap_err()
+                .contains("归属")
+        );
+    }
+
+    #[test]
+    fn codex_默认_inline_图片格式保持有效() {
+        let dir = tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let session_file = sessions_dir.join("rollout-inline.jsonl");
+        let line_value = json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_image", "image_url": "data:image/png;base64,QUJD" }
+                ]
+            }
+        });
+        fs::write(&session_file, format!("{line_value}\n")).unwrap();
+        let stored = codex_record(dir.path(), &session_file, "thread-inline");
+        let locator = json!({
+            "line_number": 1,
+            "path": ["payload", "content", 0],
+            "record_fingerprint": json_fingerprint(&line_value),
+        });
+        let payload = read_image(&stored, &locator).unwrap();
+        assert_eq!(payload["data_url"], "data:image/png;base64,QUJD");
+    }
 }

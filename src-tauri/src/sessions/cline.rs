@@ -1,16 +1,19 @@
 //! Cline 本地会话适配器（IDE、CLI、SDK）。
 //!
-//! 仅限本机只读访问白名单目录与数据库：
-//! - 现代会话数据库：`<root>/data/db/sessions.db` 或 `<root>/db/sessions.db`
-//! - 现代会话文件：`<root>/data/sessions/*.json[l]` 或 `<root>/sessions/*.json[l]`
+//! 对齐官方 v4.1.30 存储结构与 `messages-contract-v1` 契约，仅限本机只读访问白名单目录与数据库：
+//! - 现代会话索引库：`<root>/data/db/sessions.db` 或 `<root>/db/sessions.db`
+//!   （索引字段 `session_id` / `started_at` / `messages_path` / `metadata_json`，兼容 `id` / `created_at`）
+//! - 现代会话正文：`<root>/data/sessions/<id>/<id>.messages.json`（及同目录元数据文件）、
+//!   兼容一级 `<root>/data/sessions/*.json[l]`
 //! - 旧代任务转录：`<root>/tasks/<id>/api_conversation_history.json`（或 `data/tasks/...`）
 //!
-//! 严格忽略 provider settings、API keys、凭据文件与符号链接；首版不开放恢复与删除。
+//! 严格忽略 provider settings、API keys、凭据文件；对授权根下每一级路径组件、
+//! SQLite 指向文件及详情读取均执行防符号链接与防根外逃逸校验；首版不开放恢复与删除。
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 
@@ -42,6 +45,8 @@ pub(crate) struct DetailLocator {
     session_id: String,
     kind: EntryKind,
     path: PathBuf,
+    #[serde(default)]
+    metadata_path: Option<PathBuf>,
     pub(super) content_fingerprint: String,
 }
 
@@ -59,16 +64,53 @@ pub(super) struct ParsedSource {
     pub(super) errors: Vec<(String, String)>,
 }
 
+#[derive(Clone, Default)]
+struct SessionMeta {
+    title: String,
+    cwd: String,
+    model: String,
+    provider: String,
+    created_at: String,
+    updated_at: String,
+    usage: TokenUsage,
+    cost_usd: f64,
+}
+
+impl SessionMeta {
+    fn merge_missing(&mut self, other: &SessionMeta) {
+        if self.title.is_empty() {
+            self.title = other.title.clone();
+        }
+        if self.cwd.is_empty() {
+            self.cwd = other.cwd.clone();
+        }
+        if self.model.is_empty() {
+            self.model = other.model.clone();
+        }
+        if self.provider.is_empty() {
+            self.provider = other.provider.clone();
+        }
+        if self.created_at.is_empty() {
+            self.created_at = other.created_at.clone();
+        }
+        if self.updated_at.is_empty() {
+            self.updated_at = other.updated_at.clone();
+        }
+        if self.usage.sum() == 0 && other.usage.sum() > 0 {
+            self.usage = other.usage;
+        }
+        if self.cost_usd <= 0.0 && other.cost_usd > 0.0 {
+            self.cost_usd = other.cost_usd;
+        }
+    }
+}
+
 struct DiscoveredSession {
     id: String,
     kind: EntryKind,
     path: PathBuf,
-    title: String,
-    cwd: String,
-    model: String,
-    created_at: String,
-    updated_at: String,
-    usage: TokenUsage,
+    metadata_path: Option<PathBuf>,
+    meta: SessionMeta,
     messages: Vec<Value>,
     raw_events: Vec<Value>,
 }
@@ -79,12 +121,52 @@ fn is_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn safe_existing_file(path: &Path) -> bool {
-    !is_symlink(path) && path.is_file()
+/// 校验目标路径位于授权根之内，且授权根及相对路径每一级组件均非符号链接，
+/// 防止中间目录符号链接或 SQLite `messages_path` 逃逸到授权根之外。
+fn validate_within_root(root: &Path, target: &Path) -> Result<PathBuf, String> {
+    let root_meta = fs::symlink_metadata(root).map_err(error_text)?;
+    if root_meta.file_type().is_symlink() {
+        return Err("Cline 数据根目录不能是符号链接".to_string());
+    }
+    let canonical_root = fs::canonicalize(root).map_err(error_text)?;
+
+    let relative = target
+        .strip_prefix(root)
+        .or_else(|_| target.strip_prefix(&canonical_root))
+        .map_err(|_| "Cline 会话路径超出授权根目录范围".to_string())?;
+
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => {
+                current.push(part);
+                let meta = fs::symlink_metadata(&current).map_err(error_text)?;
+                if meta.file_type().is_symlink() {
+                    return Err("Cline 会话路径不能包含符号链接".to_string());
+                }
+            }
+            Component::CurDir => {}
+            _ => return Err("Cline 会话路径包含非法组件".to_string()),
+        }
+    }
+
+    let canonical_target = fs::canonicalize(&current).map_err(error_text)?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err("Cline 会话路径解析后超出授权根目录范围".to_string());
+    }
+    Ok(current)
 }
 
-fn safe_existing_dir(path: &Path) -> bool {
-    !is_symlink(path) && path.is_dir()
+fn safe_file_in_root(root: &Path, path: &Path) -> bool {
+    validate_within_root(root, path)
+        .map(|verified| verified.is_file())
+        .unwrap_or(false)
+}
+
+fn safe_dir_in_root(root: &Path, path: &Path) -> bool {
+    validate_within_root(root, path)
+        .map(|verified| verified.is_dir())
+        .unwrap_or(false)
 }
 
 /// 检查路径是否在 Cline 白名单会话/任务/数据库范围内。
@@ -100,6 +182,10 @@ pub(super) fn matches_path(root: &Path, path: &Path) -> bool {
         || name == "sessions.db-wal"
         || name == "api_conversation_history.json"
         || name == "task_metadata.json"
+        || name.ends_with(".messages.json")
+        || name.ends_with(".metadata.json")
+        || name == "messages.json"
+        || name == "metadata.json"
     {
         return true;
     }
@@ -118,10 +204,13 @@ pub(super) fn matches_path(root: &Path, path: &Path) -> bool {
 
 fn candidate_databases(root: &Path) -> Vec<PathBuf> {
     if root.is_file() {
-        return (root.file_name().and_then(|n| n.to_str()) == Some("sessions.db")
-            && !is_symlink(root))
-        .then(|| vec![root.to_path_buf()])
-        .unwrap_or_default();
+        return if root.file_name().and_then(|n| n.to_str()) == Some("sessions.db")
+            && !is_symlink(root)
+        {
+            vec![root.to_path_buf()]
+        } else {
+            Vec::new()
+        };
     }
     let mut dbs = Vec::new();
     for rel in [
@@ -130,7 +219,7 @@ fn candidate_databases(root: &Path) -> Vec<PathBuf> {
         PathBuf::from("sessions.db"),
     ] {
         let candidate = root.join(rel);
-        if safe_existing_file(&candidate) && !dbs.contains(&candidate) {
+        if safe_file_in_root(root, &candidate) && !dbs.contains(&candidate) {
             dbs.push(candidate);
         }
     }
@@ -138,7 +227,7 @@ fn candidate_databases(root: &Path) -> Vec<PathBuf> {
 }
 
 fn candidate_session_dirs(root: &Path) -> Vec<PathBuf> {
-    if !safe_existing_dir(root) {
+    if !safe_dir_in_root(root, root) {
         return Vec::new();
     }
     let mut dirs = Vec::new();
@@ -147,12 +236,10 @@ fn candidate_session_dirs(root: &Path) -> Vec<PathBuf> {
         root.join("sessions"),
         root.to_path_buf(),
     ] {
-        if candidate == root
-            && root.file_name().and_then(|n| n.to_str()) != Some("sessions")
-        {
+        if candidate == root && root.file_name().and_then(|n| n.to_str()) != Some("sessions") {
             continue;
         }
-        if safe_existing_dir(&candidate) && !dirs.contains(&candidate) {
+        if safe_dir_in_root(root, &candidate) && !dirs.contains(&candidate) {
             dirs.push(candidate);
         }
     }
@@ -160,7 +247,7 @@ fn candidate_session_dirs(root: &Path) -> Vec<PathBuf> {
 }
 
 fn candidate_task_dirs(root: &Path) -> Vec<PathBuf> {
-    if !safe_existing_dir(root) {
+    if !safe_dir_in_root(root, root) {
         return Vec::new();
     }
     let mut dirs = Vec::new();
@@ -172,11 +259,87 @@ fn candidate_task_dirs(root: &Path) -> Vec<PathBuf> {
         if candidate == root && root.file_name().and_then(|n| n.to_str()) != Some("tasks") {
             continue;
         }
-        if safe_existing_dir(&candidate) && !dirs.contains(&candidate) {
+        if safe_dir_in_root(root, &candidate) && !dirs.contains(&candidate) {
             dirs.push(candidate);
         }
     }
     dirs
+}
+
+/// 在 `sessions` 目录下发现：
+/// 1) 官方 v4.1.30 嵌套布局 `<sessions_dir>/<id>/<id>.messages.json`（及可选 `<id>.metadata.json`）
+/// 2) 兼容一级布局 `<sessions_dir>/*.json[l]`（排除元数据文件）
+fn discover_modern_session_files(root: &Path) -> Vec<(PathBuf, Option<PathBuf>)> {
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
+    for dir in candidate_session_dirs(root) {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        children.sort();
+
+        for child in children {
+            if safe_dir_in_root(root, &child) {
+                let Some(dir_name) = child.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let nested_candidates = [
+                    child.join(format!("{dir_name}.messages.json")),
+                    child.join("messages.json"),
+                ];
+                let meta_candidates = [
+                    child.join(format!("{dir_name}.metadata.json")),
+                    child.join("metadata.json"),
+                ];
+                let metadata_path = meta_candidates
+                    .into_iter()
+                    .find(|candidate| safe_file_in_root(root, candidate));
+
+                for msg_path in nested_candidates {
+                    if safe_file_in_root(root, &msg_path) && seen.insert(msg_path.clone()) {
+                        found.push((msg_path, metadata_path.clone()));
+                        break;
+                    }
+                }
+            } else if safe_file_in_root(root, &child) {
+                let name = child
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                if name.ends_with(".metadata.json") || name == "metadata.json" {
+                    continue;
+                }
+                if matches!(
+                    child.extension().and_then(|e| e.to_str()),
+                    Some("json" | "jsonl")
+                ) && seen.insert(child.clone())
+                {
+                    found.push((child, None));
+                }
+            }
+        }
+    }
+    found
+}
+
+fn hash_file_stamp(hasher: &mut Sha256, file: &Path) -> bool {
+    if let Ok(meta) = fs::metadata(file) {
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        hasher.update(file.to_string_lossy().as_bytes());
+        hasher.update(meta.len().to_le_bytes());
+        hasher.update(modified.to_le_bytes());
+        return true;
+    }
+    false
 }
 
 fn source_stamp(root: &Path) -> Option<String> {
@@ -193,34 +356,12 @@ fn source_stamp(root: &Path) -> Option<String> {
             found = true;
         }
     }
-    for dir in candidate_session_dirs(root) {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            let mut files: Vec<PathBuf> = entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    safe_existing_file(path)
-                        && matches!(
-                            path.extension().and_then(|e| e.to_str()),
-                            Some("json" | "jsonl")
-                        )
-                })
-                .collect();
-            files.sort();
-            for file in files {
-                if let Ok(meta) = fs::metadata(&file) {
-                    let modified = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    hasher.update(file.to_string_lossy().as_bytes());
-                    hasher.update(meta.len().to_le_bytes());
-                    hasher.update(modified.to_le_bytes());
-                    found = true;
-                }
-            }
+    for (msg_file, meta_file) in discover_modern_session_files(root) {
+        if hash_file_stamp(&mut hasher, &msg_file) {
+            found = true;
+        }
+        if let Some(meta_file) = meta_file {
+            hash_file_stamp(&mut hasher, &meta_file);
         }
     }
     for dir in candidate_task_dirs(root) {
@@ -228,24 +369,13 @@ fn source_stamp(root: &Path) -> Option<String> {
             let mut task_dirs: Vec<PathBuf> = entries
                 .filter_map(Result::ok)
                 .map(|entry| entry.path())
-                .filter(|path| safe_existing_dir(path))
+                .filter(|path| safe_dir_in_root(root, path))
                 .collect();
             task_dirs.sort();
             for task_dir in task_dirs {
                 for file_name in ["api_conversation_history.json", "task_metadata.json"] {
                     let file = task_dir.join(file_name);
-                    if safe_existing_file(&file)
-                        && let Ok(meta) = fs::metadata(&file)
-                    {
-                        let modified = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0);
-                        hasher.update(file.to_string_lossy().as_bytes());
-                        hasher.update(meta.len().to_le_bytes());
-                        hasher.update(modified.to_le_bytes());
+                    if safe_file_in_root(root, &file) && hash_file_stamp(&mut hasher, &file) {
                         found = true;
                     }
                 }
@@ -287,49 +417,44 @@ pub(super) fn parse_source(source: &Source, cache: &IndexCache) -> Result<Parsed
     }
 
     let mut errors = Vec::new();
+    let mut index_meta_by_id: BTreeMap<String, SessionMeta> = BTreeMap::new();
     let mut by_id: BTreeMap<String, DiscoveredSession> = BTreeMap::new();
 
-    // 1. 现代 sessions.db（最高优先级）
+    // 1. 现代 sessions.db（索引库）：优先关联到有效正文，空索引只保留元数据，不占位遮蔽后续正文。
     for db_path in candidate_databases(&source.root) {
-        match load_from_sqlite(&db_path) {
-            Ok(items) => {
-                for item in items {
-                    by_id.entry(item.id.clone()).or_insert(item);
+        match load_from_sqlite(&source.root, &db_path) {
+            Ok((resolved, orphan_meta)) => {
+                for (id, meta) in orphan_meta {
+                    index_meta_by_id
+                        .entry(id)
+                        .and_modify(|existing| existing.merge_missing(&meta))
+                        .or_insert(meta);
+                }
+                for item in resolved {
+                    if !item.messages.is_empty() {
+                        by_id.entry(item.id.clone()).or_insert(item);
+                    }
                 }
             }
             Err(error) => errors.push((db_path.to_string_lossy().into_owned(), error)),
         }
     }
 
-    // 2. 现代 sessions/*.json(l)
-    for dir in candidate_session_dirs(&source.root) {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut files: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                safe_existing_file(path)
-                    && matches!(
-                        path.extension().and_then(|e| e.to_str()),
-                        Some("json" | "jsonl")
-                    )
-            })
-            .collect();
-        files.sort();
-        for file in files {
-            match load_modern_file(&file) {
-                Ok(Some(item)) => {
-                    by_id.entry(item.id.clone()).or_insert(item);
+    // 2. 现代嵌套/一级会话文件：data/sessions/<id>/<id>.messages.json 及 *.json[l]
+    for (file, meta_file) in discover_modern_session_files(&source.root) {
+        match load_modern_file(&source.root, &file, meta_file.as_deref()) {
+            Ok(Some(mut item)) if !item.messages.is_empty() => {
+                if let Some(idx_meta) = index_meta_by_id.get(&item.id) {
+                    item.meta.merge_missing(idx_meta);
                 }
-                Ok(None) => {}
-                Err(error) => errors.push((file.to_string_lossy().into_owned(), error)),
+                by_id.entry(item.id.clone()).or_insert(item);
             }
+            Ok(_) => {}
+            Err(error) => errors.push((file.to_string_lossy().into_owned(), error)),
         }
     }
 
-    // 3. 旧代 tasks/<id>/api_conversation_history.json（最低优先级，已有现代副本则去重）
+    // 3. 旧代 tasks/<id>/api_conversation_history.json（最低优先级；若有无正文索引仍可 fallback 到此）
     for dir in candidate_task_dirs(&source.root) {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -337,19 +462,22 @@ pub(super) fn parse_source(source: &Source, cache: &IndexCache) -> Result<Parsed
         let mut task_dirs: Vec<PathBuf> = entries
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .filter(|path| safe_existing_dir(path))
+            .filter(|path| safe_dir_in_root(&source.root, path))
             .collect();
         task_dirs.sort();
         for task_dir in task_dirs {
             let history_path = task_dir.join("api_conversation_history.json");
-            if !safe_existing_file(&history_path) {
+            if !safe_file_in_root(&source.root, &history_path) {
                 continue;
             }
-            match load_legacy_task(&task_dir, &history_path) {
-                Ok(Some(item)) => {
+            match load_legacy_task(&source.root, &task_dir, &history_path) {
+                Ok(Some(mut item)) if !item.messages.is_empty() => {
+                    if let Some(idx_meta) = index_meta_by_id.get(&item.id) {
+                        item.meta.merge_missing(idx_meta);
+                    }
                     by_id.entry(item.id.clone()).or_insert(item);
                 }
-                Ok(None) => {}
+                Ok(_) => {}
                 Err(error) => errors.push((history_path.to_string_lossy().into_owned(), error)),
             }
         }
@@ -376,23 +504,28 @@ pub(super) fn visit_detail(
     locator: &DetailLocator,
     visitor: &mut dyn FnMut(&Value),
 ) -> Result<Value, String> {
-    if is_symlink(&locator.path) {
-        return Err("Cline 会话路径不能是符号链接".to_string());
-    }
+    let verified_path = validate_within_root(&source.root, &locator.path)?;
+    let verified_meta = match &locator.metadata_path {
+        Some(meta_path) => Some(validate_within_root(&source.root, meta_path)?),
+        None => None,
+    };
+
     let session = match locator.kind {
-        EntryKind::ModernDb => load_from_sqlite(&locator.path)?
+        EntryKind::ModernDb => load_from_sqlite(&source.root, &verified_path)?
+            .0
             .into_iter()
             .find(|item| item.id == locator.session_id)
             .ok_or_else(|| format!("未在 Cline 数据库中找到会话 {}", locator.session_id))?,
-        EntryKind::ModernFile => load_modern_file(&locator.path)?
-            .ok_or_else(|| format!("Cline 会话文件 {} 为空", locator.path.display()))?,
+        EntryKind::ModernFile => {
+            load_modern_file(&source.root, &verified_path, verified_meta.as_deref())?
+                .ok_or_else(|| format!("Cline 会话文件 {} 为空", verified_path.display()))?
+        }
         EntryKind::LegacyTask => {
-            let task_dir = locator
-                .path
+            let task_dir = verified_path
                 .parent()
                 .ok_or_else(|| "无法确定 Cline 任务目录".to_string())?;
-            load_legacy_task(task_dir, &locator.path)?
-                .ok_or_else(|| format!("Cline 任务历史 {} 为空", locator.path.display()))?
+            load_legacy_task(&source.root, task_dir, &verified_path)?
+                .ok_or_else(|| format!("Cline 任务历史 {} 为空", verified_path.display()))?
         }
     };
 
@@ -415,9 +548,10 @@ pub(super) fn visit_detail(
         messages.push(message);
     }
     for (index, event) in session.raw_events.iter().enumerate() {
+        let ts = extract_timestamp(event);
         events.push(json!({
             "line_number": index + 1,
-            "timestamp": event["timestamp"],
+            "timestamp": if ts.is_empty() { Value::Null } else { Value::String(ts) },
             "type": event["type"].as_str().unwrap_or("message"),
             "payload": event,
         }));
@@ -470,34 +604,44 @@ pub(super) fn visit_detail(
 fn build_parse_state(session: &DiscoveredSession) -> ParseState {
     let mut state = ParseState::new(&session.path);
     state.id = session.id.clone();
-    state.cwd = session.cwd.clone();
-    state.custom_title = session.title.clone();
-    state.timestamp = session.created_at.clone();
-    state.last_timestamp = if session.updated_at.is_empty() {
-        session.created_at.clone()
+    state.cwd = session.meta.cwd.clone();
+    state.custom_title = session.meta.title.clone();
+    state.timestamp = session.meta.created_at.clone();
+    state.last_timestamp = if session.meta.updated_at.is_empty() {
+        session.meta.created_at.clone()
     } else {
-        session.updated_at.clone()
+        session.meta.updated_at.clone()
     };
-    if !session.model.is_empty() {
+    if !session.meta.provider.is_empty() {
+        state.provider = session.meta.provider.clone();
+    } else if !session.meta.model.is_empty() {
         state.provider = session
+            .meta
             .model
             .split_once('/')
             .map(|(provider, _)| provider.to_string())
             .unwrap_or_else(|| "cline".to_string());
     }
-    if session.usage.sum() > 0 {
-        state.record_usage(&state.last_timestamp.clone(), session.usage, &session.model);
+    if session.meta.usage.sum() > 0 {
+        state.record_usage(
+            &state.last_timestamp.clone(),
+            session.meta.usage,
+            &session.meta.model,
+        );
     }
     state
 }
 
 fn finalize_summary(state: &ParseState, session: &DiscoveredSession, source: &Source) -> Value {
     let mut summary = state.summary(&session.path, source);
-    if !session.title.trim().is_empty() {
-        summary["title"] = Value::String(session.title.clone());
+    if !session.meta.title.trim().is_empty() {
+        summary["title"] = Value::String(session.meta.title.clone());
     }
-    if !session.model.is_empty() {
-        summary["model"] = Value::String(session.model.clone());
+    if !session.meta.model.is_empty() {
+        summary["model"] = Value::String(session.meta.model.clone());
+    }
+    if session.meta.cost_usd > 0.0 {
+        summary["total_cost_usd"] = json!(session.meta.cost_usd);
     }
     summary["source_read_only"] = Value::Bool(true);
     summary["resume_supported"] = Value::Bool(false);
@@ -508,8 +652,8 @@ fn build_parsed_session(session: DiscoveredSession, source: &Source) -> ParsedSe
     let mut state = build_parse_state(&session);
     let mut hasher = Sha256::new();
     hasher.update(session.id.as_bytes());
-    hasher.update(session.title.as_bytes());
-    hasher.update(session.updated_at.as_bytes());
+    hasher.update(session.meta.title.as_bytes());
+    hasher.update(session.meta.updated_at.as_bytes());
     for message in &session.messages {
         state.accept_message(message.clone());
         hasher.update(message.to_string().as_bytes());
@@ -530,6 +674,7 @@ fn build_parsed_session(session: DiscoveredSession, source: &Source) -> ParsedSe
             session_id: session.id,
             kind: session.kind,
             path: session.path,
+            metadata_path: session.metadata_path,
             content_fingerprint: fingerprint,
         },
     }
@@ -549,37 +694,113 @@ fn normalize_timestamp(value: &Value) -> String {
         };
         return timestamp_from_millis(millis).unwrap_or_default();
     }
+    if let Some(num) = value.as_f64()
+        && num.is_finite()
+        && num > 0.0
+    {
+        let millis = if num < 100_000_000_000.0 {
+            (num * 1000.0) as i64
+        } else {
+            num as i64
+        };
+        return timestamp_from_millis(millis).unwrap_or_default();
+    }
     String::new()
 }
 
-fn extract_usage(value: &Value) -> TokenUsage {
-    let u = value
-        .get("usage")
+fn extract_timestamp(value: &Value) -> String {
+    for key in [
+        "ts",
+        "timestamp",
+        "createdAt",
+        "created_at",
+        "startedAt",
+        "started_at",
+    ] {
+        if let Some(field) = value.get(key) {
+            let ts = normalize_timestamp(field);
+            if !ts.is_empty() {
+                return ts;
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_model_info(value: &Value) -> (String, String) {
+    if let Some(info) = value.get("modelInfo").or_else(|| value.get("model_info")) {
+        let provider = info["provider"]
+            .as_str()
+            .or_else(|| info["providerId"].as_str())
+            .or_else(|| info["provider_id"].as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let model = info["model"]
+            .as_str()
+            .or_else(|| info["modelId"].as_str())
+            .or_else(|| info["model_id"].as_str())
+            .or_else(|| info["id"].as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if !model.is_empty() || !provider.is_empty() {
+            return (provider, model);
+        }
+    }
+    if let Some(model) = value["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some((provider, name)) = model.split_once('/') {
+            return (provider.to_string(), name.to_string());
+        }
+        return (String::new(), model.to_string());
+    }
+    (String::new(), String::new())
+}
+
+fn extract_usage_and_cost(value: &Value) -> (TokenUsage, f64) {
+    let container = value
+        .get("metrics")
+        .or_else(|| value.get("usage"))
         .or_else(|| value.get("tokenUsage"))
         .or_else(|| value.get("tokens"))
         .unwrap_or(value);
-    TokenUsage {
-        input: u["input_tokens"]
+    let usage = TokenUsage {
+        input: container["input_tokens"]
             .as_u64()
-            .or_else(|| u["inputTokens"].as_u64())
-            .or_else(|| u["tokensIn"].as_u64())
+            .or_else(|| container["inputTokens"].as_u64())
+            .or_else(|| container["tokensIn"].as_u64())
+            .or_else(|| container["promptTokens"].as_u64())
             .unwrap_or(0),
-        output: u["output_tokens"]
+        output: container["output_tokens"]
             .as_u64()
-            .or_else(|| u["outputTokens"].as_u64())
-            .or_else(|| u["tokensOut"].as_u64())
+            .or_else(|| container["outputTokens"].as_u64())
+            .or_else(|| container["tokensOut"].as_u64())
+            .or_else(|| container["completionTokens"].as_u64())
             .unwrap_or(0),
-        cache_read: u["cache_read_input_tokens"]
+        cache_read: container["cache_read_input_tokens"]
             .as_u64()
-            .or_else(|| u["cacheReadTokens"].as_u64())
-            .or_else(|| u["cacheReads"].as_u64())
+            .or_else(|| container["cacheReadTokens"].as_u64())
+            .or_else(|| container["cacheReads"].as_u64())
             .unwrap_or(0),
-        cache_write: u["cache_creation_input_tokens"]
+        cache_write: container["cache_creation_input_tokens"]
             .as_u64()
-            .or_else(|| u["cacheWriteTokens"].as_u64())
-            .or_else(|| u["cacheWrites"].as_u64())
+            .or_else(|| container["cacheWriteTokens"].as_u64())
+            .or_else(|| container["cacheWrites"].as_u64())
             .unwrap_or(0),
-    }
+    };
+    let cost = container["cost"]
+        .as_f64()
+        .or_else(|| container["totalCost"].as_f64())
+        .or_else(|| container["total_cost"].as_f64())
+        .or_else(|| container["costUsd"].as_f64())
+        .or_else(|| value["cost"].as_f64())
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .unwrap_or(0.0);
+    (usage, cost)
 }
 
 fn add_usage(target: &mut TokenUsage, delta: TokenUsage) {
@@ -589,29 +810,76 @@ fn add_usage(target: &mut TokenUsage, delta: TokenUsage) {
     target.cache_write = target.cache_write.saturating_add(delta.cache_write);
 }
 
+fn extract_meta_from_json(value: &Value) -> SessionMeta {
+    let (provider, model) = extract_model_info(value);
+    let (usage, cost_usd) = extract_usage_and_cost(value);
+    let created_at = extract_timestamp(value);
+    let updated_at = normalize_timestamp(
+        value
+            .get("updatedAt")
+            .or_else(|| value.get("updated_at"))
+            .or_else(|| value.get("lastUpdatedAt"))
+            .unwrap_or(&Value::Null),
+    );
+    SessionMeta {
+        title: value["title"]
+            .as_str()
+            .or_else(|| value["name"].as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        cwd: value["cwd"]
+            .as_str()
+            .or_else(|| value["workspace"].as_str())
+            .or_else(|| value["workingDirectory"].as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        model,
+        provider,
+        created_at,
+        updated_at,
+        usage,
+        cost_usd,
+    }
+}
+
 fn normalize_messages(
     entries: &[Value],
     default_timestamp: &str,
     source_type: &str,
-) -> (Vec<Value>, TokenUsage) {
+) -> (Vec<Value>, SessionMeta) {
     let mut out = Vec::new();
-    let mut total_usage = TokenUsage::default();
+    let mut meta = SessionMeta::default();
     for entry in entries {
-        add_usage(&mut total_usage, extract_usage(entry));
+        let (usage, cost) = extract_usage_and_cost(entry);
+        add_usage(&mut meta.usage, usage);
+        meta.cost_usd += cost;
+
+        let (entry_provider, entry_model) = extract_model_info(entry);
+        if meta.provider.is_empty() && !entry_provider.is_empty() {
+            meta.provider = entry_provider;
+        }
+        if meta.model.is_empty() && !entry_model.is_empty() {
+            meta.model = entry_model;
+        }
+
         let role = entry["role"].as_str().unwrap_or("unknown");
         let timestamp = {
-            let ts = normalize_timestamp(&entry["timestamp"]);
+            let ts = extract_timestamp(entry);
             if ts.is_empty() {
-                let ts2 = normalize_timestamp(&entry["createdAt"]);
-                if ts2.is_empty() {
-                    default_timestamp.to_string()
-                } else {
-                    ts2
-                }
+                default_timestamp.to_string()
             } else {
                 ts
             }
         };
+        if !timestamp.is_empty() {
+            if meta.created_at.is_empty() {
+                meta.created_at = timestamp.clone();
+            }
+            meta.updated_at = timestamp.clone();
+        }
+
         let content = entry.get("content").unwrap_or(&Value::Null);
         if let Some(text) = content.as_str() {
             if !text.trim().is_empty() {
@@ -674,13 +942,14 @@ fn normalize_messages(
                             .unwrap_or_default();
                         let mut msg = message_value(
                             "tool",
-                            &format!("{name}\n{input}").trim().to_string(),
+                            format!("{name}\n{input}").trim(),
                             &timestamp,
                             source_type,
                             "tool_call",
                             false,
                         );
                         msg["tool_name"] = json!(name);
+                        msg["tool_kind"] = json!("tool_call");
                         if let Some(id) = block["id"].as_str() {
                             msg["tool_call_id"] = json!(id);
                         }
@@ -705,11 +974,17 @@ fn normalize_messages(
                             "tool_result",
                             false,
                         );
+                        msg["tool_kind"] = json!("tool_result");
                         if let Some(id) = block["tool_use_id"]
                             .as_str()
                             .or_else(|| block["callId"].as_str())
                         {
                             msg["tool_call_id"] = json!(id);
+                        }
+                        if block["is_error"].as_bool() == Some(true)
+                            || block["isError"].as_bool() == Some(true)
+                        {
+                            msg["is_error"] = Value::Bool(true);
                         }
                         out.push(msg);
                     }
@@ -718,15 +993,58 @@ fn normalize_messages(
             }
         }
     }
-    (out, total_usage)
+    (out, meta)
 }
 
-fn load_from_sqlite(db_path: &Path) -> Result<Vec<DiscoveredSession>, String> {
+/// 解析 SQLite 索引行指向的 `messages_path`（仅允许落在授权根内部，拒绝根外逃逸与符号链接）。
+fn resolve_sqlite_messages_path(
+    root: &Path,
+    db_path: &Path,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("messages_path 为空".to_string());
+    }
+    let candidate = PathBuf::from(trimmed);
+    if candidate.is_absolute() {
+        return validate_within_root(root, &candidate);
+    }
+    // 相对路径按 root、root/data、db 所在目录的父目录依次尝试，均严格校验根内边界。
+    let mut bases = vec![root.to_path_buf(), root.join("data")];
+    if let Some(db_parent) = db_path.parent() {
+        bases.push(db_parent.to_path_buf());
+        if let Some(grand) = db_parent.parent() {
+            bases.push(grand.to_path_buf());
+        }
+    }
+    for base in bases {
+        let joined = base.join(&candidate);
+        if let Ok(verified) = validate_within_root(root, &joined)
+            && verified.is_file()
+        {
+            return Ok(verified);
+        }
+    }
+    Err(format!(
+        "Cline 索引指向的正文路径无效或超出授权根：{trimmed}"
+    ))
+}
+
+type SqliteLoadResult = (Vec<DiscoveredSession>, Vec<(String, SessionMeta)>);
+
+fn load_from_sqlite(root: &Path, db_path: &Path) -> Result<SqliteLoadResult, String> {
+    validate_within_root(root, db_path)?;
     let connection = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|error| format!("无法只读打开 Cline 数据库（{}）：{error}", db_path.display()))?;
+    .map_err(|error| {
+        format!(
+            "无法只读打开 Cline 数据库（{}）：{error}",
+            db_path.display()
+        )
+    })?;
     connection
         .busy_timeout(Duration::from_secs(2))
         .map_err(error_text)?;
@@ -740,7 +1058,7 @@ fn load_from_sqlite(db_path: &Path) -> Result<Vec<DiscoveredSession>, String> {
         .map_err(error_text)?;
 
     if tables.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     if !tables.contains("sessions") {
         return Err("Cline sessions.db 缺少 sessions 表，无法识别格式".to_string());
@@ -754,7 +1072,20 @@ fn load_from_sqlite(db_path: &Path) -> Result<Vec<DiscoveredSession>, String> {
         .collect::<Result<_, _>>()
         .map_err(error_text)?;
 
-    let has_messages_table = tables.contains("messages");
+    let id_col = if columns.contains("session_id") {
+        "session_id"
+    } else if columns.contains("id") {
+        "id"
+    } else {
+        return Err("Cline sessions 表缺少 session_id/id 列".to_string());
+    };
+    let created_col = if columns.contains("started_at") {
+        "started_at"
+    } else if columns.contains("created_at") {
+        "created_at"
+    } else {
+        "null"
+    };
     let col_or_null = |name: &str| {
         if columns.contains(name) {
             name.to_string()
@@ -762,48 +1093,103 @@ fn load_from_sqlite(db_path: &Path) -> Result<Vec<DiscoveredSession>, String> {
             "null".to_string()
         }
     };
+    let inline_col = if columns.contains("messages") {
+        "messages"
+    } else if columns.contains("data") {
+        "data"
+    } else {
+        "null"
+    };
+
+    let has_messages_table = tables.contains("messages");
     let sql = format!(
-        "select id, {}, {}, {}, {}, {}, {} from sessions",
+        "select {id_col}, {}, {}, {}, {created_col}, {}, {}, {}, {inline_col} from sessions",
         col_or_null("title"),
         col_or_null("cwd"),
         col_or_null("model"),
-        col_or_null("created_at"),
         col_or_null("updated_at"),
-        if columns.contains("messages") {
-            "messages"
-        } else if columns.contains("data") {
-            "data"
-        } else {
-            "null"
-        }
+        col_or_null("messages_path"),
+        col_or_null("metadata_json"),
     );
 
     let mut stmt = connection.prepare(&sql).map_err(error_text)?;
     let mut rows = stmt.query([]).map_err(error_text)?;
     let mut sessions = Vec::new();
+    let mut orphan_meta = Vec::new();
+
     while let Some(row) = rows.next().map_err(error_text)? {
         let id: String = row.get(0).map_err(error_text)?;
-        let title: String = row.get::<_, Option<String>>(1).unwrap_or(None).unwrap_or_default();
-        let cwd: String = row.get::<_, Option<String>>(2).unwrap_or(None).unwrap_or_default();
-        let model: String = row.get::<_, Option<String>>(3).unwrap_or(None).unwrap_or_default();
-        let created_val: Value = match row.get_ref(4).ok() {
-            Some(rusqlite::types::ValueRef::Integer(n)) => json!(n),
-            Some(rusqlite::types::ValueRef::Text(bytes)) => {
-                json!(String::from_utf8_lossy(bytes))
-            }
-            _ => Value::Null,
-        };
-        let updated_val: Value = match row.get_ref(5).ok() {
-            Some(rusqlite::types::ValueRef::Integer(n)) => json!(n),
-            Some(rusqlite::types::ValueRef::Text(bytes)) => {
-                json!(String::from_utf8_lossy(bytes))
-            }
-            _ => Value::Null,
-        };
-        let created_at = normalize_timestamp(&created_val);
-        let updated_at = normalize_timestamp(&updated_val);
-        let inline_json: Option<String> = row.get(6).unwrap_or(None);
+        let title: String = row
+            .get::<_, Option<String>>(1)
+            .unwrap_or(None)
+            .unwrap_or_default();
+        let cwd: String = row
+            .get::<_, Option<String>>(2)
+            .unwrap_or(None)
+            .unwrap_or_default();
+        let model_raw: String = row
+            .get::<_, Option<String>>(3)
+            .unwrap_or(None)
+            .unwrap_or_default();
+        let created_val = sql_value_ref(row.get_ref(4).ok());
+        let updated_val = sql_value_ref(row.get_ref(5).ok());
+        let messages_path_raw: Option<String> = row.get(6).unwrap_or(None);
+        let metadata_json_raw: Option<String> = row.get(7).unwrap_or(None);
+        let inline_json: Option<String> = row.get(8).unwrap_or(None);
 
+        let mut idx_meta = SessionMeta {
+            title,
+            cwd,
+            created_at: normalize_timestamp(&created_val),
+            updated_at: normalize_timestamp(&updated_val),
+            ..SessionMeta::default()
+        };
+        if !model_raw.is_empty() {
+            if let Some((provider, model)) = model_raw.split_once('/') {
+                idx_meta.provider = provider.to_string();
+                idx_meta.model = model.to_string();
+            } else {
+                idx_meta.model = model_raw;
+            }
+        }
+        if let Some(meta_text) = metadata_json_raw.as_deref()
+            && let Ok(meta_val) = serde_json::from_str::<Value>(meta_text)
+        {
+            idx_meta.merge_missing(&extract_meta_from_json(&meta_val));
+        }
+
+        // 1) 官方 v4.1.30：索引指向外部 messages_path 正文文件（强制校验根内边界）
+        if let Some(raw_msg_path) = messages_path_raw
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            match resolve_sqlite_messages_path(root, db_path, raw_msg_path) {
+                Ok(verified_msg_path) => {
+                    let meta_sidecar = verified_msg_path
+                        .parent()
+                        .map(|dir| dir.join(format!("{id}.metadata.json")))
+                        .filter(|p| safe_file_in_root(root, p));
+                    if let Ok(Some(mut file_session)) =
+                        load_modern_file(root, &verified_msg_path, meta_sidecar.as_deref())
+                    {
+                        file_session.id = id.clone();
+                        file_session.meta.merge_missing(&idx_meta);
+                        if !file_session.messages.is_empty() {
+                            sessions.push(file_session);
+                            continue;
+                        }
+                    }
+                }
+                Err(_) => {
+                    // 根外路径或非法符号链接：安全拒绝，绝不读取根外文件。
+                    orphan_meta.push((id, idx_meta));
+                    continue;
+                }
+            }
+        }
+
+        // 2) 尝试读取兼容 messages 表或内联 messages JSON
         let mut raw_entries = Vec::new();
         if has_messages_table {
             let mut msg_stmt = connection
@@ -811,17 +1197,17 @@ fn load_from_sqlite(db_path: &Path) -> Result<Vec<DiscoveredSession>, String> {
                 .map_err(error_text)?;
             let mut msg_rows = msg_stmt.query([&id]).map_err(error_text)?;
             while let Some(msg_row) = msg_rows.next().map_err(error_text)? {
-                let role: String = msg_row.get::<_, Option<String>>(0).unwrap_or(None).unwrap_or_else(|| "unknown".into());
-                let raw_content: String = msg_row.get::<_, Option<String>>(1).unwrap_or(None).unwrap_or_default();
+                let role: String = msg_row
+                    .get::<_, Option<String>>(0)
+                    .unwrap_or(None)
+                    .unwrap_or_else(|| "unknown".into());
+                let raw_content: String = msg_row
+                    .get::<_, Option<String>>(1)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
                 let content = serde_json::from_str::<Value>(&raw_content)
-                    .unwrap_or_else(|_| Value::String(raw_content));
-                let ts_val: Value = match msg_row.get_ref(2).ok() {
-                    Some(rusqlite::types::ValueRef::Integer(n)) => json!(n),
-                    Some(rusqlite::types::ValueRef::Text(bytes)) => {
-                        json!(String::from_utf8_lossy(bytes))
-                    }
-                    _ => Value::Null,
-                };
+                    .unwrap_or(Value::String(raw_content));
+                let ts_val = sql_value_ref(msg_row.get_ref(2).ok());
                 raw_entries.push(json!({
                     "role": role,
                     "content": content,
@@ -838,47 +1224,96 @@ fn load_from_sqlite(db_path: &Path) -> Result<Vec<DiscoveredSession>, String> {
             }
         }
 
-        let (messages, usage) = normalize_messages(&raw_entries, &created_at, "cline_db");
-        sessions.push(DiscoveredSession {
-            id,
-            kind: EntryKind::ModernDb,
-            path: db_path.to_path_buf(),
-            title,
-            cwd,
-            model,
-            created_at,
-            updated_at,
-            usage,
-            messages,
-            raw_events: raw_entries,
-        });
+        let (messages, mut msg_meta) =
+            normalize_messages(&raw_entries, &idx_meta.created_at, "cline_db");
+        msg_meta.merge_missing(&idx_meta);
+
+        if messages.is_empty() {
+            // 空索引不占据 ID，仅保留元数据供后续文件或 legacy task 关联使用。
+            orphan_meta.push((id, msg_meta));
+        } else {
+            sessions.push(DiscoveredSession {
+                id,
+                kind: EntryKind::ModernDb,
+                path: db_path.to_path_buf(),
+                metadata_path: None,
+                meta: msg_meta,
+                messages,
+                raw_events: raw_entries,
+            });
+        }
     }
-    Ok(sessions)
+    Ok((sessions, orphan_meta))
 }
 
-fn load_modern_file(path: &Path) -> Result<Option<DiscoveredSession>, String> {
-    let meta = fs::metadata(path).map_err(error_text)?;
-    if meta.len() > MAX_SESSION_FILE_BYTES {
-        return Err(format!("Cline 会话文件超过大小上限：{}", path.display()));
+fn sql_value_ref(value: Option<rusqlite::types::ValueRef<'_>>) -> Value {
+    match value {
+        Some(rusqlite::types::ValueRef::Integer(n)) => json!(n),
+        Some(rusqlite::types::ValueRef::Real(n)) => json!(n),
+        Some(rusqlite::types::ValueRef::Text(bytes)) => json!(String::from_utf8_lossy(bytes)),
+        _ => Value::Null,
     }
-    let text = fs::read_to_string(path).map_err(error_text)?;
+}
+
+fn fallback_session_id_from_path(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if let Some(stripped) = name.strip_suffix(".messages.json")
+        && !stripped.is_empty()
+    {
+        return stripped.to_string();
+    }
+    if name == "messages.json"
+        && let Some(parent_name) = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+        && !parent_name.is_empty()
+    {
+        return parent_name.to_string();
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cline-session")
+        .to_string()
+}
+
+fn load_modern_file(
+    root: &Path,
+    path: &Path,
+    metadata_path: Option<&Path>,
+) -> Result<Option<DiscoveredSession>, String> {
+    let verified_path = validate_within_root(root, path)?;
+    let meta_stat = fs::metadata(&verified_path).map_err(error_text)?;
+    if meta_stat.len() > MAX_SESSION_FILE_BYTES {
+        return Err(format!(
+            "Cline 会话文件超过大小上限：{}",
+            verified_path.display()
+        ));
+    }
+    let text = fs::read_to_string(&verified_path).map_err(error_text)?;
     if text.trim().is_empty() {
         return Ok(None);
     }
-    let fallback_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("cline-session")
-        .to_string();
+    let fallback_id = fallback_session_id_from_path(&verified_path);
 
-    if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+    let mut sidecar_meta = SessionMeta::default();
+    let mut verified_meta_path = None;
+    if let Some(meta_path) = metadata_path
+        && let Ok(checked) = validate_within_root(root, meta_path)
+        && let Ok(meta_text) = fs::read_to_string(&checked)
+        && let Ok(meta_val) = serde_json::from_str::<Value>(&meta_text)
+    {
+        sidecar_meta = extract_meta_from_json(&meta_val);
+        verified_meta_path = Some(checked);
+    }
+
+    if verified_path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
         let mut raw_entries = Vec::new();
         let mut id = fallback_id;
-        let mut title = String::new();
-        let mut cwd = String::new();
-        let mut model = String::new();
-        let mut created_at = String::new();
-        let mut updated_at = String::new();
+        let mut file_meta = SessionMeta::default();
         for line in text.lines() {
             if line.trim().is_empty() {
                 continue;
@@ -886,46 +1321,27 @@ fn load_modern_file(path: &Path) -> Result<Option<DiscoveredSession>, String> {
             let Ok(record) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if let Some(v) = record["sessionId"].as_str().or_else(|| record["session_id"].as_str()) {
+            if let Some(v) = record["sessionId"]
+                .as_str()
+                .or_else(|| record["session_id"].as_str())
+            {
                 id = v.to_string();
             }
-            if title.is_empty()
-                && let Some(v) = record["title"].as_str()
-            {
-                title = v.to_string();
-            }
-            if cwd.is_empty()
-                && let Some(v) = record["cwd"].as_str()
-            {
-                cwd = v.to_string();
-            }
-            if model.is_empty()
-                && let Some(v) = record["model"].as_str()
-            {
-                model = v.to_string();
-            }
-            let ts = normalize_timestamp(&record["timestamp"]);
-            if created_at.is_empty() && !ts.is_empty() {
-                created_at = ts.clone();
-            }
-            if !ts.is_empty() {
-                updated_at = ts;
-            }
+            file_meta.merge_missing(&extract_meta_from_json(&record));
             if record.get("role").is_some() {
                 raw_entries.push(record);
             }
         }
-        let (messages, usage) = normalize_messages(&raw_entries, &created_at, "cline_session");
+        let (messages, mut msg_meta) =
+            normalize_messages(&raw_entries, &file_meta.created_at, "cline_session");
+        msg_meta.merge_missing(&file_meta);
+        msg_meta.merge_missing(&sidecar_meta);
         return Ok(Some(DiscoveredSession {
             id,
             kind: EntryKind::ModernFile,
-            path: path.to_path_buf(),
-            title,
-            cwd,
-            model,
-            created_at,
-            updated_at,
-            usage,
+            path: verified_path,
+            metadata_path: verified_meta_path,
+            meta: msg_meta,
             messages,
             raw_events: raw_entries,
         }));
@@ -933,61 +1349,54 @@ fn load_modern_file(path: &Path) -> Result<Option<DiscoveredSession>, String> {
 
     let root_val: Value =
         serde_json::from_str(&text).map_err(|error| format!("Cline 会话 JSON 无效：{error}"))?;
-    let id = root_val["id"]
-        .as_str()
-        .or_else(|| root_val["sessionId"].as_str())
-        .unwrap_or(&fallback_id)
-        .to_string();
-    let title = root_val["title"].as_str().unwrap_or_default().to_string();
-    let cwd = root_val["cwd"]
-        .as_str()
-        .or_else(|| root_val["workspace"].as_str())
-        .unwrap_or_default()
-        .to_string();
-    let model = root_val["model"].as_str().unwrap_or_default().to_string();
-    let created_at = normalize_timestamp(
-        root_val
-            .get("createdAt")
-            .or_else(|| root_val.get("created_at"))
-            .unwrap_or(&Value::Null),
-    );
-    let updated_at = normalize_timestamp(
-        root_val
-            .get("updatedAt")
-            .or_else(|| root_val.get("updated_at"))
-            .unwrap_or(&Value::Null),
-    );
-    let raw_entries = root_val["messages"]
-        .as_array()
-        .or_else(|| root_val["history"].as_array())
-        .cloned()
-        .unwrap_or_default();
-    let (messages, mut usage) = normalize_messages(&raw_entries, &created_at, "cline_session");
-    add_usage(&mut usage, extract_usage(&root_val));
+    let (id, file_meta, raw_entries) = if let Some(arr) = root_val.as_array() {
+        // 官方 v4.1.30 `<id>.messages.json` 可直接为消息数组。
+        (fallback_id, SessionMeta::default(), arr.clone())
+    } else {
+        let id = root_val["sessionId"]
+            .as_str()
+            .or_else(|| root_val["session_id"].as_str())
+            .or_else(|| root_val["id"].as_str())
+            .unwrap_or(&fallback_id)
+            .to_string();
+        let file_meta = extract_meta_from_json(&root_val);
+        let raw_entries = root_val["messages"]
+            .as_array()
+            .or_else(|| root_val["history"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        (id, file_meta, raw_entries)
+    };
+
+    let (messages, mut msg_meta) =
+        normalize_messages(&raw_entries, &file_meta.created_at, "cline_session");
+    msg_meta.merge_missing(&file_meta);
+    msg_meta.merge_missing(&sidecar_meta);
     Ok(Some(DiscoveredSession {
         id,
         kind: EntryKind::ModernFile,
-        path: path.to_path_buf(),
-        title,
-        cwd,
-        model,
-        created_at,
-        updated_at,
-        usage,
+        path: verified_path,
+        metadata_path: verified_meta_path,
+        meta: msg_meta,
         messages,
         raw_events: raw_entries,
     }))
 }
 
-fn load_legacy_task(task_dir: &Path, history_path: &Path) -> Result<Option<DiscoveredSession>, String> {
-    let meta = fs::metadata(history_path).map_err(error_text)?;
-    if meta.len() > MAX_SESSION_FILE_BYTES {
+fn load_legacy_task(
+    root: &Path,
+    task_dir: &Path,
+    history_path: &Path,
+) -> Result<Option<DiscoveredSession>, String> {
+    let verified_history = validate_within_root(root, history_path)?;
+    let meta_stat = fs::metadata(&verified_history).map_err(error_text)?;
+    if meta_stat.len() > MAX_SESSION_FILE_BYTES {
         return Err(format!(
             "Cline 任务历史超过大小上限：{}",
-            history_path.display()
+            verified_history.display()
         ));
     }
-    let text = fs::read_to_string(history_path).map_err(error_text)?;
+    let text = fs::read_to_string(&verified_history).map_err(error_text)?;
     if text.trim().is_empty() {
         return Ok(None);
     }
@@ -1000,42 +1409,35 @@ fn load_legacy_task(task_dir: &Path, history_path: &Path) -> Result<Option<Disco
         .to_string();
 
     // 仅读取白名单 task_metadata.json，绝不读取 provider settings / keys。
-    let mut cwd = String::new();
-    let mut model = String::new();
-    let mut title = String::new();
-    let mut extra_usage = TokenUsage::default();
+    let mut task_meta = SessionMeta::default();
     let meta_path = task_dir.join("task_metadata.json");
-    if safe_existing_file(&meta_path)
-        && let Ok(meta_text) = fs::read_to_string(&meta_path)
+    if let Ok(verified_meta) = validate_within_root(root, &meta_path)
+        && verified_meta.is_file()
+        && let Ok(meta_text) = fs::read_to_string(&verified_meta)
         && let Ok(meta_val) = serde_json::from_str::<Value>(&meta_text)
     {
-        cwd = meta_val["cwd"].as_str().unwrap_or_default().to_string();
-        title = meta_val["title"].as_str().unwrap_or_default().to_string();
-        model = meta_val["model"]
-            .as_str()
-            .or_else(|| meta_val["model_usage"][0]["model_id"].as_str())
-            .unwrap_or_default()
-            .to_string();
-        add_usage(&mut extra_usage, extract_usage(&meta_val));
+        task_meta = extract_meta_from_json(&meta_val);
+        if task_meta.model.is_empty()
+            && let Some(m) = meta_val["model_usage"][0]["model_id"].as_str()
+        {
+            task_meta.model = m.to_string();
+        }
     }
 
-    let created_at = id
-        .parse::<i64>()
-        .ok()
-        .and_then(timestamp_from_millis)
-        .unwrap_or_default();
-    let (messages, mut usage) = normalize_messages(&raw_entries, &created_at, "cline_legacy_task");
-    add_usage(&mut usage, extra_usage);
+    if task_meta.created_at.is_empty()
+        && let Some(ts) = id.parse::<i64>().ok().and_then(timestamp_from_millis)
+    {
+        task_meta.created_at = ts;
+    }
+    let (messages, mut msg_meta) =
+        normalize_messages(&raw_entries, &task_meta.created_at, "cline_legacy_task");
+    msg_meta.merge_missing(&task_meta);
     Ok(Some(DiscoveredSession {
         id,
         kind: EntryKind::LegacyTask,
-        path: history_path.to_path_buf(),
-        title,
-        cwd,
-        model,
-        created_at: created_at.clone(),
-        updated_at: created_at,
-        usage,
+        path: verified_history,
+        metadata_path: None,
+        meta: msg_meta,
         messages,
         raw_events: raw_entries,
     }))
@@ -1058,97 +1460,135 @@ mod tests {
     }
 
     #[test]
-    fn 适配现代会话库与旧代任务并按优先级去重且隔离凭据() {
+    fn 官方_v4130_索引嵌套正文_空索引回退_统计与根外路径拒绝() {
         let dir = tempdir().unwrap();
         let root = dir.path().join(".cline");
+        let external = dir.path().join("outside");
         fs::create_dir_all(root.join("data/db")).unwrap();
-        fs::create_dir_all(root.join("data/sessions")).unwrap();
-        fs::create_dir_all(root.join("tasks/ses_dup")).unwrap();
-        fs::create_dir_all(root.join("tasks/1787184000000")).unwrap();
+        fs::create_dir_all(root.join("data/sessions/ses_v4")).unwrap();
+        fs::create_dir_all(root.join("tasks/ses_fallback")).unwrap();
+        fs::create_dir_all(&external).unwrap();
 
-        // 放入敏感凭据文件，确保扫描绝不读取或泄漏。
+        // 敏感凭据文件与根外文件，确保绝不读取或泄漏。
         fs::write(
             root.join("data/settings.json"),
             r#"{"apiKey":"sk-secret-must-not-leak"}"#,
         )
         .unwrap();
+        let outside_file = external.join("leak.messages.json");
+        fs::write(
+            &outside_file,
+            json!([{"role":"user","content":"根外敏感正文"}]).to_string(),
+        )
+        .unwrap();
 
-        // 1. 现代 sessions.db 含 ses_dup（应覆盖同 ID 的现代文件与旧代任务）
+        // 官方 v4.1.30 索引表（无 messages 表，使用 session_id / started_at / messages_path / metadata_json）
         let db_path = root.join("data/db/sessions.db");
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "create table sessions (id text primary key, title text, cwd text, model text, created_at integer, updated_at integer);
-             create table messages (session_id text, role text, content text, created_at integer);",
+            "create table sessions (
+                session_id text primary key,
+                started_at integer,
+                updated_at integer,
+                messages_path text,
+                metadata_json text
+            );",
         )
         .unwrap();
+        // 1) ses_v4：正常指向 data/sessions/ses_v4/ses_v4.messages.json
         conn.execute(
-            "insert into sessions values ('ses_dup', '现代库会话', '/work/cline', 'anthropic/claude-sonnet-4', 1787184000000, 1787184005000)",
-            [],
+            "insert into sessions values (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "ses_v4",
+                1787184000000_i64,
+                1787184090000_i64,
+                "data/sessions/ses_v4/ses_v4.messages.json",
+                json!({
+                    "title": "v4.1.30 正式嵌套会话",
+                    "cwd": "/work/cline-v4",
+                    "modelInfo": { "provider": "anthropic", "modelId": "claude-sonnet-4" }
+                })
+                .to_string(),
+            ],
         )
         .unwrap();
+        // 2) ses_fallback：空索引（无正文路径），但 legacy tasks/ses_fallback 有有效正文 -> 不应被空索引遮蔽！
         conn.execute(
-            "insert into messages values ('ses_dup', 'user', '来自 sessions.db 的提问', 1787184001000)",
-            [],
+            "insert into sessions values (?1, ?2, ?3, null, ?4)",
+            rusqlite::params![
+                "ses_fallback",
+                1787183000000_i64,
+                1787183050000_i64,
+                json!({"title": "索引补充标题", "cwd": "/work/legacy"}).to_string(),
+            ],
         )
         .unwrap();
+        // 3) ses_escape：恶意 messages_path 指向授权根之外 -> 必须拒绝！
         conn.execute(
-            "insert into messages values ('ses_dup', 'assistant', ?1, 1787184002000)",
-            [json!([
-                {"type":"tool_use","id":"call_1","name":"read_file","input":{"path":"README.md"}},
-                {"type":"text","text":"现代库回复"}
-            ]).to_string()],
+            "insert into sessions values (?1, ?2, ?3, ?4, null)",
+            rusqlite::params![
+                "ses_escape",
+                1787182000000_i64,
+                1787182050000_i64,
+                outside_file.to_string_lossy().to_string(),
+            ],
         )
         .unwrap();
         drop(conn);
 
-        // 2. 现代 sessions/ses_file.json + 重名副本 ses_dup.json
+        // 写入 ses_v4 嵌套正文（使用官方 ts / modelInfo / metrics / tool_result.is_error）
+        let v4_messages_path = root.join("data/sessions/ses_v4/ses_v4.messages.json");
         fs::write(
-            root.join("data/sessions/ses_dup.json"),
-            json!({
-                "id": "ses_dup",
-                "title": "应被数据库覆盖的重复文件",
-                "messages": [{"role":"user","content":"重复副本内容"}]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fs::write(
-            root.join("data/sessions/ses_file.json"),
-            json!({
-                "id": "ses_file",
-                "title": "现代 JSON 会话",
-                "cwd": "/work/file",
-                "model": "openai/gpt-5",
-                "createdAt": 1787185000000_i64,
-                "usage": {"inputTokens": 200, "outputTokens": 80},
-                "messages": [
-                    {"role":"user","content":"检查 Cline 文件格式"},
-                    {"role":"assistant","content":[{"type":"text","text":"已完成分析"}]}
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        // 3. 旧代 tasks/1787184000000/api_conversation_history.json + 重名任务 tasks/ses_dup
-        fs::write(
-            root.join("tasks/ses_dup/api_conversation_history.json"),
-            json!([{"role":"user","content":"旧代重复副本"}]).to_string(),
-        )
-        .unwrap();
-        fs::write(
-            root.join("tasks/1787184000000/api_conversation_history.json"),
+            &v4_messages_path,
             json!([
-                {"role":"user","content":[{"type":"text","text":"旧代任务提问"}]},
-                {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"execute_command","input":{"command":"ls"}}]},
-                {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}
+                {
+                    "role": "user",
+                    "ts": 1787184001000_i64,
+                    "content": [{"type": "text", "text": "验证 v4.1.30 嵌套消息契约"}]
+                },
+                {
+                    "role": "assistant",
+                    "ts": 1787184005000_i64,
+                    "modelInfo": {"provider": "anthropic", "model": "claude-sonnet-4"},
+                    "metrics": {
+                        "tokensIn": 300,
+                        "tokensOut": 120,
+                        "cacheReads": 50,
+                        "cacheWrites": 20,
+                        "cost": 0.0125
+                    },
+                    "content": [
+                        {"type": "tool_use", "id": "call_err", "name": "bash", "input": {"cmd": "false"}},
+                        {"type": "text", "text": "执行失败，继续排查"}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "ts": 1787184006000_i64,
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "call_err", "is_error": true, "content": "exit status 1"}
+                    ]
+                }
             ])
             .to_string(),
         )
         .unwrap();
+
+        // 写入同 ID 的 legacy task 副本，验证不会被旧副本覆盖
+        fs::create_dir_all(root.join("tasks/ses_v4")).unwrap();
         fs::write(
-            root.join("tasks/1787184000000/task_metadata.json"),
-            json!({"cwd":"/work/legacy","title":"旧代任务标题","usage":{"tokensIn":50,"tokensOut":25}}).to_string(),
+            root.join("tasks/ses_v4/api_conversation_history.json"),
+            json!([{"role":"user","content":"旧副本内容不应覆盖"}]).to_string(),
+        )
+        .unwrap();
+
+        // 写入 ses_fallback 的有效旧代任务正文
+        fs::write(
+            root.join("tasks/ses_fallback/api_conversation_history.json"),
+            json!([
+                {"role": "user", "content": [{"type": "text", "text": "空索引下的有效旧代正文"}]}
+            ])
+            .to_string(),
         )
         .unwrap();
 
@@ -1156,57 +1596,111 @@ mod tests {
         let cache = IndexCache::open_at(&dir.path().join("cache.sqlite"));
         let parsed = parse_source(&source, &cache).unwrap();
         assert!(parsed.errors.is_empty());
-        assert_eq!(parsed.sessions.len(), 3, "重复 ID 应去重为 3 条会话");
+        assert_eq!(
+            parsed.sessions.len(),
+            2,
+            "应保留 ses_v4 与 ses_fallback，拒绝 ses_escape"
+        );
 
-        // 确认敏感凭据未进入任何搜索文本或摘要。
         for session in &parsed.sessions {
             assert!(!session.search_text.contains("sk-secret-must-not-leak"));
+            assert!(!session.search_text.contains("根外敏感正文"));
             assert_eq!(session.summary["source_read_only"], true);
             assert_eq!(session.summary["resume_supported"], false);
         }
 
-        let dup = parsed
+        // 验证 ses_v4 的契约字段、统计、费用、工具失败、详情与导出一致
+        let v4 = parsed
             .sessions
             .iter()
-            .find(|s| s.summary["id"] == "ses_dup")
+            .find(|s| s.summary["id"] == "ses_v4")
             .unwrap();
-        assert_eq!(dup.summary["title"], "现代库会话");
-        assert!(dup.search_text.contains("来自 sessions.db 的提问"));
-        assert!(!dup.search_text.contains("重复副本内容"));
+        assert_eq!(v4.summary["title"], "v4.1.30 正式嵌套会话");
+        assert_eq!(v4.summary["cwd"], "/work/cline-v4");
+        assert_eq!(v4.summary["model"], "claude-sonnet-4");
+        assert_eq!(v4.summary["model_provider"], "anthropic");
+        assert_eq!(v4.summary["input_tokens"], 300);
+        assert_eq!(v4.summary["output_tokens"], 120);
+        // AllSessions 统一将 cache_read(50) + cache_write(20) 汇总为 cached_input_tokens
+        assert_eq!(v4.summary["cached_input_tokens"], 70);
+        assert!(v4.summary["total_cost_usd"].as_f64().unwrap() > 0.01);
+        assert!(v4.search_text.contains("验证 v4.1.30 嵌套消息契约"));
+        assert!(!v4.search_text.contains("旧副本内容不应覆盖"));
 
-        let file_ses = parsed
-            .sessions
-            .iter()
-            .find(|s| s.summary["id"] == "ses_file")
-            .unwrap();
-        assert_eq!(file_ses.summary["input_tokens"], 200);
-        assert_eq!(file_ses.summary["output_tokens"], 80);
-
-        let legacy = parsed
-            .sessions
-            .iter()
-            .find(|s| s.summary["id"] == "1787184000000")
-            .unwrap();
-        assert_eq!(legacy.summary["title"], "旧代任务标题");
-        assert_eq!(legacy.summary["input_tokens"], 50);
-
-        // 详情与完整导出一致。
         let mut exported = Vec::new();
-        let detail = visit_detail(&source, &legacy.locator, &mut |m| exported.push(m.clone())).unwrap();
-        assert_eq!(
-            detail["conversation_messages"].as_array().unwrap().len(),
-            exported.len()
-        );
-        assert_eq!(exported.len(), 3);
+        let detail = visit_detail(&source, &v4.locator, &mut |m| exported.push(m.clone())).unwrap();
+        let msgs = detail["conversation_messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), exported.len());
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[3]["source_subtype"], "tool_result");
+        assert_eq!(msgs[3]["is_error"], true);
 
-        // 增量刷新：缓存命中后修改文件应立即失效。
+        // 验证空索引未遮蔽 ses_fallback 有效正文，并继承了索引标题
+        let fallback = parsed
+            .sessions
+            .iter()
+            .find(|s| s.summary["id"] == "ses_fallback")
+            .unwrap();
+        assert_eq!(fallback.summary["title"], "索引补充标题");
+        assert!(fallback.search_text.contains("空索引下的有效旧代正文"));
+
+        // 嵌套正文变更后，缓存指纹必须失效刷新
         assert!(cached_source(&source, &cache).is_some());
         fs::write(
-            root.join("data/sessions/ses_new.json"),
-            json!({"id":"ses_new","messages":[{"role":"user","content":"新增会话"}]}).to_string(),
+            &v4_messages_path,
+            json!([
+                {"role": "user", "ts": 1787184001000_i64, "content": "已更新的嵌套正文内容"}
+            ])
+            .to_string(),
         )
         .unwrap();
         assert!(cached_source(&source, &cache).is_none());
-        assert_eq!(parse_source(&source, &cache).unwrap().sessions.len(), 4);
+        let reparsed = parse_source(&source, &cache).unwrap();
+        let updated = reparsed
+            .sessions
+            .iter()
+            .find(|s| s.summary["id"] == "ses_v4")
+            .unwrap();
+        assert!(updated.search_text.contains("已更新的嵌套正文内容"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 拒绝中间目录符号链接与根外详情读取() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join(".cline");
+        let outside = dir.path().join("outside_session");
+        fs::create_dir_all(root.join("data/sessions")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let outside_msg = outside.join("link_ses.messages.json");
+        fs::write(
+            &outside_msg,
+            json!([{"role":"user","content":"通过中间目录 symlink 逃逸"}]).to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("data/sessions/link_ses")).unwrap();
+
+        let source = test_source(root.clone());
+        let parsed = parse_source(&source, &IndexCache::disabled()).unwrap();
+        assert!(parsed.sessions.is_empty());
+
+        // 直接构造指向中间符号链接或根外的 DetailLocator 必须被 visit_detail 拒绝
+        let bad_locator = DetailLocator {
+            session_id: "link_ses".into(),
+            kind: EntryKind::ModernFile,
+            path: root.join("data/sessions/link_ses/link_ses.messages.json"),
+            metadata_path: None,
+            content_fingerprint: String::new(),
+        };
+        assert!(visit_detail(&source, &bad_locator, &mut |_| {}).is_err());
+
+        let outside_locator = DetailLocator {
+            session_id: "outside".into(),
+            kind: EntryKind::ModernFile,
+            path: outside_msg,
+            metadata_path: None,
+            content_fingerprint: String::new(),
+        };
+        assert!(visit_detail(&source, &outside_locator, &mut |_| {}).is_err());
     }
 }

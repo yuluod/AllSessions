@@ -136,12 +136,62 @@ fn open_events(path: &Path) -> Result<Box<dyn BufRead>, String> {
     Ok(Box::new(reader))
 }
 
+fn tool_names_list(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            item.as_str()
+                .or_else(|| item["name"].as_str())
+                .or_else(|| item["function"]["name"].as_str())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn format_tool_change(action: &str, block_or_data: &Value) -> String {
+    let label = if action == "tool-removal" {
+        "移除工具"
+    } else {
+        "新增工具"
+    };
+    let mut names = Vec::new();
+    for key in ["tools", "toolNames", "addedTools", "removedTools"] {
+        names.extend(tool_names_list(&block_or_data[key]));
+    }
+    if names.is_empty()
+        && let Some(name) = block_or_data["name"]
+            .as_str()
+            .or_else(|| block_or_data["tool"].as_str())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    {
+        names.push(name.to_string());
+    }
+    if names.is_empty() {
+        format!("[{label}]")
+    } else {
+        format!("[{label}] {}", names.join(", "))
+    }
+}
+
 fn block_text(block: &Value) -> String {
     match block["type"].as_str().unwrap_or_default() {
         "text" => block["text"].as_str().unwrap_or_default().into(),
         kind if kind.starts_with("image") => "[image]".into(),
         "resource_link" | "file" => {
             format!("[file] {}", block["uri"].as_str().unwrap_or_default())
+        }
+        kind @ ("tool-addition" | "tool-removal") => {
+            let text = block["text"].as_str().unwrap_or_default().trim();
+            if text.is_empty() {
+                format_tool_change(kind, block)
+            } else {
+                text.to_string()
+            }
         }
         _ => extract_text(block).unwrap_or_default(),
     }
@@ -360,11 +410,70 @@ fn assistant_messages(
     messages
 }
 
+fn is_ignorable_event(record: &Value) -> bool {
+    if record["ignorable"].as_bool() == Some(true)
+        || record["data"]["ignorable"].as_bool() == Some(true)
+    {
+        return true;
+    }
+    if let Some(op) = surface_op_object(record)
+        && surface_op_name(record, Some(op)) == Some("ignore")
+    {
+        return true;
+    }
+    matches!(
+        record["type"].as_str().unwrap_or_default(),
+        "session"
+            | "session/title"
+            | "session/meta"
+            | "session/metadata"
+            | "session/state"
+            | "session/settings"
+            | "session/rewind"
+            | "session/rollback"
+            | "context/rewind"
+            | "context/compact"
+            | "session/compact"
+            | "compaction"
+            | "turn/start"
+            | "turn/end"
+            | "step/start"
+            | "step/end"
+            | "usage"
+            | "metrics"
+            | "heartbeat"
+            | "checkpoint"
+    )
+}
+
+fn developer_subtype(record: &Value) -> &'static str {
+    let kind = record["type"].as_str().unwrap_or_default();
+    if kind == "developer/tool-addition" {
+        return "tool-addition";
+    }
+    if kind == "developer/tool-removal" {
+        return "tool-removal";
+    }
+    let source_kind = record["data"]["source"]["kind"]
+        .as_str()
+        .or_else(|| record["data"]["message"]["source"]["kind"].as_str())
+        .or_else(|| record["data"]["kind"].as_str())
+        .unwrap_or_default();
+    match source_kind {
+        "tool-addition" | "tool_addition" => "tool-addition",
+        "tool-removal" | "tool_removal" => "tool-removal",
+        _ => "developer",
+    }
+}
+
 fn event_messages(
     record: &Value,
     timestamp: &str,
     tool_names: &mut HashMap<String, String>,
 ) -> Vec<Value> {
+    if is_ignorable_event(record) {
+        return Vec::new();
+    }
     match record["type"].as_str().unwrap_or_default() {
         "user/message" => {
             let data = &record["data"];
@@ -404,7 +513,8 @@ fn event_messages(
                 .into_iter()
                 .collect()
         }
-        "developer/message" => {
+        "developer/message" | "developer/tool-addition" | "developer/tool-removal" => {
+            let subtype = developer_subtype(record);
             let (content, content_path) = if !record["data"]["message"]["content"].is_null() {
                 (
                     &record["data"]["message"]["content"],
@@ -416,15 +526,18 @@ fn event_messages(
                     vec![json!("data"), json!("content")],
                 )
             };
-            let text = content_text(content);
+            let mut text = content_text(content);
+            if text.trim().is_empty() && matches!(subtype, "tool-addition" | "tool-removal") {
+                text = format_tool_change(subtype, &record["data"]);
+            }
             (!text.trim().is_empty())
                 .then(|| {
                     let mut value = message_value(
                         "system",
                         &text,
                         timestamp,
-                        "developer/message",
-                        "developer",
+                        record["type"].as_str().unwrap_or("developer/message"),
+                        subtype,
                         true,
                     );
                     attach_content_images(&mut value, content, &content_path);
@@ -441,6 +554,18 @@ fn event_messages(
             vec![tool_call_message(record, timestamp)]
         }
         "tool/result" => vec![tool_result_message(record, timestamp, tool_names)],
+        kind if !kind.is_empty() => {
+            // 未知非 ignorable 事件：给出降级提示，避免静默丢失上下文信息。
+            let summary = format!("[未识别的 DeepSeek 事件：{kind}]");
+            vec![message_value(
+                "system",
+                &summary,
+                timestamp,
+                kind,
+                "unknown_event",
+                true,
+            )]
+        }
         _ => Vec::new(),
     }
 }
@@ -528,29 +653,40 @@ fn apply_surface_op(
     let mut superseded = 0usize;
 
     match op_name {
+        "ignore" => {
+            // 明确标记为 ignore 的事件不进入模型有效上下文。
+        }
+        "append" => {
+            if !new_messages.is_empty() {
+                projected.push(ProjectedEvent {
+                    line_number,
+                    seq,
+                    event_id,
+                    messages: new_messages,
+                });
+            }
+        }
         "replace" | "edit" | "update" => {
-            let target_seq = op
-                .and_then(|value| {
-                    value["targetSeq"]
-                        .as_i64()
-                        .or_else(|| value["seq"].as_i64())
-                        .or_else(|| value["replaceSeq"].as_i64())
-                })
-                .or_else(|| record["data"]["targetSeq"].as_i64());
-            let target_id = op
-                .and_then(|value| {
-                    value["targetId"]
-                        .as_str()
-                        .or_else(|| value["id"].as_str())
-                        .or_else(|| value["targetEventId"].as_str())
-                })
-                .or_else(|| record["data"]["targetId"].as_str());
+            // 官方 Session 规范：根级 surfaceOp: { op: "replace", startSeq, endSeq }
+            // 按当前 surface 顺序含两端替换区间（兼容单节点 startSeq == endSeq 与跨节点区间）。
+            let start_seq = op
+                .and_then(|value| value["startSeq"].as_i64())
+                .or_else(|| record["data"]["startSeq"].as_i64());
+            let end_seq = op
+                .and_then(|value| value["endSeq"].as_i64())
+                .or_else(|| record["data"]["endSeq"].as_i64());
 
             let replacement_messages = if !new_messages.is_empty() {
                 new_messages
             } else {
                 let text = op
-                    .and_then(|value| value.get("content").or_else(|| value.get("text")))
+                    .and_then(|value| {
+                        value
+                            .get("content")
+                            .or_else(|| value.get("text"))
+                            .or_else(|| value.get("summary"))
+                    })
+                    .or_else(|| record["data"].get("summary"))
                     .map(content_text)
                     .unwrap_or_default();
                 if text.trim().is_empty() {
@@ -567,30 +703,97 @@ fn apply_surface_op(
                 }
             };
 
-            let target_pos = projected.iter().position(|entry| {
-                (target_seq.is_some() && entry.seq == target_seq)
-                    || (target_id.is_some() && entry.event_id.as_deref() == target_id)
-            });
-
-            if let Some(position) = target_pos {
-                superseded += projected[position].messages.len();
-                if replacement_messages.is_empty() {
-                    projected.remove(position);
+            if let (Some(start), Some(end)) = (start_seq, end_seq) {
+                let (lo, hi) = if start <= end {
+                    (start, end)
                 } else {
-                    projected[position] = ProjectedEvent {
+                    (end, start)
+                };
+                // 先找精确端点位置；若端点是非消息元事件，则按当前 surface 中落入 [lo, hi] 的范围定位。
+                let exact_start = projected.iter().position(|entry| entry.seq == Some(lo));
+                let exact_end = projected.iter().rposition(|entry| entry.seq == Some(hi));
+                let range = match (exact_start, exact_end) {
+                    (Some(s), Some(e)) if s <= e => Some((s, e)),
+                    _ => {
+                        let first = projected
+                            .iter()
+                            .position(|entry| entry.seq.is_some_and(|s| s >= lo && s <= hi));
+                        let last = projected
+                            .iter()
+                            .rposition(|entry| entry.seq.is_some_and(|s| s >= lo && s <= hi));
+                        match (first, last) {
+                            (Some(s), Some(e)) if s <= e => Some((s, e)),
+                            _ => None,
+                        }
+                    }
+                };
+
+                if let Some((start_idx, end_idx)) = range {
+                    for entry in &projected[start_idx..=end_idx] {
+                        superseded += entry.messages.len();
+                    }
+                    let insert = (!replacement_messages.is_empty()).then_some(ProjectedEvent {
                         line_number,
                         seq,
                         event_id,
                         messages: replacement_messages,
-                    };
+                    });
+                    projected.splice(start_idx..=end_idx, insert);
+                } else if !replacement_messages.is_empty() {
+                    projected.push(ProjectedEvent {
+                        line_number,
+                        seq,
+                        event_id,
+                        messages: replacement_messages,
+                    });
                 }
-            } else if !replacement_messages.is_empty() {
-                projected.push(ProjectedEvent {
-                    line_number,
-                    seq,
-                    event_id,
-                    messages: replacement_messages,
+            } else {
+                // 兼容缺少 startSeq/endSeq 的旧式单点替换字段。
+                let target_seq = start_seq
+                    .or(end_seq)
+                    .or_else(|| {
+                        op.and_then(|value| {
+                            value["targetSeq"]
+                                .as_i64()
+                                .or_else(|| value["seq"].as_i64())
+                                .or_else(|| value["replaceSeq"].as_i64())
+                        })
+                    })
+                    .or_else(|| record["data"]["targetSeq"].as_i64());
+                let target_id = op
+                    .and_then(|value| {
+                        value["targetId"]
+                            .as_str()
+                            .or_else(|| value["id"].as_str())
+                            .or_else(|| value["targetEventId"].as_str())
+                    })
+                    .or_else(|| record["data"]["targetId"].as_str());
+
+                let target_pos = projected.iter().position(|entry| {
+                    (target_seq.is_some() && entry.seq == target_seq)
+                        || (target_id.is_some() && entry.event_id.as_deref() == target_id)
                 });
+
+                if let Some(position) = target_pos {
+                    superseded += projected[position].messages.len();
+                    if replacement_messages.is_empty() {
+                        projected.remove(position);
+                    } else {
+                        projected[position] = ProjectedEvent {
+                            line_number,
+                            seq,
+                            event_id,
+                            messages: replacement_messages,
+                        };
+                    }
+                } else if !replacement_messages.is_empty() {
+                    projected.push(ProjectedEvent {
+                        line_number,
+                        seq,
+                        event_id,
+                        messages: replacement_messages,
+                    });
+                }
             }
         }
         "compact" | "compaction" => {
@@ -878,13 +1081,8 @@ fn parse(
             _ => {}
         }
         let generated = event_messages(&record, &time, &mut tool_names);
-        superseded_messages += apply_surface_op(
-            &mut projected,
-            &record,
-            &time,
-            index + 1,
-            generated,
-        );
+        superseded_messages +=
+            apply_surface_op(&mut projected, &record, &time, index + 1, generated);
     }
 
     let mut sequence = 0;
@@ -1464,68 +1662,91 @@ mod tests {
     }
 
     #[test]
-    fn 归一化_developer_message_和_surface_op_且详情搜索导出一致() {
+    fn 归一化_developer_message_和官方_surface_op_且详情搜索导出一致() {
         let directory = tempdir().unwrap();
         let session = directory
             .path()
             .join("sessions/--work-repo--/session-surface")
             .to_path_buf();
+        // 使用官方 Session 规范的根级 surfaceOp: { op: "replace", startSeq, endSeq }
         let records = vec![
             json!({"type":"session","version":4,"id":"session-surface","createdAt":1792377434881_i64,"cwd":"/work/repo"}),
-            json!({"seq":1,"type":"developer/message","time":1792377435000_i64,"data":{"message":{"role":"developer","content":"遵循只读规则"}}}),
+            json!({"seq":1,"type":"developer/message","time":1792377435000_i64,"data":{"source":{"kind":"tool-addition"},"tools":[{"name":"read_file"},{"name":"rg"}]}}),
             json!({"seq":2,"type":"user/message","time":1792377436000_i64,"data":{"content":"初版草稿提问","source":{"kind":"user"}}}),
-            json!({"seq":3,"type":"user/message","time":1792377437000_i64,"surfaceOp":{"op":"replace","targetSeq":2},"data":{"content":"修订后的有效提问","source":{"kind":"user"}}}),
-            json!({"seq":4,"type":"assistant/message","time":1792377438000_i64,"data":{"message":{"role":"assistant","content":[{"type":"text","text":"准备执行回退前的回答"}]}}}),
-            json!({"seq":5,"type":"user/message","time":1792377439000_i64,"data":{"content":"将被回退的分支提问","source":{"kind":"user"}}}),
-            json!({"seq":6,"type":"session/rewind","time":1792377440000_i64,"surfaceOp":{"op":"rewind","toSeq":4}}),
-            json!({"seq":7,"type":"context/compact","time":1792377441000_i64,"surfaceOp":{"op":"compact","upToSeq":4},"data":{"summary":"前文已压缩为背景摘要"}}),
-            json!({"seq":8,"type":"user/message","time":1792377442000_i64,"data":{"content":"压缩后的当前问题","source":{"kind":"user"}}}),
-            json!({"seq":9,"type":"unknown/future_event","time":1792377443000_i64,"surfaceOp":{"op":"future_op"},"data":{"note":"保留未知事件"}}),
+            // 单节点替换：startSeq == endSeq == 2
+            json!({"seq":3,"type":"user/message","time":1792377437000_i64,"surfaceOp":{"op":"replace","startSeq":2,"endSeq":2},"data":{"content":"第一轮修订提问","source":{"kind":"user"}}}),
+            // 重复替换：再次替换刚产生的 seq=3
+            json!({"seq":4,"type":"user/message","time":1792377437500_i64,"surfaceOp":{"op":"replace","startSeq":3,"endSeq":3},"data":{"content":"最终有效提问","source":{"kind":"user"}}}),
+            json!({"seq":5,"type":"assistant/message","time":1792377438000_i64,"data":{"message":{"role":"assistant","content":[{"type":"text","text":"旧回答一"}]}}}),
+            json!({"seq":6,"type":"user/message","time":1792377439000_i64,"data":{"content":"旧追问二","source":{"kind":"user"}}}),
+            json!({"seq":7,"type":"assistant/message","time":1792377439500_i64,"data":{"message":{"role":"assistant","content":[{"type":"text","text":"旧回答三"}]}}}),
+            // 跨节点替换：用摘要替换 seq 5..=7 整个区间（含两端）
+            json!({"seq":8,"type":"developer/message","time":1792377440000_i64,"surfaceOp":{"op":"replace","startSeq":5,"endSeq":7},"data":{"content":"区间压缩后的有效上下文摘要"}}),
+            json!({"seq":9,"type":"developer/message","time":1792377441000_i64,"data":{"source":{"kind":"tool-removal"},"removedTools":["web_search"]}}),
+            json!({"seq":10,"type":"user/message","time":1792377442000_i64,"data":{"content":"后续当前问题","source":{"kind":"user"}}}),
+            // ignorable 事件不应产生降级提示
+            json!({"seq":11,"type":"custom/ignored","time":1792377442500_i64,"surfaceOp":{"op":"ignore"},"data":{"note":"忽略"}}),
+            // 未知非 ignorable 事件应产生降级提示
+            json!({"seq":12,"type":"unknown/future_event","time":1792377443000_i64,"data":{"note":"保留未知事件"}}),
         ];
         let path = write_session(&session, &records, false);
         let src = source(directory.path());
 
         let (summary, search) = parse_summary(&path, &src).unwrap();
         let mut exported = Vec::new();
-        let detail = super::visit_detail(&path, &src, &mut |message| exported.push(message.clone())).unwrap();
+        let detail =
+            super::visit_detail(&path, &src, &mut |message| exported.push(message.clone()))
+                .unwrap();
         let detail_messages = detail["conversation_messages"].as_array().unwrap();
         let raw_events = detail["raw_events"].as_array().unwrap();
 
-        // 原始历史事件（含未知事件、被替换/回退/压缩的原始记录）必须全部保留。
+        // 人类原始转录（raw_events）完整保留所有原始记录（含被替换历史与未知事件）。
         assert_eq!(raw_events.len(), records.len());
         assert_eq!(raw_events.last().unwrap()["type"], "unknown/future_event");
-        assert!(summary["superseded_message_count"].as_u64().unwrap() >= 4);
+        // seq 2 (1条) + seq 3 (1条) + seq 5..=7 (3条) = 5 条被替换
+        assert_eq!(summary["superseded_message_count"].as_u64(), Some(5));
 
-        // 详情与导出消息完全一致：包含压缩摘要与压缩后的当前问题，不包含被替换/回退/压缩的旧文本。
+        // 模型有效上下文（详情与导出）完全一致：
+        // 1) developer tool-addition
+        // 2) seq 4 最终有效提问（原地替换 seq 2 -> seq 3 -> seq 4）
+        // 3) seq 8 区间替换摘要（原地替换 seq 5..=7）
+        // 4) developer tool-removal
+        // 5) seq 10 后续当前问题
+        // 6) seq 12 未知非 ignorable 事件降级提示
         assert_eq!(detail_messages.len(), exported.len());
-        assert_eq!(detail_messages.len(), 2);
-        assert!(detail_messages[0]["text"].as_str().unwrap().contains("前文已压缩为背景摘要"));
-        assert_eq!(detail_messages[1]["text"], "压缩后的当前问题");
-        assert_eq!(exported[1]["text"], "压缩后的当前问题");
+        assert_eq!(detail_messages.len(), 6);
+        assert_eq!(detail_messages[0]["source_subtype"], "tool-addition");
+        assert!(
+            detail_messages[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("read_file, rg")
+        );
+        assert_eq!(detail_messages[1]["text"], "最终有效提问");
+        assert_eq!(detail_messages[2]["text"], "区间压缩后的有效上下文摘要");
+        assert_eq!(detail_messages[3]["source_subtype"], "tool-removal");
+        assert!(
+            detail_messages[3]["text"]
+                .as_str()
+                .unwrap()
+                .contains("web_search")
+        );
+        assert_eq!(detail_messages[4]["text"], "后续当前问题");
+        assert_eq!(detail_messages[5]["source_subtype"], "unknown_event");
+        assert!(
+            detail_messages[5]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unknown/future_event")
+        );
 
-        // 搜索正文与当前有效上下文一致。
-        assert!(search.contains("压缩后的当前问题"));
+        // 搜索正文与当前模型有效上下文一致，不含被替换掉的旧草稿/旧节点。
+        assert!(search.contains("最终有效提问"));
+        assert!(search.contains("后续当前问题"));
         assert!(!search.contains("初版草稿提问"));
-        assert!(!search.contains("将被回退的分支提问"));
-
-        // 单独验证 developer/message 与 replace 保留在未压缩上下文中。
-        let uncompacted_records = vec![
-            json!({"type":"session","version":4,"id":"session-dev","createdAt":1792377434881_i64,"cwd":"/work/repo"}),
-            json!({"seq":1,"type":"developer/message","time":1792377435000_i64,"data":{"content":"开发者约束说明"}}),
-            json!({"seq":2,"type":"user/message","time":1792377436000_i64,"data":{"content":"旧提问","source":{"kind":"user"}}}),
-            json!({"seq":3,"type":"user/message","time":1792377437000_i64,"surfaceOp":{"op":"replace","targetSeq":2},"data":{"content":"新提问","source":{"kind":"user"}}}),
-        ];
-        let dev_path = write_session(&directory.path().join("sessions/w/session-dev"), &uncompacted_records, false);
-        let (dev_summary, dev_search) = parse_summary(&dev_path, &src).unwrap();
-        let dev_detail = parse_detail(&dev_path, &src).unwrap();
-        let dev_messages = dev_detail["conversation_messages"].as_array().unwrap();
-        assert_eq!(dev_messages.len(), 2);
-        assert_eq!(dev_messages[0]["source_type"], "developer/message");
-        assert_eq!(dev_messages[0]["source_subtype"], "developer");
-        assert_eq!(dev_messages[0]["text"], "开发者约束说明");
-        assert_eq!(dev_messages[1]["text"], "新提问");
-        assert_eq!(dev_summary["role_counts"]["user"], 1);
-        assert!(dev_search.contains("新提问"));
-        assert!(!dev_search.contains("旧提问"));
+        assert!(!search.contains("第一轮修订提问"));
+        assert!(!search.contains("旧回答一"));
+        assert!(!search.contains("旧追问二"));
+        assert!(!search.contains("旧回答三"));
     }
 }

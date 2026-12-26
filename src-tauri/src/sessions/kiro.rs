@@ -82,6 +82,35 @@ fn is_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn validate_within_root(root: &Path, target: &Path) -> Result<PathBuf, String> {
+    if is_symlink(root) {
+        return Err("Kiro 数据根目录不能是符号链接".to_string());
+    }
+    let canonical_root = fs::canonicalize(root).map_err(error_text)?;
+    let relative = target
+        .strip_prefix(root)
+        .or_else(|_| target.strip_prefix(&canonical_root))
+        .map_err(|_| "Kiro 会话路径超出授权根目录范围".to_string())?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                current.push(part);
+                if is_symlink(&current) {
+                    return Err("Kiro 会话路径不能包含符号链接".to_string());
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return Err("Kiro 会话路径包含非法组件".to_string()),
+        }
+    }
+    let canonical_target = fs::canonicalize(&current).map_err(error_text)?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err("Kiro 会话路径解析后超出授权根目录范围".to_string());
+    }
+    Ok(current)
+}
+
 fn safe_file(path: &Path) -> bool {
     !is_symlink(path) && path.is_file()
 }
@@ -152,7 +181,11 @@ fn candidate_export_files(root: &Path) -> Vec<PathBuf> {
         return Vec::new();
     }
     let mut files = Vec::new();
-    for dir in [root.join("exports"), root.join("chat-exports"), root.to_path_buf()] {
+    for dir in [
+        root.join("exports"),
+        root.join("chat-exports"),
+        root.to_path_buf(),
+    ] {
         if !safe_dir(&dir) {
             continue;
         }
@@ -239,12 +272,17 @@ pub(super) fn parse_source(source: &Source, cache: &IndexCache) -> Result<Parsed
     let mut errors = Vec::new();
     let mut by_id: BTreeMap<String, DiscoveredSession> = BTreeMap::new();
 
-    // 1. Kiro CLI 本地 SQLite 数据库（最高优先级，允许按规则开放 --resume-id）
+    // 1. Kiro CLI 本地 SQLite 数据库（最高优先级，允许按规则开放 --resume-id；空会话不占位遮蔽导出正文）
     for db in candidate_dbs(&source.root) {
+        if validate_within_root(&source.root, &db).is_err() {
+            continue;
+        }
         match load_cli_sqlite(&db) {
             Ok(items) => {
                 for item in items {
-                    by_id.entry(item.id.clone()).or_insert(item);
+                    if !item.messages.is_empty() {
+                        by_id.entry(item.id.clone()).or_insert(item);
+                    }
                 }
             }
             Err(error) => errors.push((db.to_string_lossy().into_owned(), error)),
@@ -253,12 +291,20 @@ pub(super) fn parse_source(source: &Source, cache: &IndexCache) -> Result<Parsed
 
     // 2. 导出 JSON / ZIP（CLI 导出与 IDE 导出分开标记）
     for file in candidate_export_files(&source.root) {
-        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or_default();
+        if validate_within_root(&source.root, &file).is_err() {
+            continue;
+        }
+        let ext = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
         if ext == "json" {
             match load_export_json(&file) {
                 Ok(items) => {
                     for item in items {
-                        by_id.entry(item.id.clone()).or_insert(item);
+                        if !item.messages.is_empty() {
+                            by_id.entry(item.id.clone()).or_insert(item);
+                        }
                     }
                 }
                 Err(error) => errors.push((file.to_string_lossy().into_owned(), error)),
@@ -267,7 +313,9 @@ pub(super) fn parse_source(source: &Source, cache: &IndexCache) -> Result<Parsed
             match load_export_zip(&file) {
                 Ok(items) => {
                     for item in items {
-                        by_id.entry(item.id.clone()).or_insert(item);
+                        if !item.messages.is_empty() {
+                            by_id.entry(item.id.clone()).or_insert(item);
+                        }
                     }
                 }
                 Err(error) => errors.push((file.to_string_lossy().into_owned(), error)),
@@ -296,19 +344,17 @@ pub(super) fn visit_detail(
     locator: &DetailLocator,
     visitor: &mut dyn FnMut(&Value),
 ) -> Result<Value, String> {
-    if is_symlink(&locator.path) {
-        return Err("Kiro 会话路径不能是符号链接".to_string());
-    }
+    let verified_path = validate_within_root(&source.root, &locator.path)?;
     let session = match &locator.kind {
-        KiroEntryKind::CliLocalDb => load_cli_sqlite(&locator.path)?
+        KiroEntryKind::CliLocalDb => load_cli_sqlite(&verified_path)?
             .into_iter()
             .find(|item| item.id == locator.session_id)
             .ok_or_else(|| format!("未在 Kiro 本地数据库找到会话 {}", locator.session_id))?,
-        KiroEntryKind::CliExportJson => load_export_json(&locator.path)?
+        KiroEntryKind::CliExportJson => load_export_json(&verified_path)?
             .into_iter()
             .find(|item| item.id == locator.session_id)
             .ok_or_else(|| format!("未在 Kiro 导出文件找到会话 {}", locator.session_id))?,
-        KiroEntryKind::ZipExport { .. } => load_export_zip(&locator.path)?
+        KiroEntryKind::ZipExport { .. } => load_export_zip(&verified_path)?
             .into_iter()
             .find(|item| item.id == locator.session_id)
             .ok_or_else(|| format!("未在 Kiro ZIP 导出中找到会话 {}", locator.session_id))?,
@@ -486,7 +532,14 @@ fn normalize_kiro_messages(entries: &[Value], default_ts: &str, source_type: &st
         if let Some(user_obj) = entry.get("user")
             && let Some(text) = extract_text(user_obj)
         {
-            out.push(message_value("user", &text, &ts, source_type, "text", false));
+            out.push(message_value(
+                "user",
+                &text,
+                &ts,
+                source_type,
+                "text",
+                false,
+            ));
         }
         if let Some(assistant_obj) = entry.get("assistant") {
             push_assistant_payload(assistant_obj, &ts, source_type, &mut out);
@@ -517,32 +570,26 @@ fn normalize_kiro_messages(entries: &[Value], default_ts: &str, source_type: &st
                     .unwrap_or_default();
                 let mut msg = message_value(
                     "tool",
-                    &format!("{name}\n{args}").trim().to_string(),
+                    format!("{name}\n{args}").trim(),
                     &ts,
                     source_type,
                     "tool_call",
                     false,
                 );
                 msg["tool_name"] = json!(name);
-                if let Some(id) = call["id"]
-                    .as_str()
-                    .or_else(|| call["toolUseId"].as_str())
-                {
+                if let Some(id) = call["id"].as_str().or_else(|| call["toolUseId"].as_str()) {
                     msg["tool_call_id"] = json!(id);
                 }
                 out.push(msg);
             }
         }
         if let Some(text) = extract_text(entry.get("content").unwrap_or(entry)) {
-            let subtype = if role == "tool" { "tool_result" } else { "text" };
-            let mut msg = message_value(
-                role,
-                &text,
-                &ts,
-                source_type,
-                subtype,
-                role == "system",
-            );
+            let subtype = if role == "tool" {
+                "tool_result"
+            } else {
+                "text"
+            };
+            let mut msg = message_value(role, &text, &ts, source_type, subtype, role == "system");
             if let Some(id) = entry["tool_call_id"]
                 .as_str()
                 .or_else(|| entry["toolUseId"].as_str())
@@ -569,7 +616,7 @@ fn push_assistant_payload(value: &Value, ts: &str, source_type: &str, out: &mut 
                 .unwrap_or_default();
             let mut msg = message_value(
                 "tool",
-                &format!("{name}\n{args}").trim().to_string(),
+                format!("{name}\n{args}").trim(),
                 ts,
                 source_type,
                 "tool_call",
@@ -759,7 +806,9 @@ fn load_cli_sqlite(db_path: &Path) -> Result<Vec<DiscoveredSession>, String> {
     } else if columns.contains("data") {
         "data"
     } else {
-        return Err(format!("Kiro 数据库表 {table_name} 缺少会话内容列（value/data）"));
+        return Err(format!(
+            "Kiro 数据库表 {table_name} 缺少会话内容列（value/data）"
+        ));
     };
 
     let mut stmt = connection
@@ -801,10 +850,14 @@ fn load_export_json(path: &Path) -> Result<Vec<DiscoveredSession>, String> {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("kiro-export");
-    let is_ide = payload["client"].as_str() == Some("ide")
-        || payload["source"].as_str() == Some("kiro-ide");
+    let is_ide =
+        payload["client"].as_str() == Some("ide") || payload["source"].as_str() == Some("kiro-ide");
     let variant = if is_ide { "ide_export" } else { "cli_export" };
-    let source_type = if is_ide { "kiro_ide_export" } else { "kiro_cli_export" };
+    let source_type = if is_ide {
+        "kiro_ide_export"
+    } else {
+        "kiro_cli_export"
+    };
     Ok(parse_kiro_payload(
         &payload,
         fallback_id,
@@ -821,7 +874,10 @@ fn load_export_json(path: &Path) -> Result<Vec<DiscoveredSession>, String> {
 fn read_safe_zip_json_entries(path: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let meta = fs::metadata(path).map_err(error_text)?;
     if meta.len() > MAX_ZIP_FILE_BYTES {
-        return Err(format!("Kiro ZIP 导出超过体积上限（32 MiB）：{}", path.display()));
+        return Err(format!(
+            "Kiro ZIP 导出超过体积上限（32 MiB）：{}",
+            path.display()
+        ));
     }
     let data = fs::read(path).map_err(error_text)?;
     if data.len() < 22 {
@@ -914,7 +970,8 @@ fn read_safe_zip_json_entries(path: &Path) -> Result<Vec<(String, Vec<u8>)>, Str
         if total_bytes > MAX_ZIP_TOTAL_BYTES {
             return Err("Kiro ZIP 总解压体积超过安全上限".to_string());
         }
-        if local_offset + 30 > data.len() || &data[local_offset..local_offset + 4] != b"PK\x03\x04" {
+        if local_offset + 30 > data.len() || &data[local_offset..local_offset + 4] != b"PK\x03\x04"
+        {
             return Err(format!("Kiro ZIP 本地文件头损坏：{name}"));
         }
         let local_name_len =
@@ -939,7 +996,10 @@ fn read_safe_zip_json_entries(path: &Path) -> Result<Vec<(String, Vec<u8>)>, Str
 fn load_export_zip(path: &Path) -> Result<Vec<DiscoveredSession>, String> {
     let entries = read_safe_zip_json_entries(path)?;
     if entries.is_empty() {
-        return Err(format!("Kiro ZIP 中未包含受支持的 JSON 会话条目：{}", path.display()));
+        return Err(format!(
+            "Kiro ZIP 中未包含受支持的 JSON 会话条目：{}",
+            path.display()
+        ));
     }
     let mut sessions = Vec::new();
     for (entry_name, bytes) in entries {
@@ -949,7 +1009,11 @@ fn load_export_zip(path: &Path) -> Result<Vec<DiscoveredSession>, String> {
             || payload["source"].as_str() == Some("kiro-ide")
             || entry_name.contains("ide");
         let variant = if is_ide { "ide_zip" } else { "cli_zip" };
-        let source_type = if is_ide { "kiro_ide_zip" } else { "kiro_cli_zip" };
+        let source_type = if is_ide {
+            "kiro_ide_zip"
+        } else {
+            "kiro_cli_zip"
+        };
         let fallback_id = Path::new(&entry_name)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1086,7 +1150,8 @@ mod tests {
         // 2. 重名导出 JSON（应被本地库去重覆盖）+ 未知格式 JSON（应产生诊断错误）
         fs::write(
             root.join("exports/cli-1.json"),
-            json!({"conversation_id":"cli-1","history":[{"role":"user","content":"导出重复副本"}]}).to_string(),
+            json!({"conversation_id":"cli-1","history":[{"role":"user","content":"导出重复副本"}]})
+                .to_string(),
         )
         .unwrap();
         fs::write(root.join("exports/unknown.json"), r#"{"foo":"bar"}"#).unwrap();
@@ -1138,7 +1203,8 @@ mod tests {
 
         // 详情与导出一致
         let mut exported = Vec::new();
-        let detail = visit_detail(&source, &cli.locator, &mut |m| exported.push(m.clone())).unwrap();
+        let detail =
+            visit_detail(&source, &cli.locator, &mut |m| exported.push(m.clone())).unwrap();
         assert_eq!(
             detail["conversation_messages"].as_array().unwrap().len(),
             exported.len()

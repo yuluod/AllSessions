@@ -739,8 +739,17 @@ fn finalize_summary(
     has_transcript: bool,
 ) -> (Value, String) {
     let mut summary = state.summary(path, source);
-    if !meta.source.is_empty() && meta.source.contains("CLI") {
+    let source_upper = meta.source.trim().to_ascii_uppercase();
+    let is_cli = source_upper.contains("CLI");
+    let is_desktop_import = (!source_upper.is_empty() && !is_cli) || (!has_transcript && !is_cli);
+    if is_cli {
         summary["originator"] = json!("antigravity_cli");
+        summary["antigravity_import"] = Value::Bool(false);
+        summary["resume_supported"] = Value::Bool(true);
+    } else if is_desktop_import {
+        summary["antigravity_import"] = Value::Bool(true);
+        summary["resume_supported"] = Value::Bool(false);
+        summary["resume_unsupported_reason"] = json!("Antigravity 桌面或导入会话不支持 CLI 恢复");
     }
     if !has_transcript {
         summary["preview_text"] = if !meta.preview.trim().is_empty() {
@@ -2533,6 +2542,78 @@ mod tests {
         // 通用解析入口应显式拒绝 Antigravity，走聚合来源定位器。
         assert!(crate::sessions::parse_summary(&logs.join(TRANSCRIPT_FULL), &source).is_err());
         assert!(crate::sessions::parse_detail(&logs.join(TRANSCRIPT_FULL), &source).is_err());
+    }
+
+    #[test]
+    fn 区分_cli_与桌面导入来源并写入恢复门控字段() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("conversation_summaries.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "create table conversation_summaries (
+                conversation_id text primary key,
+                title text,
+                preview text,
+                workspace_uris text,
+                last_modified_time text,
+                last_user_input_time text,
+                parent_conversation_id text,
+                nesting_depth integer,
+                source text,
+                step_count integer
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into conversation_summaries values
+                ('conv-cli', 'CLI 会话', 'cli preview', '[]', '2026-12-03T04:00:00Z', '2026-12-03T04:00:00Z', null, 0, 'ANTIGRAVITY_CLI', 2),
+                ('conv-ide', '桌面会话', 'ide preview', '[]', '2026-12-03T04:00:00Z', '2026-12-03T04:00:00Z', null, 0, 'DESKTOP_IMPORT', 2)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        for id in ["conv-cli", "conv-ide"] {
+            let logs = dir
+                .path()
+                .join("brain")
+                .join(id)
+                .join(".system_generated")
+                .join("logs");
+            fs::create_dir_all(&logs).unwrap();
+            let line = json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-03T04:00:00Z",
+                "content": "<USER_REQUEST>\n测试消息\n</USER_REQUEST>"
+            })
+            .to_string();
+            fs::write(logs.join(TRANSCRIPT_FULL), line).unwrap();
+        }
+
+        let source = antigravity_source(dir.path().to_path_buf());
+        let parsed = parse_source(&source, &IndexCache::disabled()).unwrap();
+        let cli = parsed
+            .sessions
+            .iter()
+            .find(|item| item.summary["id"] == "conv-cli")
+            .unwrap();
+        let ide = parsed
+            .sessions
+            .iter()
+            .find(|item| item.summary["id"] == "conv-ide")
+            .unwrap();
+
+        assert_eq!(cli.summary["originator"], "antigravity_cli");
+        assert_eq!(cli.summary["antigravity_import"], false);
+        assert_eq!(cli.summary["resume_supported"], true);
+        assert!(crate::resume::session_resume_supported(&cli.summary));
+
+        assert_eq!(ide.summary["antigravity_import"], true);
+        assert_eq!(ide.summary["resume_supported"], false);
+        assert!(!crate::resume::session_resume_supported(&ide.summary));
     }
 
     #[test]

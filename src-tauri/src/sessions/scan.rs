@@ -1292,8 +1292,8 @@ impl SessionStore {
                             })
                             .collect()
                     }),
-                SourceFormat::Kiro => kiro::cached_source(source, &self.index_cache)
-                    .map(|sessions| {
+                SourceFormat::Kiro => {
+                    kiro::cached_source(source, &self.index_cache).map(|sessions| {
                         sessions
                             .into_iter()
                             .map(|session| {
@@ -1305,7 +1305,8 @@ impl SessionStore {
                                 )
                             })
                             .collect()
-                    }),
+                    })
+                }
                 SourceFormat::Antigravity => antigravity::cached_source(source, &self.index_cache)
                     .map(|parsed| {
                         parsed

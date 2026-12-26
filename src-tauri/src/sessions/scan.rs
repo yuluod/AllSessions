@@ -1294,8 +1294,8 @@ impl SessionStore {
                             })
                             .collect()
                     }),
-                SourceFormat::FactoryDroid => factory_droid::cached_source(source, &self.index_cache)
-                    .map(|sessions| {
+                SourceFormat::FactoryDroid => {
+                    factory_droid::cached_source(source, &self.index_cache).map(|sessions| {
                         sessions
                             .into_iter()
                             .map(|session| {
@@ -1307,7 +1307,8 @@ impl SessionStore {
                                 )
                             })
                             .collect()
-                    }),
+                    })
+                }
                 SourceFormat::Antigravity => antigravity::cached_source(source, &self.index_cache)
                     .map(|parsed| {
                         parsed

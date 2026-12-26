@@ -67,6 +67,35 @@ fn is_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn validate_within_root(root: &Path, target: &Path) -> Result<PathBuf, String> {
+    if is_symlink(root) {
+        return Err("Factory Droid 数据根目录不能是符号链接".to_string());
+    }
+    let canonical_root = fs::canonicalize(root).map_err(error_text)?;
+    let relative = target
+        .strip_prefix(root)
+        .or_else(|_| target.strip_prefix(&canonical_root))
+        .map_err(|_| "Factory Droid 会话路径超出授权根目录范围".to_string())?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                current.push(part);
+                if is_symlink(&current) {
+                    return Err("Factory Droid 会话路径不能包含符号链接".to_string());
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return Err("Factory Droid 会话路径包含非法组件".to_string()),
+        }
+    }
+    let canonical_target = fs::canonicalize(&current).map_err(error_text)?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err("Factory Droid 会话路径解析后超出授权根目录范围".to_string());
+    }
+    Ok(current)
+}
+
 fn safe_file(path: &Path) -> bool {
     !is_symlink(path) && path.is_file()
 }
@@ -201,10 +230,8 @@ pub(super) fn visit_detail(
     locator: &DetailLocator,
     visitor: &mut dyn FnMut(&Value),
 ) -> Result<Value, String> {
-    if is_symlink(&locator.path) {
-        return Err("Factory Droid 会话路径不能是符号链接".to_string());
-    }
-    let parsed = parse_droid_file(&locator.path)?
+    let verified_path = validate_within_root(&source.root, &locator.path)?;
+    let parsed = parse_droid_file(&verified_path)?
         .ok_or_else(|| format!("Factory Droid 会话 {} 为空", locator.session_id))?;
 
     let mut state = build_parse_state(&parsed);
@@ -369,7 +396,9 @@ fn normalize_timestamp(value: &Value) -> String {
 }
 
 /// 仅从会话伴随 `.settings.json` 提取白名单元信息，绝不读取认证/密钥字段。
-fn read_sidecar_whitelist_meta(jsonl_path: &Path) -> (Option<String>, Option<String>, Option<String>) {
+fn read_sidecar_whitelist_meta(
+    jsonl_path: &Path,
+) -> (Option<String>, Option<String>, Option<String>) {
     let Some(stem) = jsonl_path.file_stem().and_then(|s| s.to_str()) else {
         return (None, None, None);
     };
@@ -407,7 +436,10 @@ fn sanitized_event(record: &Value, ts: &str) -> Value {
 fn parse_droid_file(path: &Path) -> Result<Option<ParsedDroidFile>, String> {
     let meta = fs::metadata(path).map_err(error_text)?;
     if meta.len() > MAX_JSONL_BYTES {
-        return Err(format!("Factory Droid 会话超过大小上限：{}", path.display()));
+        return Err(format!(
+            "Factory Droid 会话超过大小上限：{}",
+            path.display()
+        ));
     }
     let text = fs::read_to_string(path).map_err(error_text)?;
     if text.trim().is_empty() {
@@ -451,7 +483,9 @@ fn parse_droid_file(path: &Path) -> Result<Option<ParsedDroidFile>, String> {
             updated_at = ts.clone();
         }
 
-        if let Some(v) = record["sessionId"].as_str().or_else(|| record["session_id"].as_str())
+        if let Some(v) = record["sessionId"]
+            .as_str()
+            .or_else(|| record["session_id"].as_str())
             && !v.trim().is_empty()
         {
             id = v.to_string();
@@ -484,14 +518,14 @@ fn parse_droid_file(path: &Path) -> Result<Option<ParsedDroidFile>, String> {
 
         // 提取消息与工具调用（支持顶层 message 字段或直接 role/content）
         let msg_obj = record.get("message").unwrap_or(&record);
-        let role = msg_obj["role"]
-            .as_str()
-            .or_else(|| match record["type"].as_str().unwrap_or_default() {
+        let role = msg_obj["role"].as_str().or_else(|| {
+            match record["type"].as_str().unwrap_or_default() {
                 "user" | "user_message" => Some("user"),
                 "assistant" | "assistant_message" => Some("assistant"),
                 "tool_call" | "tool_result" => Some("tool"),
                 _ => None,
-            });
+            }
+        });
         let Some(role) = role else {
             continue;
         };
@@ -548,14 +582,14 @@ fn parse_droid_file(path: &Path) -> Result<Option<ParsedDroidFile>, String> {
                             .get("input")
                             .or_else(|| block.get("arguments"))
                             .map(|v| {
-                                v.as_str()
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default())
+                                v.as_str().map(str::to_string).unwrap_or_else(|| {
+                                    serde_json::to_string_pretty(v).unwrap_or_default()
+                                })
                             })
                             .unwrap_or_default();
                         let mut msg = message_value(
                             "tool",
-                            &format!("{name}\n{input}").trim().to_string(),
+                            format!("{name}\n{input}").trim(),
                             &ts,
                             "factory_droid",
                             "tool_call",
@@ -696,7 +730,10 @@ mod tests {
         assert_eq!(local.summary["title"], "本地 Droid 调试");
         assert_eq!(local.summary["cwd"], "/work/factory-repo");
         assert_eq!(local.summary["resume_supported"], true);
-        assert_eq!(local.summary["resume_command"], "droid --resume ses-local-1");
+        assert_eq!(
+            local.summary["resume_command"],
+            "droid --resume ses-local-1"
+        );
         assert!(local.search_text.contains("检查 Droid 本地会话"));
 
         let remote = parsed
@@ -705,14 +742,17 @@ mod tests {
             .find(|s| s.summary["id"] == "ses-remote-1")
             .unwrap();
         assert_eq!(remote.summary["resume_supported"], false);
-        assert!(remote.summary["resume_unsupported_reason"]
-            .as_str()
-            .unwrap()
-            .contains("远端"));
+        assert!(
+            remote.summary["resume_unsupported_reason"]
+                .as_str()
+                .unwrap()
+                .contains("远端")
+        );
 
         // 详情与导出一致且不泄漏凭据
         let mut exported = Vec::new();
-        let detail = visit_detail(&source, &local.locator, &mut |m| exported.push(m.clone())).unwrap();
+        let detail =
+            visit_detail(&source, &local.locator, &mut |m| exported.push(m.clone())).unwrap();
         assert_eq!(
             detail["conversation_messages"].as_array().unwrap().len(),
             exported.len()

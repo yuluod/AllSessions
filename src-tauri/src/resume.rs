@@ -96,9 +96,21 @@ impl ResumeSpec {
 
 fn is_safe_absolute_path(path: &Path) -> bool {
     path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
         && path
             .to_str()
             .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control))
+}
+
+/// Windows `cmd /k` 的双引号无法阻止 `%VAR%` 与延迟展开 `!VAR!`；
+/// 路径含这些字符或双引号时保守拒绝，避免命令参数被环境变量意外展开。
+fn is_safe_windows_cmd_path(path: &Path) -> bool {
+    is_safe_absolute_path(path)
+        && path
+            .to_str()
+            .is_some_and(|text| !text.contains('%') && !text.contains('!') && !text.contains('"'))
 }
 
 /// 与前端 `resumeCommandForSession` 保持一致的恢复命令模板。
@@ -144,8 +156,10 @@ fn resume_target(summary: &Value) -> Result<(&'static str, &str), &'static str> 
     }
     let template = resume_template(kind)
         .filter(|_| {
-            !matches!(kind, "devin" | "hermes" | "copilot" | "kilo" | "deepseek" | "factory_droid")
-                || summary["resume_supported"] == true
+            !matches!(
+                kind,
+                "devin" | "hermes" | "copilot" | "kilo" | "deepseek" | "factory_droid"
+            ) || summary["resume_supported"] == true
         })
         .ok_or("该会话不支持终端恢复")?;
     Ok((template, id))
@@ -303,14 +317,66 @@ fn deepseek_resume_command_with_default(
     spec.format_command().ok()
 }
 
-/// Oh My Pi CLI 支持 `--session-dir` 与 `--resume`；自定义根下仅传 ID 可能找不到会话。
-fn omp_resume_command(summary: &Value, id: &str, default_root: Option<&Path>) -> Result<String, String> {
+/// Pi v1.12.0 CLI 支持 `--session <path|id>`；
+/// 自定义根下的 `.jsonl` 传已验证的绝对文件路径，防止找不到或选错同 ID 会话。
+fn pi_resume_command(
+    summary: &Value,
+    id: &str,
+    default_root: Option<&Path>,
+) -> Result<String, String> {
+    let file_path = summary["file_path"].as_str().unwrap_or_default();
+    let path = Path::new(file_path);
+    if is_safe_absolute_path(path)
+        && path.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
+        && default_root.is_none_or(|root| !path.starts_with(root))
+    {
+        #[cfg(target_os = "windows")]
+        if !is_safe_windows_cmd_path(path) {
+            return Err(
+                "Pi 自定义路径包含 Windows 终端不安全字符，请复制会话 ID 后手动恢复".to_string(),
+            );
+        }
+        return ResumeSpec::new("pi")
+            .arg("--session")
+            .path(path.to_path_buf())
+            .format_command();
+    }
+    ResumeSpec::new("pi")
+        .arg("--session")
+        .safe_id(id)
+        .format_command()
+}
+
+/// Oh My Pi CLI 命名 profile 拥有独立设置与认证；
+/// 仅默认根直接 `--resume <id>`，自定义目录仅当有明确 profile 证据时才传参，
+/// 否则提示手动恢复，不自行推测。
+fn omp_resume_command(
+    summary: &Value,
+    id: &str,
+    default_root: Option<&Path>,
+) -> Result<String, String> {
     let file_path = summary["file_path"].as_str().unwrap_or_default();
     let path = Path::new(file_path);
     if let Some(session_dir) = path.parent().filter(|dir| is_safe_absolute_path(dir)) {
         let in_default = default_root.is_some_and(|root| session_dir.starts_with(root));
         if !in_default {
+            let profile = summary["profile"]
+                .as_str()
+                .or_else(|| summary["omp_profile"].as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let Some(profile) = profile else {
+                return Err(
+                    "自定义 Oh My Pi 目录缺少明确的 profile 信息，为避免丢失专属设置与认证，请复制会话 ID 后手动恢复"
+                        .to_string(),
+                );
+            };
+            if !is_safe_profile_name(profile) {
+                return Err("Oh My Pi profile 名称包含无法安全传递的字符，请手动恢复".to_string());
+            }
             return ResumeSpec::new("omp")
+                .arg("--profile")
+                .safe_id(profile)
                 .arg("--session-dir")
                 .path(session_dir.to_path_buf())
                 .arg("--resume")
@@ -588,9 +654,17 @@ fn resume_command(summary: &Value) -> Result<String, String> {
         .ok_or_else(|| "无法确认 Copilot 会话对应的恢复目录".to_string()),
         "kilo" => kilo_resume_from_summary(summary, id, &|name| command_exists(name)),
         "deepseek" => deepseek_resume_from_summary(summary, id, &|name| command_exists(name)),
-        "factory_droid" => factory_droid_resume_from_summary(summary, id, &|name| command_exists(name)),
+        "factory_droid" => {
+            factory_droid_resume_from_summary(summary, id, &|name| command_exists(name))
+        }
+        "pi" => {
+            let default_root =
+                dirs::home_dir().map(|home| home.join(".pi").join("agent").join("sessions"));
+            pi_resume_command(summary, id, default_root.as_deref())
+        }
         "omp" => {
-            let default_root = dirs::home_dir().map(|home| home.join(".omp").join("agent").join("sessions"));
+            let default_root =
+                dirs::home_dir().map(|home| home.join(".omp").join("agent").join("sessions"));
             omp_resume_command(summary, id, default_root.as_deref())
         }
         "claude_code" => {
@@ -652,6 +726,9 @@ fn deepseek_resume_from_summary(
 /// 找不到 projects 层级说明该根不是标准布局，返回 None 让调用方拒绝恢复，
 /// 而不是猜测数据根把会话恢复到另一套数据上。
 fn qoder_config_dir(file_path: &Path) -> Option<PathBuf> {
+    if !is_safe_absolute_path(file_path) {
+        return None;
+    }
     let projects = file_path.parent()?.parent()?;
     if projects.file_name()?.to_str()? != "projects" {
         return None;
@@ -659,7 +736,7 @@ fn qoder_config_dir(file_path: &Path) -> Option<PathBuf> {
     projects
         .parent()
         .map(Path::to_path_buf)
-        .filter(|root| !root.as_os_str().is_empty())
+        .filter(|root| is_safe_absolute_path(root))
 }
 
 /// Qoder 恢复命令构造。新版官方 CLI 为 `qoder`，支持 `--config-dir` 显式指定
@@ -671,12 +748,31 @@ fn qoder_resume_command(
     config_dir: &Path,
     installed: &dyn Fn(&str) -> bool,
 ) -> Result<String, String> {
+    qoder_resume_command_for_platform(kind, id, config_dir, installed, cfg!(target_os = "windows"))
+}
+
+fn qoder_resume_command_for_platform(
+    kind: &str,
+    id: &str,
+    config_dir: &Path,
+    installed: &dyn Fn(&str) -> bool,
+    is_windows: bool,
+) -> Result<String, String> {
+    if !is_safe_absolute_path(config_dir) {
+        return Err("Qoder 配置根目录必须是安全绝对路径，已拒绝恢复".to_string());
+    }
     let cn = kind == "qoder_cn";
     let legacy = if cn { "qoderclicn" } else { "qodercli" };
     let default_root = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(if cn { ".qoder-cn" } else { ".qoder" });
     if installed("qoder") {
+        if is_windows && !is_safe_windows_cmd_path(config_dir) {
+            return Err(
+                "Qoder 配置路径包含 Windows cmd 不安全字符（如 %、! 或引号），请复制会话 ID 后手动恢复"
+                    .to_string(),
+            );
+        }
         return Ok(format!(
             "qoder --config-dir {} --resume {id}",
             quote_terminal_path(config_dir)
@@ -712,13 +808,8 @@ fn hermes_resume_command(summary: &Value, id: &str) -> Result<String, String> {
     hermes_resume_command_in_root(summary, id, &crate::sessions::hermes_default_root())
 }
 
-pub(crate) fn hermes_database_matches_root(
-    database: &Path,
-    profile: Option<&str>,
-    root: &Path,
-) -> bool {
-    // 上游将 profile 形状的 HERMES_HOME 解析回其根目录；显式 -p 再选择该根下的库。
-    let root = if root
+fn hermes_normalized_root(root: &Path) -> &Path {
+    if root
         .parent()
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
@@ -727,7 +818,16 @@ pub(crate) fn hermes_database_matches_root(
         root.parent().and_then(Path::parent).unwrap_or(root)
     } else {
         root
-    };
+    }
+}
+
+pub(crate) fn hermes_database_matches_root(
+    database: &Path,
+    profile: Option<&str>,
+    root: &Path,
+) -> bool {
+    // 上游将 profile 形状的 HERMES_HOME 解析回其根目录；显式 -p 再选择该根下的库。
+    let root = hermes_normalized_root(root);
     let expected = match profile {
         Some(profile) if is_safe_profile_name(profile) => {
             root.join("profiles").join(profile).join("state.db")
@@ -735,7 +835,7 @@ pub(crate) fn hermes_database_matches_root(
         Some(_) => return false,
         None => root.join("state.db"),
     };
-    root.is_absolute() && database == expected
+    is_safe_absolute_path(root) && database == expected
 }
 
 fn hermes_resume_command_in_root(summary: &Value, id: &str, root: &Path) -> Result<String, String> {
@@ -744,11 +844,42 @@ fn hermes_resume_command_in_root(summary: &Value, id: &str, root: &Path) -> Resu
     if !hermes_database_matches_root(database, profile, root) {
         return Err("Hermes 数据目录或 profile 已变更，请重新扫描后再恢复".to_string());
     }
-    // 裸 hermes 会读取 sticky active_profile；主库也必须显式选择 default。
-    Ok(format!(
-        "hermes -p {} --resume {id}",
-        profile.unwrap_or("default")
-    ))
+    let normalized_root = hermes_normalized_root(root);
+    let profile_arg = profile.unwrap_or("default");
+    #[cfg(unix)]
+    {
+        // 已有终端进程不保证继承 GUI 的 HERMES_HOME，像 Copilot 一样显式绑定根与 profile。
+        ResumeSpec::new("hermes")
+            .with_env(
+                "HERMES_HOME",
+                normalized_root.to_string_lossy().into_owned(),
+            )
+            .arg("-p")
+            .safe_id(profile_arg)
+            .arg("--resume")
+            .safe_id(id)
+            .format_command()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Windows 终端无法安全注入自定义 HERMES_HOME，仅在平台默认目录且路径安全时开放。
+        let platform_default = dirs::data_local_dir()
+            .map(|dir| dir.join("hermes"))
+            .or_else(|| dirs::home_dir().map(|home| home.join(".hermes")));
+        if platform_default.as_deref() != Some(normalized_root)
+            || !is_safe_windows_cmd_path(normalized_root)
+        {
+            return Err(
+                "Windows 终端暂不支持自定义 Hermes 数据根，请复制会话 ID 后手动恢复".to_string(),
+            );
+        }
+        ResumeSpec::new("hermes")
+            .arg("-p")
+            .safe_id(profile_arg)
+            .arg("--resume")
+            .safe_id(id)
+            .format_command()
+    }
 }
 
 /// `--config-dir` 的路径按目标 shell 转义：Windows 终端统一走 `cmd /k`（双引号），
@@ -1120,24 +1251,53 @@ mod tests {
 
     #[test]
     fn hermes恢复命令携带命名profile且校验安全字符() {
-        let root = std::env::temp_dir().join("hermes-fixture");
-        let profile = json!({"source_kind":"hermes","id":"abc","profile":"coder","file_path":root.join("profiles/coder/state.db"),"resume_supported":true});
-        assert_eq!(
-            hermes_resume_command_in_root(&profile, "abc", &root).unwrap(),
-            "hermes -p coder --resume abc"
-        );
-        let main_db = json!({"source_kind":"hermes","id":"abc","file_path":root.join("state.db"),"resume_supported":true});
-        assert_eq!(
-            hermes_resume_command_in_root(&main_db, "abc", &root).unwrap(),
-            "hermes -p default --resume abc"
-        );
-        // 原 summary 即使仍有 true，环境已换时也决不能恢复另一套库。
-        assert!(hermes_resume_command_in_root(&profile, "abc", &root.join("other")).is_err());
-        assert!(hermes_resume_command_in_root(&main_db, "abc", &root.join("other")).is_err());
-        assert_eq!(
-            hermes_resume_command_in_root(&profile, "abc", &root.join("profiles/coder")).unwrap(),
-            "hermes -p coder --resume abc"
-        );
+        let root_a = std::env::temp_dir().join("hermes-fixture-a");
+        let root_b = std::env::temp_dir().join("hermes-fixture-b");
+        let profile_a = json!({"source_kind":"hermes","id":"abc","profile":"coder","file_path":root_a.join("profiles/coder/state.db"),"resume_supported":true});
+        let profile_b = json!({"source_kind":"hermes","id":"abc","profile":"coder","file_path":root_b.join("profiles/coder/state.db"),"resume_supported":true});
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                hermes_resume_command_in_root(&profile_a, "abc", &root_a).unwrap(),
+                format!(
+                    "env HERMES_HOME={} hermes -p coder --resume abc",
+                    shell_quote(&root_a.to_string_lossy())
+                )
+            );
+            // 多个根下存在同名 profile 时，命令显式绑定各自的 HERMES_HOME，避免误恢复到另一根。
+            assert_eq!(
+                hermes_resume_command_in_root(&profile_b, "abc", &root_b).unwrap(),
+                format!(
+                    "env HERMES_HOME={} hermes -p coder --resume abc",
+                    shell_quote(&root_b.to_string_lossy())
+                )
+            );
+            let main_db = json!({"source_kind":"hermes","id":"abc","file_path":root_a.join("state.db"),"resume_supported":true});
+            assert_eq!(
+                hermes_resume_command_in_root(&main_db, "abc", &root_a).unwrap(),
+                format!(
+                    "env HERMES_HOME={} hermes -p default --resume abc",
+                    shell_quote(&root_a.to_string_lossy())
+                )
+            );
+            assert_eq!(
+                hermes_resume_command_in_root(&profile_a, "abc", &root_a.join("profiles/coder"))
+                    .unwrap(),
+                format!(
+                    "env HERMES_HOME={} hermes -p coder --resume abc",
+                    shell_quote(&root_a.to_string_lossy())
+                )
+            );
+            // 原 summary 即使仍有 true，环境已换时也决不能恢复另一套库。
+            assert!(hermes_resume_command_in_root(&profile_a, "abc", &root_b).is_err());
+            assert!(hermes_resume_command_in_root(&main_db, "abc", &root_b).is_err());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // Windows 自定义根保守禁用。
+            assert!(hermes_resume_command_in_root(&profile_a, "abc", &root_a).is_err());
+            assert!(hermes_resume_command_in_root(&profile_b, "abc", &root_b).is_err());
+        }
         for profile_name in ["-p", "a;b", "a/b", "中文", "Coder", "default", "coder.work"] {
             assert!(
                 !is_safe_profile_name(profile_name),
@@ -1308,28 +1468,100 @@ mod tests {
             Some("env KILO_DB='/fixtures/custom/kilo-alt.db' kilo --session ses_1")
         );
         // 非法文件扩展名或相对路径拒绝。
-        assert!(kilo_resume_command_with_default(Path::new("/tmp/kilo.txt"), "ses_1", None).is_none());
+        assert!(
+            kilo_resume_command_with_default(Path::new("/tmp/kilo.txt"), "ses_1", None).is_none()
+        );
         assert!(kilo_resume_command_with_default(Path::new("kilo.db"), "ses_1", None).is_none());
         let summary = json!({"source_kind":"kilo","id":"ses_1","file_path":custom_db,"resume_supported":true});
         assert!(kilo_resume_from_summary(&summary, "ses_1", &|_| false).is_err());
     }
 
     #[test]
-    fn omp_claude_antigravity_deepseek_按来源根目录与版本构造恢复命令() {
-        // OMP: 默认根仅传 --resume，自定义根附加 --session-dir。
+    fn omp_pi_qoder_claude_antigravity_deepseek_按来源根目录与安全边界构造恢复命令() {
+        // Pi: 默认根传 ID，自定义根传已验证的绝对文件路径，避免同 ID 冲突。
+        let pi_default = Path::new("/fixtures/home/.pi/agent/sessions");
+        let pi_in_default =
+            json!({"source_kind":"pi","id":"p1","file_path":pi_default.join("demo/p1.jsonl")});
+        assert_eq!(
+            pi_resume_command(&pi_in_default, "p1", Some(pi_default)).unwrap(),
+            "pi --session p1"
+        );
+        let pi_custom =
+            json!({"source_kind":"pi","id":"p1","file_path":"/fixtures/custom pi/demo/p1.jsonl"});
+        assert_eq!(
+            pi_resume_command(&pi_custom, "p1", Some(pi_default)).unwrap(),
+            format!(
+                "pi --session {}",
+                quote_terminal_path(Path::new("/fixtures/custom pi/demo/p1.jsonl"))
+            )
+        );
+
+        // OMP: 默认根传 --resume；自定义目录无 profile 证据时保守拒绝，有明确 profile 时显式传参。
         let omp_default = Path::new("/fixtures/home/.omp/agent/sessions");
-        let omp_in_default = json!({"source_kind":"omp","id":"s1","file_path":omp_default.join("proj/s1.jsonl")});
+        let omp_in_default =
+            json!({"source_kind":"omp","id":"s1","file_path":omp_default.join("proj/s1.jsonl")});
         assert_eq!(
             omp_resume_command(&omp_in_default, "s1", Some(omp_default)).unwrap(),
             "omp --resume s1"
         );
-        let omp_custom = json!({"source_kind":"omp","id":"s1","file_path":"/fixtures/custom-omp/proj/s1.jsonl"});
+        let omp_custom_no_profile =
+            json!({"source_kind":"omp","id":"s1","file_path":"/fixtures/custom-omp/proj/s1.jsonl"});
+        assert!(omp_resume_command(&omp_custom_no_profile, "s1", Some(omp_default)).is_err());
+        let omp_custom_with_profile = json!({"source_kind":"omp","id":"s1","profile":"work","file_path":"/fixtures/custom-omp/proj/s1.jsonl"});
         assert_eq!(
-            omp_resume_command(&omp_custom, "s1", Some(omp_default)).unwrap(),
+            omp_resume_command(&omp_custom_with_profile, "s1", Some(omp_default)).unwrap(),
             format!(
-                "omp --session-dir {} --resume s1",
+                "omp --profile work --session-dir {} --resume s1",
                 quote_terminal_path(Path::new("/fixtures/custom-omp/proj"))
             )
+        );
+
+        // Qoder: 拒绝相对根；空格/引号安全转义；Windows 下拒绝含 % 或 ! 或引号的路径。
+        assert!(qoder_config_dir(Path::new("relative/projects/demo/s1.jsonl")).is_none());
+        assert!(
+            qoder_resume_command_for_platform(
+                "qoder",
+                "s1",
+                Path::new("relative/qoder"),
+                &|name| name == "qoder",
+                false
+            )
+            .is_err()
+        );
+        let qoder_spaced = Path::new("/fixtures/qoder dir 'quote'/root");
+        assert_eq!(
+            qoder_resume_command_for_platform(
+                "qoder",
+                "s1",
+                qoder_spaced,
+                &|name| name == "qoder",
+                false
+            )
+            .unwrap(),
+            format!(
+                "qoder --config-dir {} --resume s1",
+                quote_terminal_path(qoder_spaced)
+            )
+        );
+        assert!(
+            qoder_resume_command_for_platform(
+                "qoder",
+                "s1",
+                Path::new("/fixtures/%TEMP%/qoder"),
+                &|name| name == "qoder",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            qoder_resume_command_for_platform(
+                "qoder",
+                "s1",
+                Path::new("/fixtures/!BANG!/qoder"),
+                &|name| name == "qoder",
+                true
+            )
+            .is_err()
         );
 
         // Claude Code: 默认根传 UUID，自定义根传绝对转录路径。
@@ -1349,7 +1581,7 @@ mod tests {
         );
 
         // Antigravity: 推荐 --conversation，兼容旧版 --resume，拒绝桌面 Import。
-        let agy_cli = json!({"source_kind":"antigravity","id":"conv-1"});
+        let agy_cli = json!({"source_kind":"antigravity","id":"conv-1","antigravity_import":false,"resume_supported":true});
         assert_eq!(
             antigravity_resume_command(&agy_cli, "conv-1", &|| true).unwrap(),
             "agy --conversation conv-1"
@@ -1358,7 +1590,8 @@ mod tests {
             antigravity_resume_command(&agy_cli, "conv-1", &|| false).unwrap(),
             "agy --resume conv-1"
         );
-        let agy_import = json!({"source_kind":"antigravity","id":"conv-1","antigravity_import":true});
+        let agy_import =
+            json!({"source_kind":"antigravity","id":"conv-1","antigravity_import":true});
         assert!(antigravity_resume_command(&agy_import, "conv-1", &|| true).is_err());
         assert!(!session_resume_supported(&agy_import));
 
@@ -1370,7 +1603,8 @@ mod tests {
                 .as_deref(),
             Some("dsh tui --resume ses-1")
         );
-        let dsh_custom_file = Path::new("/fixtures/custom-dsh/sessions/--repo--/ses-1/session.v4.jsonl.zstd");
+        let dsh_custom_file =
+            Path::new("/fixtures/custom-dsh/sessions/--repo--/ses-1/session.v4.jsonl.zstd");
         #[cfg(unix)]
         assert_eq!(
             deepseek_resume_command_with_default(dsh_custom_file, "ses-1", Some(dsh_default))

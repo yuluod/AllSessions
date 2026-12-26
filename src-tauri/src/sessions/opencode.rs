@@ -262,13 +262,72 @@ fn visit_current_parts(
     } else {
         ""
     };
+    let has_session_part = connection
+        .query_row(
+            "select count(*) from sqlite_master where type = 'table' and name = 'session_part'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(error_text)?
+        == 1;
+    let has_seq = connection
+        .prepare("pragma table_info(session_message)")
+        .and_then(|mut stmt| {
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(names.iter().any(|name| name == "seq"))
+        })
+        .unwrap_or(true);
+    let order_by = if has_seq {
+        "m.session_id, m.seq, m.id"
+    } else {
+        "m.session_id, m.time_created, m.id"
+    };
+    if !has_session_part {
+        // Kilo v7.11.3 等版本只有 session_message，没有 session_part，消息片段直接内联在 m.data 中。
+        let mut statement = connection
+            .prepare(&format!(
+                "select m.id, m.session_id, m.type, m.time_created, m.data \
+                 from session_message m {filter} order by {order_by}"
+            ))
+            .map_err(|error| format!("无法读取 OpenCode v2 消息结构：{error}"))?;
+        let mut rows = match scope {
+            Some((session, Some(message))) => statement.query([session, message]),
+            Some((session, None)) => statement.query([session]),
+            None => statement.query([]),
+        }
+        .map_err(error_text)?;
+        while let Some(row) = rows.next().map_err(error_text)? {
+            crate::request_control::check()?;
+            let message_id = row.get::<_, String>(0).map_err(error_text)?;
+            let kind = row.get::<_, String>(2).map_err(error_text)?;
+            let mut data = parse_json(row.get(4).map_err(error_text)?, "消息", &message_id)?;
+            let fields = data
+                .as_object_mut()
+                .ok_or_else(|| format!("OpenCode 消息 {message_id} 的数据不是 JSON 对象"))?;
+            fields.insert("role".into(), json!(kind));
+            let message = MessageRow {
+                session_id: row.get(1).map_err(error_text)?,
+                time_created: row.get(3).map_err(error_text)?,
+                data,
+            };
+            visit_message_parts(
+                &message_id,
+                &message,
+                standalone_parts(&message.data).into_iter(),
+                &mut visitor,
+            )?;
+        }
+        return Ok(());
+    }
     let mut statement = connection
         .prepare(&format!(
             "select m.id, m.session_id, m.type, m.time_created, m.data,
                 p.ordinal, p.type, p.call_id, p.time_created, p.data
          from session_message m
          left join session_part p on p.message_id = m.id and p.session_id = m.session_id
-         {filter} order by m.session_id, m.seq, p.ordinal"
+         {filter} order by {order_by}, p.ordinal"
         ))
         .map_err(|error| format!("无法读取 OpenCode v2 消息结构：{error}"))?;
     let mut rows = match scope {
@@ -377,7 +436,16 @@ fn visit_message_parts(
 fn standalone_parts(data: &Value) -> Vec<Value> {
     match data["role"].as_str().unwrap_or_default() {
         "user" => {
-            let mut parts = vec![json!({ "type": "text", "text": data["text"] })];
+            let mut parts =
+                if let Some(content) = data["content"].as_array().filter(|a| !a.is_empty()) {
+                    content.clone()
+                } else {
+                    let text = data["text"]
+                        .as_str()
+                        .or_else(|| data["content"].as_str())
+                        .unwrap_or_default();
+                    vec![json!({ "type": "text", "text": text })]
+                };
             if let Some(files) = data["files"].as_array() {
                 parts.extend(files.iter().map(|file| json!({
                     "type": "file", "filename": file["filename"].as_str().or(file["name"].as_str()), "mime": file["mime"],
@@ -390,6 +458,19 @@ fn standalone_parts(data: &Value) -> Vec<Value> {
             .as_array()
             .filter(|parts| !parts.is_empty())
             .cloned()
+            .or_else(|| {
+                data["parts"]
+                    .as_array()
+                    .filter(|parts| !parts.is_empty())
+                    .cloned()
+            })
+            .or_else(|| {
+                data["text"]
+                    .as_str()
+                    .or_else(|| data["content"].as_str())
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| vec![json!({ "type": "text", "text": text })])
+            })
             .unwrap_or_else(|| vec![json!({ "type": "assistant" })]),
         "system" | "synthetic" | "skill" => {
             vec![json!({ "type": "text", "text": data["text"], "synthetic": true })]
@@ -443,21 +524,17 @@ fn layouts(connection: &Connection, source: &Source) -> Result<Vec<Layout>, Stri
     if tables.contains("session") && tables.contains("message") && tables.contains("part") {
         layouts.push(Layout::Legacy);
     }
-    if tables.contains("session_v2")
-        && tables.contains("session_message")
-        && tables.contains("session_part")
-    {
+    // OpenCode v2 带 session_v2 + session_message (+ 可选 session_part)；
+    // Kilo v7.11.3 官方表仅包含 session/session_v2 + session_message，不含 session_part。
+    if tables.contains("session_v2") && tables.contains("session_message") {
         layouts.push(Layout::Current);
-    } else if tables.contains("session")
-        && tables.contains("session_message")
-        && tables.contains("session_part")
-    {
+    } else if tables.contains("session") && tables.contains("session_message") {
         layouts.push(Layout::CurrentLegacySession);
     }
     // 安装后尚未使用的空库按来源暂无数据处理。
     if layouts.is_empty() && !tables.is_empty() {
         return Err(format!(
-            "{} 数据库缺少会话、消息或片段表（需要 session/message/part 或 session_v2/session_message/session_part），无法识别会话格式",
+            "{} 数据库缺少会话、消息或片段表（需要 session/message/part 或 session[_v2]/session_message），无法识别会话格式",
             source.display_name
         ));
     }
@@ -880,29 +957,30 @@ fn parse_source_uncached(source: &Source) -> Result<ParsedSource, String> {
             None,
             exclude_current_table,
             |message, part| {
-            if message.session_id != part.session_id {
-                return Ok(());
-            }
-            if let Some(accumulator) = accumulators.get_mut(&part.session_id)
-                && accumulator.layout == layout
-            {
-                // 摘要扫描已读取全部分片，顺便记录内容指纹，覆盖原地编辑和删除。
-                accumulator.content_hash.update(
-                    json!([
-                        message.time_created,
-                        message.data,
-                        part.id,
-                        part.message_id,
-                        part.time_created,
-                        part.data
-                    ])
-                    .to_string()
-                    .as_bytes(),
-                );
-                accept_part(&mut accumulator.state, &message, &part, layout);
-            }
-            Ok(())
-        })?;
+                if message.session_id != part.session_id {
+                    return Ok(());
+                }
+                if let Some(accumulator) = accumulators.get_mut(&part.session_id)
+                    && accumulator.layout == layout
+                {
+                    // 摘要扫描已读取全部分片，顺便记录内容指纹，覆盖原地编辑和删除。
+                    accumulator.content_hash.update(
+                        json!([
+                            message.time_created,
+                            message.data,
+                            part.id,
+                            part.message_id,
+                            part.time_created,
+                            part.data
+                        ])
+                        .to_string()
+                        .as_bytes(),
+                    );
+                    accept_part(&mut accumulator.state, &message, &part, layout);
+                }
+                Ok(())
+            },
+        )?;
     }
     let sessions = accumulators
         .into_values()
@@ -2087,5 +2165,143 @@ mod tests {
             .expect("缺表应报错");
         assert!(error.contains("Kilo"));
         assert!(error.contains("session_message"));
+    }
+
+    #[test]
+    fn kilo_v711_无_session_part_独立新库与混合库均可读且去重正确() {
+        // 1) 新版独立库：仅有 session + session_message（无 session_part、无 message/part）
+        let dir_new = tempdir().unwrap();
+        let db_new = dir_new.path().join("kilo.db");
+        let conn = Connection::open(&db_new).unwrap();
+        conn.execute_batch(
+            "create table session (id text primary key, parent_id text, directory text, title text, agent text, model text, time_created integer, time_updated integer);
+             create table session_message (id text primary key, session_id text, type text, seq integer, time_created integer, time_updated integer, data text);",
+        )
+        .unwrap();
+        conn.execute(
+            "insert into session values ('ses_v2_only', null, '/work/kilo', 'Kilo v7.11 独立新库', 'build', null, 1787184000000, 1787184005000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into session_message values ('m1', 'ses_v2_only', 'user', 1, 1787184001000, 1787184001000, ?1)",
+            [json!({"text":"排查无 session_part 的新库"}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into session_message values ('m2', 'ses_v2_only', 'assistant', 2, 1787184002000, 1787184003000, ?1)",
+            [json!({
+                "modelID": "claude-sonnet-4",
+                "content": [
+                    {"type": "reasoning", "text": "检查表结构"},
+                    {"type": "text", "text": "已直接从 session_message 读取"}
+                ],
+                "tokens": {"input": 80, "output": 30, "reasoning": 10, "cache": {"read": 5, "write": 0}}
+            })
+            .to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let src_new = Source {
+            kind: "kilo",
+            display_name: "Kilo",
+            root: db_new,
+            format: SourceFormat::Kilo,
+            archived: false,
+        };
+        let parsed_new = parse_source(&src_new, &IndexCache::disabled()).unwrap();
+        assert_eq!(parsed_new.sessions.len(), 1);
+        let s = &parsed_new.sessions[0];
+        assert_eq!(s.summary["id"], "ses_v2_only");
+        assert_eq!(s.summary["message_count"], 2);
+        assert_eq!(s.summary["input_tokens"], 80);
+        assert_eq!(s.summary["output_tokens"], 40);
+        assert!(s.search_text.contains("排查无 session_part 的新库"));
+        assert!(s.search_text.contains("已直接从 session_message 读取"));
+        let detail_new = parse_detail(&src_new, &s.detail_locator).unwrap();
+        assert_eq!(
+            detail_new["conversation_messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+
+        // 2) 混合库：session + message + part + session_message（无 session_part）
+        let dir_mix = tempdir().unwrap();
+        let db_mix = dir_mix.path().join("kilo.db");
+        let conn = Connection::open(&db_mix).unwrap();
+        conn.execute_batch(
+            "create table session (id text primary key, parent_id text, directory text, title text, agent text, model text, time_created integer, time_updated integer);
+             create table message (id text primary key, session_id text, time_created integer, data text);
+             create table part (id text primary key, message_id text, session_id text, time_created integer, data text);
+             create table session_message (id text primary key, session_id text, type text, seq integer, time_created integer, time_updated integer, data text);",
+        )
+        .unwrap();
+        // 同 ID 同时存在旧表与新表：新表优先，不读旧表镜像。
+        conn.execute(
+            "insert into session values ('ses_mix', null, '/work/kilo', '混合会话', 'build', null, 1787184000000, 1787184005000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into message values ('old_m', 'ses_mix', 1787184000000, ?1)",
+            [json!({"role":"user","time":{"created":1787184000000_i64}}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into part values ('old_p', 'old_m', 'ses_mix', 1787184000000, ?1)",
+            [json!({"type":"text","text":"旧表镜像内容"}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into session_message values ('new_m', 'ses_mix', 'user', 1, 1787184001000, 1787184001000, ?1)",
+            [json!({"text":"新版主记录内容"}).to_string()],
+        )
+        .unwrap();
+        // 仅存在于旧表的会话仍保留可读。
+        conn.execute(
+            "insert into session values ('ses_old', null, '/work/kilo', '纯旧会话', 'build', null, 1787183000000, 1787183005000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into message values ('old_m2', 'ses_old', 1787183000000, ?1)",
+            [json!({"role":"user","time":{"created":1787183000000_i64}}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into part values ('old_p2', 'old_m2', 'ses_old', 1787183000000, ?1)",
+            [json!({"type":"text","text":"仅旧表保留"}).to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let src_mix = Source {
+            kind: "kilo",
+            display_name: "Kilo",
+            root: db_mix,
+            format: SourceFormat::Kilo,
+            archived: false,
+        };
+        let parsed_mix = parse_source(&src_mix, &IndexCache::disabled()).unwrap();
+        assert_eq!(parsed_mix.sessions.len(), 2);
+        let mix = parsed_mix
+            .sessions
+            .iter()
+            .find(|item| item.summary["id"] == "ses_mix")
+            .unwrap();
+        assert_eq!(mix.summary["message_count"], 1);
+        assert!(mix.search_text.contains("新版主记录内容"));
+        assert!(!mix.search_text.contains("旧表镜像内容"));
+
+        let old = parsed_mix
+            .sessions
+            .iter()
+            .find(|item| item.summary["id"] == "ses_old")
+            .unwrap();
+        assert_eq!(old.summary["message_count"], 1);
+        assert!(old.search_text.contains("仅旧表保留"));
     }
 }

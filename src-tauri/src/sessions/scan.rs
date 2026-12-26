@@ -1300,8 +1300,8 @@ impl SessionStore {
                             })
                             .collect()
                     }),
-                SourceFormat::Crush => crush::cached_source(source, &self.index_cache)
-                    .map(|sessions| {
+                SourceFormat::Crush => {
+                    crush::cached_source(source, &self.index_cache).map(|sessions| {
                         sessions
                             .into_iter()
                             .map(|session| {
@@ -1313,7 +1313,8 @@ impl SessionStore {
                                 )
                             })
                             .collect()
-                    }),
+                    })
+                }
                 SourceFormat::Antigravity => antigravity::cached_source(source, &self.index_cache)
                     .map(|parsed| {
                         parsed

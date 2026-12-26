@@ -152,13 +152,8 @@ fn load_sessions(connection: &Connection) -> Result<Vec<CrushSessionRow>, String
         .collect::<Result<_, _>>()
         .map_err(error_text)?;
 
-    let col = |name: &'static str| -> &'static str {
-        if columns.contains(name) {
-            name
-        } else {
-            "null"
-        }
-    };
+    let col =
+        |name: &'static str| -> &'static str { if columns.contains(name) { name } else { "null" } };
     let sql = format!(
         "select id, {}, {}, {}, {}, {}, {} from sessions order by {} desc, id",
         col("parent_session_id"),
@@ -182,7 +177,10 @@ fn load_sessions(connection: &Connection) -> Result<Vec<CrushSessionRow>, String
             .get::<_, Option<String>>(1)
             .unwrap_or(None)
             .filter(|v| !v.trim().is_empty());
-        let title = row.get::<_, Option<String>>(2).unwrap_or(None).unwrap_or_default();
+        let title = row
+            .get::<_, Option<String>>(2)
+            .unwrap_or(None)
+            .unwrap_or_default();
         let prompt_tokens = row
             .get::<_, Option<i64>>(3)
             .unwrap_or(None)
@@ -231,13 +229,8 @@ fn load_session_messages(
         .collect::<Result<_, _>>()
         .map_err(error_text)?;
 
-    let col = |name: &'static str| -> &'static str {
-        if columns.contains(name) {
-            name
-        } else {
-            "null"
-        }
-    };
+    let col =
+        |name: &'static str| -> &'static str { if columns.contains(name) { name } else { "null" } };
     let sql = format!(
         "select id, role, {}, {}, {}, {} from messages where session_id = ?1 order by {}, rowid",
         col("parts"),
@@ -264,7 +257,10 @@ fn load_session_messages(
             .get::<_, Option<String>>(1)
             .unwrap_or(None)
             .unwrap_or_else(|| "unknown".into());
-        let parts_text: String = row.get::<_, Option<String>>(2).unwrap_or(None).unwrap_or_default();
+        let parts_text: String = row
+            .get::<_, Option<String>>(2)
+            .unwrap_or(None)
+            .unwrap_or_default();
         if let Some(m) = row.get::<_, Option<String>>(3).unwrap_or(None)
             && !m.trim().is_empty()
         {
@@ -333,12 +329,18 @@ fn load_session_messages(
                     let input = data["input"]
                         .as_str()
                         .map(str::to_string)
-                        .unwrap_or_else(|| serde_json::to_string_pretty(&data["input"]).unwrap_or_default());
+                        .unwrap_or_else(|| {
+                            serde_json::to_string_pretty(&data["input"]).unwrap_or_default()
+                        });
                     let finished = data["finished"].as_bool();
-                    let status = if finished == Some(false) { "running" } else { "completed" };
+                    let status = if finished == Some(false) {
+                        "running"
+                    } else {
+                        "completed"
+                    };
                     let mut msg = message_value(
                         "tool",
-                        &format!("{name}\n{input}").trim().to_string(),
+                        format!("{name}\n{input}").trim(),
                         &ts,
                         "crush_part",
                         "tool_call",
@@ -357,14 +359,8 @@ fn load_session_messages(
                         .or_else(|| data["output"].as_str())
                         .unwrap_or_default();
                     let is_error = data["is_error"].as_bool() == Some(true);
-                    let mut msg = message_value(
-                        "tool",
-                        content,
-                        &ts,
-                        "crush_part",
-                        "tool_result",
-                        false,
-                    );
+                    let mut msg =
+                        message_value("tool", content, &ts, "crush_part", "tool_result", false);
                     if let Some(name) = data["name"].as_str() {
                         msg["tool_name"] = json!(name);
                     }
@@ -652,7 +648,11 @@ mod tests {
         fs::create_dir_all(&crush_dir).unwrap();
         // 放置配置脚本与密钥文件，验证不会被读取或执行。
         fs::write(project.join(".crushrc"), "exit 1").unwrap();
-        fs::write(crush_dir.join("crush.json"), r#"{"api_key":"secret-crush-key"}"#).unwrap();
+        fs::write(
+            crush_dir.join("crush.json"),
+            r#"{"api_key":"secret-crush-key"}"#,
+        )
+        .unwrap();
 
         let db_path = crush_dir.join("crush.db");
         let conn = Connection::open(&db_path).unwrap();

@@ -2105,7 +2105,8 @@ const DICT = {
     settingsSaveSources: "Save source settings",
     settingsSaving: "Saving...",
     settingsSaved: "Saved. Index and watchers refreshed",
-    settingsSavedWithBackup: "Saved. Previous broken config backed up to: {path}",
+    settingsSavedWithBackup:
+      "Saved. Previous broken config backed up to: {path}",
     settingsRestoreDefault: "Restore default",
     settingsAddRoot: "Add directory",
     settingsAddDatabase: "Add database",

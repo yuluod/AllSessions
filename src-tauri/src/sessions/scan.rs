@@ -17,8 +17,8 @@ use super::roots::{
 };
 use super::{
     DetailLocator, IndexScope, ScanDiagnostics, SessionStore, Source, SourceFormat, StoredSession,
-    antigravity, codex_history, copilot, cursor, devin, gemini, grok, hermes, jetbrains_air, kimi,
-    minimax_code, opencode, vscode_copilot,
+    antigravity, codex_history, copilot, cursor, devin, factory_droid, gemini, grok, hermes,
+    jetbrains_air, kimi, minimax_code, opencode, vscode_copilot,
 };
 
 mod cold;
@@ -446,6 +446,44 @@ impl SessionStore {
                 }
                 continue;
             }
+            if source.format == SourceFormat::FactoryDroid {
+                if !source.root.exists() {
+                    continue;
+                }
+                diagnostics.discover(&diagnostic_kind, &source.root);
+                active_paths.insert(path_identity(&source.root));
+                match factory_droid::parse_source(source, &self.index_cache) {
+                    Ok(parsed) => {
+                        for (id, error) in parsed.errors {
+                            diagnostics.record_session_error(
+                                &diagnostic_kind,
+                                &source.root,
+                                &id,
+                                &error,
+                            );
+                        }
+                        for session in parsed.sessions {
+                            let key = session.summary["_key"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
+                            next.entry(key).or_insert_with(|| {
+                                Arc::new(StoredSession {
+                                    search_text: session.search_text,
+                                    summary: session.summary,
+                                    source: source.clone(),
+                                    path: session.path,
+                                    detail_locator: Some(DetailLocator::FactoryDroid(
+                                        session.locator,
+                                    )),
+                                })
+                            });
+                        }
+                    }
+                    Err(error) => diagnostics.record_error(&diagnostic_kind, &source.root, &error),
+                }
+                continue;
+            }
             if matches!(source.format, SourceFormat::Antigravity) {
                 if !source.root.exists() {
                     continue;
@@ -681,6 +719,7 @@ impl SessionStore {
                     SourceFormat::Devin => Some(devin::cache_key(source)),
                     SourceFormat::Hermes => Some(hermes::cache_key(source)),
                     SourceFormat::MiniMaxCode => Some(source.root.clone()),
+                    SourceFormat::FactoryDroid => Some(source.root.clone()),
                     SourceFormat::Antigravity => Some(antigravity::cache_key(source)),
                     _ => None,
                 };
@@ -778,6 +817,8 @@ impl SessionStore {
             hermes::matches_path(&source.root, path)
         } else if matches!(source.format, SourceFormat::Antigravity) {
             antigravity::matches_path(&source.root, path)
+        } else if matches!(source.format, SourceFormat::FactoryDroid) {
+            factory_droid::matches_path(&source.root, path)
         } else if matches!(
             source.format,
             SourceFormat::OpenCode
@@ -806,6 +847,7 @@ impl SessionStore {
             | SourceFormat::Devin
             | SourceFormat::Hermes
             | SourceFormat::MiniMaxCode
+            | SourceFormat::FactoryDroid
             | SourceFormat::Antigravity => true,
             SourceFormat::Codex => {
                 let rollout = codex_rollout_name(path);
@@ -892,6 +934,7 @@ impl SessionStore {
                             | SourceFormat::Devin
                             | SourceFormat::Hermes
                             | SourceFormat::MiniMaxCode
+                            | SourceFormat::FactoryDroid
                             | SourceFormat::Antigravity
                             | SourceFormat::VsCodeCopilot
                     ) && path.starts_with(&source.root)
@@ -1251,6 +1294,20 @@ impl SessionStore {
                             })
                             .collect()
                     }),
+                SourceFormat::FactoryDroid => factory_droid::cached_source(source, &self.index_cache)
+                    .map(|sessions| {
+                        sessions
+                            .into_iter()
+                            .map(|session| {
+                                (
+                                    session.summary,
+                                    session.search_text,
+                                    session.path,
+                                    DetailLocator::FactoryDroid(session.locator),
+                                )
+                            })
+                            .collect()
+                    }),
                 SourceFormat::Antigravity => antigravity::cached_source(source, &self.index_cache)
                     .map(|parsed| {
                         parsed
@@ -1410,6 +1467,7 @@ impl SessionStore {
                 Some(DetailLocator::Devin(locator)) => Some(&locator.content_fingerprint),
                 Some(DetailLocator::Hermes(locator)) => Some(&locator.content_fingerprint),
                 Some(DetailLocator::MiniMaxCode(locator)) => Some(&locator.content_fingerprint),
+                Some(DetailLocator::FactoryDroid(locator)) => Some(&locator.content_fingerprint),
                 Some(DetailLocator::Antigravity(locator)) => Some(&locator.content_fingerprint),
                 _ => None,
             };
@@ -1541,6 +1599,9 @@ impl SessionStore {
                         }
                         Some(DetailLocator::MiniMaxCode(locator)) => {
                             minimax_code::visit_detail(&record.source, locator, visitor)
+                        }
+                        Some(DetailLocator::FactoryDroid(locator)) => {
+                            factory_droid::visit_detail(&record.source, locator, visitor)
                         }
                         Some(DetailLocator::Antigravity(locator)) => {
                             antigravity::visit_detail(&record.source, locator, visitor)

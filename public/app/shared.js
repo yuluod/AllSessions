@@ -457,6 +457,11 @@ export function resumeCommandForSession(summary) {
       return summary.resume_supported === true
         ? `devin --resume ${sessionId}`
         : null;
+    case "factory_droid":
+      return summary.resume_supported === true &&
+        typeof summary.resume_command === "string"
+        ? summary.resume_command
+        : null;
     case "copilot":
       // 后端从所选记录推导真实 Home；不为旧缓存或不可恢复目录猜测命令。
       return summary.resume_supported === true &&

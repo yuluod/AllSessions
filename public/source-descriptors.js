@@ -145,6 +145,14 @@ export const SOURCE_DESCRIPTORS = [
     colorToken: "--text",
   },
   {
+    key: "factory_droid",
+    agent: "factory_droid",
+    label: "Factory Droid",
+    railAgent: "factory_droid",
+    kinds: ["factory_droid"],
+    colorToken: "--text",
+  },
+  {
     key: "vscode_copilot",
     agent: "copilot",
     label: "VS Code Copilot Chat",

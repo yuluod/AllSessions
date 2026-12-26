@@ -442,6 +442,11 @@ export function resumeCommandForSession(summary) {
         : `omp --resume ${sessionId}`;
     case "kimi":
       return `kimi --resume ${sessionId}`;
+    case "kiro":
+      return summary.resume_supported === true &&
+        typeof summary.resume_command === "string"
+        ? summary.resume_command
+        : null;
     case "minimax_code":
       return `mcode --session ${sessionId}`;
     case "opencode":

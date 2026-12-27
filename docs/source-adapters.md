@@ -13,6 +13,7 @@ AllSessions 按来源声明发现本地记录。若上游格式没有公开契�
 - [Grok Build](./sources/grok-build.md)
 - [Kimi Code CLI](./sources/kimi-code-cli.md)
 - [MiniMax Code](./sources/minimax-code.md)
+- [Kiro CLI / IDE](./sources/kiro.md)
 - [OpenCode](./sources/opencode.md)
 - [Kilo](./sources/kilo.md)
 - [ZCode](./sources/zcode.md)

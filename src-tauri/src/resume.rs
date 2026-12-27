@@ -1239,10 +1239,7 @@ mod tests {
             None
         );
         // 非标准布局（无 projects 层级）不猜测数据根。
-        assert_eq!(
-            qoder_config_dir(&fixture_path("other/same.jsonl")),
-            None
-        );
+        assert_eq!(qoder_config_dir(&fixture_path("other/same.jsonl")), None);
         assert_eq!(qoder_config_dir(Path::new("")), None);
     }
 
@@ -1510,7 +1507,9 @@ mod tests {
         #[cfg(target_os = "windows")]
         assert!(kilo_resume_command_with_default(&custom_db, "ses_1", Some(&default_db)).is_none());
         // 非法文件扩展名或相对路径拒绝（错误扩展名也使用绝对路径）。
-        assert!(kilo_resume_command_with_default(&fixture_path("kilo.txt"), "ses_1", None).is_none());
+        assert!(
+            kilo_resume_command_with_default(&fixture_path("kilo.txt"), "ses_1", None).is_none()
+        );
         assert!(kilo_resume_command_with_default(Path::new("kilo.db"), "ses_1", None).is_none());
         let summary = json!({"source_kind":"kilo","id":"ses_1","file_path":custom_db,"resume_supported":true});
         assert!(kilo_resume_from_summary(&summary, "ses_1", &|_| false).is_err());
@@ -1545,7 +1544,8 @@ mod tests {
         let omp_custom_no_profile =
             json!({"source_kind":"omp","id":"s1","file_path":omp_custom_path});
         assert!(omp_resume_command(&omp_custom_no_profile, "s1", Some(&omp_default)).is_err());
-        let omp_custom_with_profile = json!({"source_kind":"omp","id":"s1","profile":"work","file_path":omp_custom_path});
+        let omp_custom_with_profile =
+            json!({"source_kind":"omp","id":"s1","profile":"work","file_path":omp_custom_path});
         assert_eq!(
             omp_resume_command(&omp_custom_with_profile, "s1", Some(&omp_default)).unwrap(),
             format!(
@@ -1615,10 +1615,14 @@ mod tests {
             "claude --resume uuid-1"
         );
         let claude_custom_path = fixture_path("alt-claude/demo/uuid-1.jsonl");
-        let claude_custom = json!({"source_kind":"claude_code","id":"uuid-1","file_path":claude_custom_path});
+        let claude_custom =
+            json!({"source_kind":"claude_code","id":"uuid-1","file_path":claude_custom_path});
         assert_eq!(
             claude_resume_command(&claude_custom, "uuid-1", Some(&claude_default)).unwrap(),
-            format!("claude --resume {}", quote_terminal_path(&claude_custom_path))
+            format!(
+                "claude --resume {}",
+                quote_terminal_path(&claude_custom_path)
+            )
         );
 
         // Antigravity: 推荐 --conversation，兼容旧版 --resume，拒绝桌面 Import。
@@ -1644,7 +1648,8 @@ mod tests {
                 .as_deref(),
             Some("dsh tui --resume ses-1")
         );
-        let dsh_custom_file = fixture_path("custom-dsh/sessions/--repo--/ses-1/session.v4.jsonl.zstd");
+        let dsh_custom_file =
+            fixture_path("custom-dsh/sessions/--repo--/ses-1/session.v4.jsonl.zstd");
         #[cfg(unix)]
         assert_eq!(
             deepseek_resume_command_with_default(&dsh_custom_file, "ses-1", Some(&dsh_default))

@@ -12,6 +12,7 @@ mod antigravity;
 mod attachment;
 mod claude_cowork;
 mod claude_legacy;
+mod cline;
 mod codex_history;
 mod copilot;
 mod cursor;
@@ -131,6 +132,7 @@ pub(crate) enum SourceFormat {
     Copilot,
     Hermes,
     MiniMaxCode,
+    Cline,
     VsCodeCopilot,
     DeepSeek,
     /// JetBrains Air（IDE 内 ACP 线程）；事件日志回放，只读。
@@ -153,6 +155,7 @@ pub(crate) enum DetailLocator {
     Devin(devin::DetailLocator),
     Hermes(hermes::DetailLocator),
     MiniMaxCode(minimax_code::DetailLocator),
+    Cline(cline::DetailLocator),
     Antigravity(antigravity::DetailLocator),
 }
 
@@ -369,6 +372,7 @@ impl SessionStore {
             "copilot",
             "hermes",
             "minimax_code",
+            "cline",
             "vscode_copilot",
             "deepseek",
             "jetbrains_air",
@@ -419,6 +423,7 @@ impl SessionStore {
             ("copilot", lists.copilot.as_slice()),
             ("hermes", lists.hermes.as_slice()),
             ("minimax_code", lists.minimax_code.as_slice()),
+            ("cline", lists.cline.as_slice()),
             ("vscode_copilot", lists.vscode_copilot.as_slice()),
             ("deepseek", lists.deepseek.as_slice()),
             ("jetbrains_air", lists.jetbrains_air.as_slice()),

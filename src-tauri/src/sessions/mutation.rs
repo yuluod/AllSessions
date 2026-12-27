@@ -64,6 +64,7 @@ impl SessionStore {
                 | DetailLocator::Devin(_)
                 | DetailLocator::Hermes(_)
                 | DetailLocator::MiniMaxCode(_)
+                | DetailLocator::Cline(_)
                 | DetailLocator::Antigravity(_) => return Err(read_only_source_error()),
             }
         } else {
@@ -120,6 +121,7 @@ impl SessionStore {
                 | DetailLocator::Devin(_)
                 | DetailLocator::Hermes(_)
                 | DetailLocator::MiniMaxCode(_)
+                | DetailLocator::Cline(_)
                 | DetailLocator::Antigravity(_) => return Err(read_only_source_error()),
             }
         } else {
@@ -196,6 +198,7 @@ impl SessionStore {
                 | SourceFormat::Copilot
                 | SourceFormat::Hermes
                 | SourceFormat::MiniMaxCode
+                | SourceFormat::Cline
                 | SourceFormat::VsCodeCopilot
                 | SourceFormat::DeepSeek
                 | SourceFormat::JetBrainsAir
@@ -253,6 +256,7 @@ impl SessionStore {
                 | DetailLocator::Devin(_)
                 | DetailLocator::Hermes(_)
                 | DetailLocator::MiniMaxCode(_)
+                | DetailLocator::Cline(_)
                 | DetailLocator::Antigravity(_) => return Err(read_only_source_error()),
             }
         } else {
@@ -288,6 +292,7 @@ impl SessionStore {
                 | DetailLocator::Devin(_)
                 | DetailLocator::Hermes(_)
                 | DetailLocator::MiniMaxCode(_)
+                | DetailLocator::Cline(_)
                 | DetailLocator::Antigravity(_) => return Err(read_only_source_error()),
             }
         } else if record.path.extension().and_then(|value| value.to_str()) == Some("json") {

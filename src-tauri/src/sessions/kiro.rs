@@ -1049,7 +1049,10 @@ fn load_export_zip(path: &Path) -> Result<Vec<DiscoveredSession>, String> {
                     continue;
                 }
                 let record: Value = serde_json::from_str(line).map_err(|error| {
-                    format!("Kiro IDE ZIP 条目 {message_name} 第 {} 行无效：{error}", index + 1)
+                    format!(
+                        "Kiro IDE ZIP 条目 {message_name} 第 {} 行无效：{error}",
+                        index + 1
+                    )
                 })?;
                 if !record.is_object() {
                     return Err(format!(
@@ -1059,9 +1062,9 @@ fn load_export_zip(path: &Path) -> Result<Vec<DiscoveredSession>, String> {
                 }
                 records.push(record);
             }
-            let metadata = payload.as_object_mut().ok_or_else(|| {
-                format!("Kiro IDE ZIP 条目 {entry_name} 不是元数据对象")
-            })?;
+            let metadata = payload
+                .as_object_mut()
+                .ok_or_else(|| format!("Kiro IDE ZIP 条目 {entry_name} 不是元数据对象"))?;
             // 正文以同目录 JSONL 为准，不把元数据中的历史或分支当成正文。
             for key in ["history", "branches", "conversation"] {
                 metadata.remove(key);
@@ -1307,16 +1310,25 @@ mod tests {
         let parsed = parse_source(&source, &IndexCache::disabled()).unwrap();
         assert!(parsed.errors.is_empty());
         assert_eq!(parsed.sessions.len(), 3);
-        let first = parsed.sessions.iter().find(|s| s.summary["id"] == "chat-a").unwrap();
+        let first = parsed
+            .sessions
+            .iter()
+            .find(|s| s.summary["id"] == "chat-a")
+            .unwrap();
         assert_eq!(first.summary["kiro_variant"], "ide_zip");
         assert_eq!(first.summary["resume_supported"], false);
         assert!(first.search_text.contains("first answer"));
         assert!(!first.search_text.contains("second question"));
         assert!(!first.search_text.contains("separate execution"));
-        let second = parsed.sessions.iter().find(|s| s.summary["id"] == "chat-b").unwrap();
+        let second = parsed
+            .sessions
+            .iter()
+            .find(|s| s.summary["id"] == "chat-b")
+            .unwrap();
         assert!(second.search_text.contains("second question"));
         let mut exported = Vec::new();
-        let detail = visit_detail(&source, &first.locator, &mut |m| exported.push(m.clone())).unwrap();
+        let detail =
+            visit_detail(&source, &first.locator, &mut |m| exported.push(m.clone())).unwrap();
         assert_eq!(detail["conversation_messages"].as_array().unwrap().len(), 2);
         assert_eq!(exported[1]["text"], "first answer");
     }
@@ -1326,12 +1338,21 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("ide.zip");
         fs::write(&path, build_stored_zip(&[("chat/messages.jsonl", b"{}")])).unwrap();
-        assert!(load_export_zip(&path).err().unwrap().contains("缺少配对元数据"));
-        fs::write(&path, build_stored_zip(&[
-            ("chat/session.json", b"{}"),
-            ("chat/messages.jsonl", b"{}"),
-            ("chat/messages.jsonl", b"{}"),
-        ])).unwrap();
+        assert!(
+            load_export_zip(&path)
+                .err()
+                .unwrap()
+                .contains("缺少配对元数据")
+        );
+        fs::write(
+            &path,
+            build_stored_zip(&[
+                ("chat/session.json", b"{}"),
+                ("chat/messages.jsonl", b"{}"),
+                ("chat/messages.jsonl", b"{}"),
+            ]),
+        )
+        .unwrap();
         assert!(load_export_zip(&path).err().unwrap().contains("重复条目"));
     }
 

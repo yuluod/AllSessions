@@ -1111,6 +1111,16 @@ fn command_exists(name: &str) -> bool {
 mod tests {
     use super::*;
 
+    // 构造跨平台的合成绝对路径；Windows 的 /fixtures 没有盘符，
+    // Path::is_absolute() 会正确拒绝它。这里只测试路径，不访问磁盘。
+    fn fixture_path(relative: &str) -> PathBuf {
+        #[cfg(target_os = "windows")]
+        let root = PathBuf::from(r"C:\fixtures");
+        #[cfg(unix)]
+        let root = PathBuf::from("/fixtures");
+        relative.split('/').fold(root, |path, part| path.join(part))
+    }
+
     #[test]
     fn 各来源的恢复命令与前端一致() {
         for (kind, id, template) in [
@@ -1141,7 +1151,7 @@ mod tests {
 
     #[test]
     fn qoder数据根从会话文件路径推导() {
-        let custom = Path::new("/fixtures/qoder-root");
+        let custom = fixture_path("qoder-root");
         assert_eq!(
             qoder_config_dir(&custom.join("projects/demo/same.jsonl")),
             Some(custom.to_path_buf())
@@ -1156,7 +1166,7 @@ mod tests {
         );
         // 非标准布局（无 projects 层级）不猜测数据根。
         assert_eq!(
-            qoder_config_dir(Path::new("/fixtures/other/same.jsonl")),
+            qoder_config_dir(&fixture_path("other/same.jsonl")),
             None
         );
         assert_eq!(qoder_config_dir(Path::new("")), None);
@@ -1412,21 +1422,21 @@ mod tests {
 
     #[test]
     fn kilo_恢复命令按数据库路径对齐并校验安装() {
-        let default_db = Path::new("/fixtures/default/kilo.db");
+        let default_db = fixture_path("default/kilo.db");
         assert_eq!(
-            kilo_resume_command_with_default(default_db, "ses_1", Some(default_db)).as_deref(),
+            kilo_resume_command_with_default(&default_db, "ses_1", Some(&default_db)).as_deref(),
             Some("kilo --session ses_1")
         );
-        let custom_db = Path::new("/fixtures/custom/kilo-alt.db");
+        let custom_db = fixture_path("custom/kilo-alt.db");
         #[cfg(unix)]
         assert_eq!(
-            kilo_resume_command_with_default(custom_db, "ses_1", Some(default_db)).as_deref(),
+            kilo_resume_command_with_default(&custom_db, "ses_1", Some(&default_db)).as_deref(),
             Some("env KILO_DB='/fixtures/custom/kilo-alt.db' kilo --session ses_1")
         );
-        // 非法文件扩展名或相对路径拒绝。
-        assert!(
-            kilo_resume_command_with_default(Path::new("/tmp/kilo.txt"), "ses_1", None).is_none()
-        );
+        #[cfg(target_os = "windows")]
+        assert!(kilo_resume_command_with_default(&custom_db, "ses_1", Some(&default_db)).is_none());
+        // 非法文件扩展名或相对路径拒绝（错误扩展名也使用绝对路径）。
+        assert!(kilo_resume_command_with_default(&fixture_path("kilo.txt"), "ses_1", None).is_none());
         assert!(kilo_resume_command_with_default(Path::new("kilo.db"), "ses_1", None).is_none());
         let summary = json!({"source_kind":"kilo","id":"ses_1","file_path":custom_db,"resume_supported":true});
         assert!(kilo_resume_from_summary(&summary, "ses_1", &|_| false).is_err());
@@ -1435,40 +1445,38 @@ mod tests {
     #[test]
     fn omp_pi_qoder_claude_antigravity_deepseek_按来源根目录与安全边界构造恢复命令() {
         // Pi: 默认根传 ID，自定义根传已验证的绝对文件路径，避免同 ID 冲突。
-        let pi_default = Path::new("/fixtures/home/.pi/agent/sessions");
+        let pi_default = fixture_path("home/.pi/agent/sessions");
         let pi_in_default =
             json!({"source_kind":"pi","id":"p1","file_path":pi_default.join("demo/p1.jsonl")});
         assert_eq!(
-            pi_resume_command(&pi_in_default, "p1", Some(pi_default)).unwrap(),
+            pi_resume_command(&pi_in_default, "p1", Some(&pi_default)).unwrap(),
             "pi --session p1"
         );
-        let pi_custom =
-            json!({"source_kind":"pi","id":"p1","file_path":"/fixtures/custom pi/demo/p1.jsonl"});
+        let pi_custom_path = fixture_path("custom pi/demo/p1.jsonl");
+        let pi_custom = json!({"source_kind":"pi","id":"p1","file_path":pi_custom_path});
         assert_eq!(
-            pi_resume_command(&pi_custom, "p1", Some(pi_default)).unwrap(),
-            format!(
-                "pi --session {}",
-                quote_terminal_path(Path::new("/fixtures/custom pi/demo/p1.jsonl"))
-            )
+            pi_resume_command(&pi_custom, "p1", Some(&pi_default)).unwrap(),
+            format!("pi --session {}", quote_terminal_path(&pi_custom_path))
         );
 
         // OMP: 默认根传 --resume；自定义目录无 profile 证据时保守拒绝，有明确 profile 时显式传参。
-        let omp_default = Path::new("/fixtures/home/.omp/agent/sessions");
+        let omp_default = fixture_path("home/.omp/agent/sessions");
         let omp_in_default =
             json!({"source_kind":"omp","id":"s1","file_path":omp_default.join("proj/s1.jsonl")});
         assert_eq!(
-            omp_resume_command(&omp_in_default, "s1", Some(omp_default)).unwrap(),
+            omp_resume_command(&omp_in_default, "s1", Some(&omp_default)).unwrap(),
             "omp --resume s1"
         );
+        let omp_custom_path = fixture_path("custom-omp/proj/s1.jsonl");
         let omp_custom_no_profile =
-            json!({"source_kind":"omp","id":"s1","file_path":"/fixtures/custom-omp/proj/s1.jsonl"});
-        assert!(omp_resume_command(&omp_custom_no_profile, "s1", Some(omp_default)).is_err());
-        let omp_custom_with_profile = json!({"source_kind":"omp","id":"s1","profile":"work","file_path":"/fixtures/custom-omp/proj/s1.jsonl"});
+            json!({"source_kind":"omp","id":"s1","file_path":omp_custom_path});
+        assert!(omp_resume_command(&omp_custom_no_profile, "s1", Some(&omp_default)).is_err());
+        let omp_custom_with_profile = json!({"source_kind":"omp","id":"s1","profile":"work","file_path":omp_custom_path});
         assert_eq!(
-            omp_resume_command(&omp_custom_with_profile, "s1", Some(omp_default)).unwrap(),
+            omp_resume_command(&omp_custom_with_profile, "s1", Some(&omp_default)).unwrap(),
             format!(
                 "omp --profile work --session-dir {} --resume s1",
-                quote_terminal_path(Path::new("/fixtures/custom-omp/proj"))
+                quote_terminal_path(omp_custom_path.parent().unwrap())
             )
         );
 
@@ -1484,56 +1492,59 @@ mod tests {
             )
             .is_err()
         );
-        let qoder_spaced = Path::new("/fixtures/qoder dir 'quote'/root");
+        let qoder_spaced = fixture_path("qoder dir 'quote'/root");
         assert_eq!(
             qoder_resume_command_for_platform(
                 "qoder",
                 "s1",
-                qoder_spaced,
+                &qoder_spaced,
                 &|name| name == "qoder",
                 false
             )
             .unwrap(),
             format!(
                 "qoder --config-dir {} --resume s1",
-                quote_terminal_path(qoder_spaced)
+                quote_terminal_path(&qoder_spaced)
             )
         );
+        // Windows 的空格及单引号允许通过；危险字符的用例必须先通过绝对路径校验，
+        // 避免由前置校验拒绝而误判 cmd 安全分支已经覆盖。
         assert!(
             qoder_resume_command_for_platform(
                 "qoder",
                 "s1",
-                Path::new("/fixtures/%TEMP%/qoder"),
+                &qoder_spaced,
                 &|name| name == "qoder",
                 true
             )
-            .is_err()
+            .is_ok()
         );
-        assert!(
-            qoder_resume_command_for_platform(
+        for relative in ["%TEMP%/qoder", "!BANG!/qoder", "bad\"quote/qoder"] {
+            let unsafe_path = fixture_path(relative);
+            assert!(is_safe_absolute_path(&unsafe_path));
+            let error = qoder_resume_command_for_platform(
                 "qoder",
                 "s1",
-                Path::new("/fixtures/!BANG!/qoder"),
+                &unsafe_path,
                 &|name| name == "qoder",
-                true
+                true,
             )
-            .is_err()
-        );
+            .unwrap_err();
+            assert!(error.contains("Windows cmd"), "{error}");
+        }
 
         // Claude Code: 默认根传 UUID，自定义根传绝对转录路径。
-        let claude_default = Path::new("/fixtures/home/.claude/projects");
+        let claude_default = fixture_path("home/.claude/projects");
         let claude_in_default = json!({"source_kind":"claude_code","id":"uuid-1","file_path":claude_default.join("demo/uuid-1.jsonl")});
         assert_eq!(
-            claude_resume_command(&claude_in_default, "uuid-1", Some(claude_default)).unwrap(),
+            claude_resume_command(&claude_in_default, "uuid-1", Some(&claude_default)).unwrap(),
             "claude --resume uuid-1"
         );
-        let claude_custom = json!({"source_kind":"claude_code","id":"uuid-1","file_path":"/fixtures/alt-claude/demo/uuid-1.jsonl"});
+        let claude_custom_path = fixture_path("alt-claude/demo/uuid-1.jsonl");
+        let claude_custom = json!({"source_kind":"claude_code","id":"uuid-1","file_path":claude_custom_path});
         assert_eq!(
-            claude_resume_command(&claude_custom, "uuid-1", Some(claude_default)).unwrap(),
-            format!(
-                "claude --resume {}",
-                quote_terminal_path(Path::new("/fixtures/alt-claude/demo/uuid-1.jsonl"))
-            )
+            claude_resume_command(&claude_custom, "uuid-1", Some(&claude_default)).unwrap(),
+            format!("claude --resume {}", quote_terminal_path(&claude_custom_path))
         );
 
         // Antigravity: 推荐 --conversation，兼容旧版 --resume，拒绝桌面 Import。
@@ -1552,20 +1563,24 @@ mod tests {
         assert!(!session_resume_supported(&agy_import));
 
         // DeepSeek: 按 sessions/<ws>/<id>/ 反推 DSH_HOME，未安装 dsh 明确报错。
-        let dsh_default = Path::new("/fixtures/home/.dsh");
+        let dsh_default = fixture_path("home/.dsh");
         let dsh_default_file = dsh_default.join("sessions/--repo--/ses-1/session.v4.jsonl.zstd");
         assert_eq!(
-            deepseek_resume_command_with_default(&dsh_default_file, "ses-1", Some(dsh_default))
+            deepseek_resume_command_with_default(&dsh_default_file, "ses-1", Some(&dsh_default))
                 .as_deref(),
             Some("dsh tui --resume ses-1")
         );
-        let dsh_custom_file =
-            Path::new("/fixtures/custom-dsh/sessions/--repo--/ses-1/session.v4.jsonl.zstd");
+        let dsh_custom_file = fixture_path("custom-dsh/sessions/--repo--/ses-1/session.v4.jsonl.zstd");
         #[cfg(unix)]
         assert_eq!(
-            deepseek_resume_command_with_default(dsh_custom_file, "ses-1", Some(dsh_default))
+            deepseek_resume_command_with_default(&dsh_custom_file, "ses-1", Some(&dsh_default))
                 .as_deref(),
             Some("env DSH_HOME='/fixtures/custom-dsh' dsh tui --resume ses-1")
+        );
+        #[cfg(target_os = "windows")]
+        assert!(
+            deepseek_resume_command_with_default(&dsh_custom_file, "ses-1", Some(&dsh_default))
+                .is_none()
         );
         let dsh_summary = json!({"source_kind":"deepseek","id":"ses-1","file_path":dsh_custom_file,"resume_supported":true});
         assert!(deepseek_resume_from_summary(&dsh_summary, "ses-1", &|_| false).is_err());

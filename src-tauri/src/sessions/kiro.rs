@@ -214,6 +214,7 @@ fn source_stamp(root: &Path) -> Option<String> {
         return None;
     }
     let mut hasher = Sha256::new();
+    hasher.update(b"kiro-ide-export-v2");
     let mut found = false;
     for db in candidate_dbs(root) {
         if let Some(stamp) = sqlite_source_stamp(&db) {
@@ -959,8 +960,10 @@ fn read_safe_zip_json_entries(path: &Path) -> Result<Vec<(String, Vec<u8>)>, Str
         {
             return Err(format!("Kiro ZIP 包含不安全路径条目：{name}"));
         }
-        // 白名单：仅读取 .json 条目
-        if name.ends_with('/') || !name.ends_with(".json") {
+        // JSON 兼容已有导出；JSONL 只允许官方 IDE 主会话文件。
+        if name.ends_with('/')
+            || (!name.ends_with(".json") && ide_session_dir(&name, "messages.jsonl").is_none())
+        {
             continue;
         }
         if uncomp_size > MAX_ZIP_ENTRY_BYTES {
@@ -983,6 +986,9 @@ fn read_safe_zip_json_entries(path: &Path) -> Result<Vec<(String, Vec<u8>)>, Str
         if payload_end > data.len() {
             return Err(format!("Kiro ZIP 数据段越界：{name}"));
         }
+        if method == 0 && comp_size != uncomp_size {
+            return Err(format!("Kiro ZIP Stored 条目体积不一致：{name}"));
+        }
         if method != 0 {
             return Err(format!(
                 "Kiro ZIP 条目 {name} 使用了压缩方法 {method}，当前只读解析仅支持未压缩（Stored）条目"
@@ -993,8 +999,21 @@ fn read_safe_zip_json_entries(path: &Path) -> Result<Vec<(String, Vec<u8>)>, Str
     Ok(results)
 }
 
+// 官方 IDE 导出只接受同一会话目录中的 session.json / messages.jsonl。
+fn ide_session_dir<'a>(name: &'a str, file_name: &str) -> Option<&'a str> {
+    let (dir, file) = name.split_once('/')?;
+    (!dir.is_empty() && dir != "." && !dir.contains(':') && file == file_name).then_some(dir)
+}
+
 fn load_export_zip(path: &Path) -> Result<Vec<DiscoveredSession>, String> {
     let entries = read_safe_zip_json_entries(path)?;
+    let mut files = BTreeMap::new();
+    for (name, bytes) in entries {
+        if files.insert(name.clone(), bytes).is_some() {
+            return Err(format!("Kiro ZIP 包含重复条目：{name}"));
+        }
+    }
+    let entries = files;
     if entries.is_empty() {
         return Err(format!(
             "Kiro ZIP 中未包含受支持的 JSON 会话条目：{}",
@@ -1002,9 +1021,67 @@ fn load_export_zip(path: &Path) -> Result<Vec<DiscoveredSession>, String> {
         ));
     }
     let mut sessions = Vec::new();
-    for (entry_name, bytes) in entries {
-        let payload: Value = serde_json::from_slice(&bytes)
+    let paired_dirs: BTreeSet<String> = entries
+        .keys()
+        .filter_map(|name| ide_session_dir(name, "messages.jsonl").map(str::to_owned))
+        .collect();
+    for dir in &paired_dirs {
+        let metadata_name = format!("{dir}/session.json");
+        if !entries.contains_key(&metadata_name) {
+            return Err(format!("Kiro IDE ZIP 缺少配对元数据：{metadata_name}"));
+        }
+    }
+    for (entry_name, bytes) in &entries {
+        if ide_session_dir(entry_name, "messages.jsonl").is_some() {
+            continue;
+        }
+        let mut payload: Value = serde_json::from_slice(bytes)
             .map_err(|error| format!("Kiro ZIP 条目 {entry_name} 不是有效 JSON：{error}"))?;
+        if let Some(dir) = ide_session_dir(entry_name, "session.json")
+            && paired_dirs.contains(dir)
+        {
+            let message_name = format!("{dir}/messages.jsonl");
+            let text = std::str::from_utf8(&entries[&message_name])
+                .map_err(|error| format!("Kiro IDE ZIP 条目 {message_name} 不是 UTF-8：{error}"))?;
+            let mut records = Vec::new();
+            for (index, line) in text.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let record: Value = serde_json::from_str(line).map_err(|error| {
+                    format!("Kiro IDE ZIP 条目 {message_name} 第 {} 行无效：{error}", index + 1)
+                })?;
+                if !record.is_object() {
+                    return Err(format!(
+                        "Kiro IDE ZIP 条目 {message_name} 第 {} 行不是消息对象",
+                        index + 1
+                    ));
+                }
+                records.push(record);
+            }
+            let metadata = payload.as_object_mut().ok_or_else(|| {
+                format!("Kiro IDE ZIP 条目 {entry_name} 不是元数据对象")
+            })?;
+            // 正文以同目录 JSONL 为准，不把元数据中的历史或分支当成正文。
+            for key in ["history", "branches", "conversation"] {
+                metadata.remove(key);
+            }
+            metadata.insert("messages".to_string(), Value::Array(records));
+            if let Some(session) = parse_kiro_payload(
+                &payload,
+                dir,
+                path,
+                KiroEntryKind::ZipExport {
+                    entry_name: entry_name.clone(),
+                    is_ide: true,
+                },
+                "ide_zip",
+                "kiro_ide_zip",
+            )? {
+                sessions.push(session);
+            }
+            continue;
+        }
         let is_ide = payload["client"].as_str() == Some("ide")
             || payload["source"].as_str() == Some("kiro-ide")
             || entry_name.contains("ide");
@@ -1014,7 +1091,7 @@ fn load_export_zip(path: &Path) -> Result<Vec<DiscoveredSession>, String> {
         } else {
             "kiro_cli_zip"
         };
-        let fallback_id = Path::new(&entry_name)
+        let fallback_id = Path::new(entry_name)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("kiro-zip");
@@ -1210,6 +1287,68 @@ mod tests {
             exported.len()
         );
         assert_eq!(exported.len(), 4);
+    }
+
+    #[test]
+    fn ide_zip配对主会话元数据与逐行正文() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ide.zip");
+        let bytes = build_stored_zip(&[
+            ("chat-a/messages.jsonl", b"{\"role\":\"user\",\"content\":\"first question\"}\n{\"role\":\"assistant\",\"content\":\"first answer\"}\n"),
+            ("chat-b/session.json", b"{\"title\":\"second chat\"}"),
+            ("chat-a/session.json", b"{\"title\":\"first chat\"}"),
+            ("chat-b/messages.jsonl", b"{\"role\":\"user\",\"content\":\"second question\"}\n"),
+            ("chat-a/sub-executions/sub.jsonl", b"{\"role\":\"assistant\",\"content\":\"separate execution\"}\n"),
+            ("legacy.json", b"{\"id\":\"legacy\",\"messages\":[{\"role\":\"user\",\"content\":\"legacy question\"}]}"),
+        ]);
+        fs::write(&path, bytes).unwrap();
+        let mut source = test_source(dir.path().to_path_buf());
+        source.format = SourceFormat::Kiro;
+        let parsed = parse_source(&source, &IndexCache::disabled()).unwrap();
+        assert!(parsed.errors.is_empty());
+        assert_eq!(parsed.sessions.len(), 3);
+        let first = parsed.sessions.iter().find(|s| s.summary["id"] == "chat-a").unwrap();
+        assert_eq!(first.summary["kiro_variant"], "ide_zip");
+        assert_eq!(first.summary["resume_supported"], false);
+        assert!(first.search_text.contains("first answer"));
+        assert!(!first.search_text.contains("second question"));
+        assert!(!first.search_text.contains("separate execution"));
+        let second = parsed.sessions.iter().find(|s| s.summary["id"] == "chat-b").unwrap();
+        assert!(second.search_text.contains("second question"));
+        let mut exported = Vec::new();
+        let detail = visit_detail(&source, &first.locator, &mut |m| exported.push(m.clone())).unwrap();
+        assert_eq!(detail["conversation_messages"].as_array().unwrap().len(), 2);
+        assert_eq!(exported[1]["text"], "first answer");
+    }
+
+    #[test]
+    fn ide_zip拒绝无配对元数据及重复条目() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ide.zip");
+        fs::write(&path, build_stored_zip(&[("chat/messages.jsonl", b"{}")])).unwrap();
+        assert!(load_export_zip(&path).err().unwrap().contains("缺少配对元数据"));
+        fs::write(&path, build_stored_zip(&[
+            ("chat/session.json", b"{}"),
+            ("chat/messages.jsonl", b"{}"),
+            ("chat/messages.jsonl", b"{}"),
+        ])).unwrap();
+        assert!(load_export_zip(&path).err().unwrap().contains("重复条目"));
+    }
+
+    #[test]
+    fn ide_zip限制逐行正文体积() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ide.zip");
+        let oversized = vec![b'x'; MAX_ZIP_ENTRY_BYTES + 1];
+        fs::write(
+            &path,
+            build_stored_zip(&[
+                ("chat/session.json", b"{}"),
+                ("chat/messages.jsonl", &oversized),
+            ]),
+        )
+        .unwrap();
+        assert!(load_export_zip(&path).err().unwrap().contains("体积上限"));
     }
 
     #[test]

@@ -130,6 +130,7 @@ fn resume_template(kind: &str) -> Option<&'static str> {
         "zcode" => "zcode --resume",
         // Devin CLI 的会话 id 即 `devin --resume <slug>` 所需的标识。
         "devin" => "devin --resume",
+        "factory_droid" => "droid --resume",
         "copilot" => "copilot --resume",
         "hermes" => "hermes -p default --resume",
         "deepseek" => "dsh tui --resume",
@@ -155,8 +156,10 @@ fn resume_target(summary: &Value) -> Result<(&'static str, &str), &'static str> 
     }
     let template = resume_template(kind)
         .filter(|_| {
-            !matches!(kind, "devin" | "hermes" | "copilot" | "kilo" | "deepseek")
-                || summary["resume_supported"] == true
+            !matches!(
+                kind,
+                "devin" | "hermes" | "copilot" | "kilo" | "deepseek" | "factory_droid"
+            ) || summary["resume_supported"] == true
         })
         .ok_or("该会话不支持终端恢复")?;
     Ok((template, id))
@@ -177,6 +180,14 @@ pub(crate) fn session_resume_supported(summary: &Value) -> bool {
         "deepseek" => {
             summary["resume_supported"] == true
                 && deepseek_resume_command(
+                    Path::new(summary["file_path"].as_str().unwrap_or_default()),
+                    summary["id"].as_str().unwrap_or_default(),
+                )
+                .is_some()
+        }
+        "factory_droid" => {
+            summary["resume_supported"] == true
+                && factory_droid_resume_command(
                     Path::new(summary["file_path"].as_str().unwrap_or_default()),
                     summary["id"].as_str().unwrap_or_default(),
                 )
@@ -235,6 +246,21 @@ fn kilo_resume_command_with_default(
             .safe_id(id)
     };
     spec.format_command().ok()
+}
+
+/// Factory Droid CLI 支持对存在本地 JSONL 转录的会话使用 `droid --resume <id>`。
+pub(crate) fn factory_droid_resume_command(path: &Path, id: &str) -> Option<String> {
+    if !is_safe_session_id(id)
+        || !is_safe_absolute_path(path)
+        || path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+    {
+        return None;
+    }
+    ResumeSpec::new("droid")
+        .arg("--resume")
+        .safe_id(id)
+        .format_command()
+        .ok()
 }
 
 /// DeepSeek Harness 官方命令为 `dsh tui --resume <id>`；从会话文件路径
@@ -628,6 +654,9 @@ fn resume_command(summary: &Value) -> Result<String, String> {
         .ok_or_else(|| "无法确认 Copilot 会话对应的恢复目录".to_string()),
         "kilo" => kilo_resume_from_summary(summary, id, &|name| command_exists(name)),
         "deepseek" => deepseek_resume_from_summary(summary, id, &|name| command_exists(name)),
+        "factory_droid" => {
+            factory_droid_resume_from_summary(summary, id, &|name| command_exists(name))
+        }
         "pi" => {
             let default_root =
                 dirs::home_dir().map(|home| home.join(".pi").join("agent").join("sessions"));
@@ -660,6 +689,21 @@ fn kilo_resume_from_summary(
         id,
     )
     .ok_or_else(|| "无法确认 Kilo 会话对应的数据库路径，请重新扫描后再恢复".to_string())
+}
+
+fn factory_droid_resume_from_summary(
+    summary: &Value,
+    id: &str,
+    installed: &dyn Fn(&str) -> bool,
+) -> Result<String, String> {
+    if !installed("droid") {
+        return Err("未找到 Factory Droid CLI（droid），请先安装后再恢复".to_string());
+    }
+    factory_droid_resume_command(
+        Path::new(summary["file_path"].as_str().unwrap_or_default()),
+        id,
+    )
+    .ok_or_else(|| "该 Factory Droid 会话缺少本地转录，不支持终端恢复".to_string())
 }
 
 fn deepseek_resume_from_summary(

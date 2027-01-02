@@ -23,11 +23,12 @@ use super::{
     truncate_message,
 };
 
-/// 事件文件与相邻 summary.json 的复合指纹。
+/// 事件文件、摘要与用量文件共同决定缓存是否有效。
 pub(super) fn cache_stamp(path: &Path) -> (i64, i64) {
     let mut paths = vec![path.to_path_buf()];
     if let Some(directory) = path.parent() {
         paths.push(directory.join("summary.json"));
+        paths.push(directory.join("usage.json"));
     }
     mixed_stamp(&paths)
 }
@@ -84,18 +85,106 @@ fn validate_path(path: &Path, source: &Source) -> Result<(), String> {
     Ok(())
 }
 
-fn metadata(path: &Path) -> Result<Value, String> {
-    let meta_path = path
-        .parent()
-        .ok_or("Grok 会话路径无效")?
-        .join("summary.json");
+fn sidecar(path: &Path, name: &str) -> Result<Value, String> {
+    let meta_path = path.parent().ok_or("Grok 会话路径无效")?.join(name);
     match std::fs::symlink_metadata(&meta_path) {
-        Ok(meta) if meta.file_type().is_symlink() => return Err("Grok 元数据不能是符号链接".into()),
+        Ok(meta) if !meta.is_file() => return Err(format!("Grok {name} 必须为普通文件")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
         Err(error) => return Err(error_text(error)),
         _ => {}
     }
     serde_json::from_reader(File::open(meta_path).map_err(error_text)?).map_err(error_text)
+}
+
+fn tokens(row: &Value) -> Option<super::usage::TokenUsage> {
+    let input = row["inputTokens"].as_u64();
+    let output = row["outputTokens"].as_u64();
+    if input.is_none() && output.is_none() {
+        return None;
+    }
+    // 输入已包含缓存读写，输出已包含推理，不能再次累加。
+    let input = input.unwrap_or_default();
+    let cache_read = row["cachedReadTokens"]
+        .as_u64()
+        .unwrap_or_default()
+        .min(input);
+    let cache_write = row["cacheCreationTokens"]
+        .as_u64()
+        .unwrap_or_default()
+        .min(input - cache_read);
+    Some(super::usage::TokenUsage {
+        input: input - cache_read - cache_write,
+        output: output.unwrap_or_default(),
+        cache_read,
+        cache_write,
+    })
+}
+
+fn record_row(state: &mut ParseState, row: &Value, time: &str, fallback_model: &str) {
+    let mut sum = super::usage::TokenUsage::default();
+    let models: Vec<_> = row["modelUsage"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| {
+            let usage = tokens(value)?;
+            sum.add(usage);
+            Some((name, usage))
+        })
+        .collect();
+    let total = tokens(row);
+    if !models.is_empty() && total.is_none_or(|total| sum == total) {
+        for (name, usage) in models {
+            state.record_usage(time, usage, name);
+        }
+    } else if let Some(total) = total {
+        let model = if models.len() > 1 {
+            ""
+        } else {
+            row["primaryModelId"].as_str().unwrap_or(fallback_model)
+        };
+        state.record_usage(time, total, model);
+    }
+}
+
+fn record_usage(state: &mut ParseState, file: &Value) -> Result<(), String> {
+    if file["sessionId"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty() && id != state.id)
+    {
+        return Err("Grok 用量文件与当前会话不匹配".into());
+    }
+    // 优先使用有时间的逐轮记录。明细不全时仅计会话总量，不虚构日期。
+    let turns = file["turns"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut sum = super::usage::TokenUsage::default();
+    for usage in turns.iter().filter_map(tokens) {
+        sum.add(usage);
+    }
+    if turns.is_empty() || tokens(&file["session"]).is_some_and(|total| total != sum) {
+        record_row(state, &file["session"], "", "");
+    } else {
+        let session = &file["session"];
+        let model = if session["modelUsage"]
+            .as_object()
+            .is_some_and(|models| models.len() > 1)
+        {
+            ""
+        } else {
+            session["primaryModelId"].as_str().unwrap_or_default()
+        };
+        for turn in turns {
+            record_row(
+                state,
+                turn,
+                turn["endedAt"].as_str().unwrap_or_default(),
+                model,
+            );
+        }
+    }
+    Ok(())
 }
 
 fn params(record: &Value) -> &Value {
@@ -584,7 +673,7 @@ fn parse(
 ) -> Result<Value, String> {
     // 增量监听和详情读取也遵守扫描时不跟随符号链接的边界。
     validate_path(path, source)?;
-    let meta = metadata(path)?;
+    let meta = sidecar(path, "summary.json")?;
     let mut state = ParseState::new(path);
     state.id = meta["info"]["id"]
         .as_str()
@@ -641,6 +730,11 @@ fn parse(
             sequence += 1;
         }
     }
+    if let Err(error) = sidecar(path, "usage.json").and_then(|file| record_usage(&mut state, &file))
+    {
+        eprintln!("Grok 用量读取失败：{error}");
+        state.parse_errors += 1;
+    }
     let mut summary = state.summary(path, source);
     if let Some(title) = meta["generated_title"]
         .as_str()
@@ -679,7 +773,8 @@ fn parse(
     }
     Ok(
         json!({"summary":summary,"conversation_messages":messages,"raw_events":events,
-        "truncation":{"truncated":truncated,"messages":{"total":total_messages,"omitted":omitted_messages},"raw_events":{"total":total_events,"omitted":omitted_events}}}),
+        "usage_events":state.usage.events,"usage_event_count":state.usage.event_count,
+        "truncation":{"parse_errors":state.parse_errors,"truncated":truncated,"messages":{"total":total_messages,"omitted":omitted_messages},"raw_events":{"total":total_events,"omitted":omitted_events}}}),
     )
 }
 

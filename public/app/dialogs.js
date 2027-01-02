@@ -129,6 +129,7 @@ export function openDeleteDialog({ kind, message = null }) {
     state.currentDetail?.summary?.source_read_only === true ||
       (kind === "message" &&
         (state.currentDetail?.search_context === true ||
+          message?.message_permanent_delete_supported === false ||
           state.currentDetail?.summary?.message_permanent_delete_supported ===
             false))
   );

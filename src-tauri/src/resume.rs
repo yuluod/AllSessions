@@ -165,7 +165,7 @@ fn resume_target(summary: &Value) -> Result<(&'static str, &str), &'static str> 
 /// 托盘菜单和终端入口用同一条件判断会话是否可恢复。
 pub(crate) fn session_resume_supported(summary: &Value) -> bool {
     match summary["source_kind"].as_str().unwrap_or_default() {
-        "copilot" => resume_command(summary).is_ok(),
+        "copilot" | "omp" | "claude_code" | "pi" | "hermes" => resume_command(summary).is_ok(),
         "kilo" => {
             summary["resume_supported"] == true
                 && kilo_resume_command(
@@ -331,13 +331,15 @@ fn omp_resume_command(
 ) -> Result<String, String> {
     let file_path = summary["file_path"].as_str().unwrap_or_default();
     let path = Path::new(file_path);
+    if !file_path.is_empty() && !is_safe_absolute_path(path) {
+        return Err("Oh My Pi 会话路径无效，请手动恢复".to_string());
+    }
     if let Some(session_dir) = path.parent().filter(|dir| is_safe_absolute_path(dir)) {
         let in_default = default_root.is_some_and(|root| session_dir.starts_with(root));
         if !in_default {
             let profile = summary["profile"]
                 .as_str()
                 .or_else(|| summary["omp_profile"].as_str())
-                .map(str::trim)
                 .filter(|value| !value.is_empty());
             let Some(profile) = profile else {
                 return Err(
@@ -347,6 +349,10 @@ fn omp_resume_command(
             };
             if !is_safe_profile_name(profile) {
                 return Err("Oh My Pi profile 名称包含无法安全传递的字符，请手动恢复".to_string());
+            }
+            #[cfg(target_os = "windows")]
+            if !is_safe_windows_cmd_path(session_dir) {
+                return Err("Oh My Pi 会话目录包含 Windows 终端不安全字符，请手动恢复".to_string());
             }
             return ResumeSpec::new("omp")
                 .arg("--profile")
@@ -376,6 +382,10 @@ fn claude_resume_command(
         && path.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
         && default_root.is_none_or(|root| !path.starts_with(root))
     {
+        #[cfg(target_os = "windows")]
+        if !is_safe_windows_cmd_path(path) {
+            return Err("Claude 自定义路径包含 Windows 终端不安全字符，请手动恢复".into());
+        }
         return ResumeSpec::new("claude")
             .arg("--resume")
             .path(path.to_path_buf())
@@ -616,7 +626,21 @@ pub fn resume_session(summary: &Value, terminal: &str, custom: &str) -> Result<V
     Ok(json!({ "ok": true, "command": command }))
 }
 
-fn resume_command(summary: &Value) -> Result<String, String> {
+/// 复制和启动均使用同一命令生成器，启动时仍重新检查当前环境。
+pub(crate) fn attach_resume_command(summary: &mut Value) {
+    match resume_command(summary) {
+        Ok(command) => {
+            summary["resume_supported"] = Value::Bool(true);
+            summary["resume_command"] = Value::String(command);
+        }
+        Err(reason) => {
+            summary["resume_supported"] = Value::Bool(false);
+            summary["resume_unsupported_reason"] = Value::String(reason);
+        }
+    }
+}
+
+pub(crate) fn resume_command(summary: &Value) -> Result<String, String> {
     let (template, id) = resume_target(summary)?;
     match summary["source_kind"].as_str().unwrap_or_default() {
         "qoder" | "qoder_cn" => qoder_resume_from_summary(summary, id),
@@ -1272,6 +1296,11 @@ mod tests {
 
     #[test]
     fn hermes恢复门控要求resume_supported标记() {
+        let mut missing = json!({"source_kind":"hermes","id":"abc","resume_supported":true});
+        assert!(!session_resume_supported(&missing));
+        attach_resume_command(&mut missing);
+        assert_eq!(missing["resume_supported"], false);
+        assert!(missing.get("resume_command").is_none());
         // 扫描端仅在默认环境（HERMES_HOME 或平台默认目录）标记可恢复；
         // 非默认环境的库未标记时拒绝生成命令。
         let gated = json!({"source_kind":"hermes","id":"abc","resume_supported":false});
@@ -1293,7 +1322,6 @@ mod tests {
             "opencode",
             "zcode",
             "devin",
-            "hermes",
             "minimax_code",
             "antigravity",
             "qoder",

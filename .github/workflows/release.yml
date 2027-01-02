@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       local_arm64:
-        description: "使用本机一次性运行器构建 macOS ARM64"
+        description: "从 main 手动发布时使用本机 Mac mini 构建 macOS ARM64"
         type: boolean
         default: false
 
@@ -95,7 +95,7 @@ jobs:
             arch: x64
             bundles: nsis
           - name: macOS ARM64
-            os: ${{ inputs.local_arm64 && github.ref == 'refs/heads/main' && 'allsessions-release-arm64' || 'macos-15' }}
+            os: ${{ inputs.local_arm64 && github.ref == 'refs/heads/main' && 'macmini' || 'macos-15' }}
             target: aarch64-apple-darwin
             platform: mac
             arch: arm64

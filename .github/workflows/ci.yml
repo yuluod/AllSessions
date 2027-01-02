@@ -17,7 +17,8 @@ concurrency:
 jobs:
   verify:
     name: 测试与构建 (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # 保留必需检查名称。仅主分支推送使用本机，PR 在托管机上执行。
+    runs-on: ${{ matrix.os == 'macos-15' && (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'macmini' || 'macos-15-intel') || matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -40,12 +41,22 @@ jobs:
           package-manager-cache: false
 
       - name: 安装 pnpm
+        if: runner.environment == 'github-hosted'
         run: corepack enable
 
       - name: 安装 Rust
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy,rustfmt
+
+      - name: 检查本机工具链
+        if: runner.environment == 'self-hosted'
+        run: |
+          pnpm --version
+          rustc -Vv
+          cargo clippy --version
+          cargo fmt --version
 
       - name: 安装 Linux 构建依赖
         if: runner.os == 'Linux'

@@ -30,7 +30,10 @@ use serde_json::Value;
 /// 版本 18：更新 Codex 回退、OpenCode 新库、Hermes 历史和 VS Code 副本的摘要。
 /// 版本 19：重建 Devin 会话摘要以补齐终端恢复标记。
 /// 版本 21：重建 Copilot 摘要以补齐按实际 Home 生成的恢复命令。
-const CACHE_VERSION: i32 = 21;
+/// 版本 22：重建 Pi 用量和 Oh My Pi 命名配置的恢复命令。
+/// 版本 23：更新 Kimi、Hermes、Grok 用量及按实际路径生成的恢复命令。
+/// 版本 24：隔离 Oh My Pi 命名配置并清除旧版 Qoder 图片正文索引。
+const CACHE_VERSION: i32 = 24;
 
 type SummaryRow<'a> = (&'a Path, &'a str, (i64, i64), &'a Value, &'a str);
 

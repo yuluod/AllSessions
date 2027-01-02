@@ -82,6 +82,7 @@ struct SessionRow {
     git_repo_root: String,
     started_at: f64,
     ended_at: Option<f64>,
+    usage: Result<Option<super::usage::TokenUsage>, String>,
 }
 
 struct MessageRow {
@@ -236,7 +237,11 @@ fn session_select_sql(columns: &BTreeMap<String, usize>) -> String {
     };
     format!(
         "select id, source, {model}, {model_config}, {title}, {cwd}, {git_branch}, \
-         {git_repo_root}, started_at, {ended_at} from sessions order by started_at",
+         {git_repo_root}, started_at, {ended_at}, {input}, {output}, {read}, {write} from sessions order by started_at",
+        input = column("input_tokens"),
+        output = column("output_tokens"),
+        read = column("cache_read_tokens"),
+        write = column("cache_write_tokens"),
         model = column("model"),
         model_config = column("model_config"),
         title = column("title"),
@@ -247,8 +252,30 @@ fn session_select_sql(columns: &BTreeMap<String, usize>) -> String {
     )
 }
 
+fn session_usage(row: &Row<'_>) -> rusqlite::Result<Option<super::usage::TokenUsage>> {
+    let counter = |index: usize| -> rusqlite::Result<Option<u64>> {
+        row.get::<_, Option<i64>>(index)?
+            .map(|n| {
+                u64::try_from(n).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, n))
+            })
+            .transpose()
+    };
+    let tokens = [counter(10)?, counter(11)?, counter(12)?, counter(13)?];
+    Ok(tokens
+        .iter()
+        .any(Option::is_some)
+        .then(|| super::usage::TokenUsage {
+            input: tokens[0].unwrap_or_default(),
+            output: tokens[1].unwrap_or_default(),
+            cache_read: tokens[2].unwrap_or_default(),
+            cache_write: tokens[3].unwrap_or_default(),
+        }))
+}
+
 fn session_row(row: &Row<'_>) -> SessionRow {
     SessionRow {
+        usage: session_usage(row)
+            .map_err(|error| format!("Hermes 用量无效，已跳过本会话用量：{error}")),
         id: row.get::<_, String>(0).unwrap_or_default(),
         source: row.get::<_, String>(1).unwrap_or_default(),
         model: row
@@ -765,6 +792,10 @@ fn session_state(database: &Path, row: &SessionRow) -> ParseState {
     state.id = row.id.clone();
     state.originator = "hermes_agent".into();
     state.provider = model_provider(&row.model);
+    if let Ok(Some(usage)) = row.usage {
+        // 会话合计没有每次调用的时间，保留在未分配日期的用量中。
+        state.record_usage("", usage, &row.model);
+    }
     state.timestamp = iso_timestamp(row.started_at);
     state.last_timestamp = row.ended_at.map(iso_timestamp).unwrap_or_default();
     state.cwd = if row.cwd.is_empty() {
@@ -805,6 +836,8 @@ fn hermes_summary(
             "profile 名称包含无法安全传递的字符，已禁用终端恢复"
         };
         summary["resume_unsupported_reason"] = json!(reason);
+    } else {
+        crate::resume::attach_resume_command(&mut summary);
     }
     if !row.title.trim().is_empty() {
         summary["title"] = Value::String(row.title.trim().to_string());
@@ -859,6 +892,7 @@ fn scan_session(
             row.cwd,
             row.started_at,
             row.ended_at,
+            row.usage,
         ])
         .to_string()
         .as_bytes(),
@@ -915,6 +949,9 @@ fn scan_database(
     for row in load_sessions(&connection, &session_columns)? {
         if is_delegate_session(&row) {
             continue;
+        }
+        if let Err(error) = &row.usage {
+            errors.push((database.to_path_buf(), row.id.clone(), error.clone()));
         }
         match scan_session(&connection, database, &row, source, &message_columns) {
             Ok(Some(session)) => sessions.push(session),
@@ -1188,6 +1225,7 @@ pub(super) fn visit_detail(
         "conversation_messages": message_values,
         "raw_events": event_values,
         "truncation": {
+            "parse_errors": usize::from(row.usage.is_err()),
             "truncated": omitted_messages + omitted_events > 0,
             "messages": { "total": total_messages, "omitted": omitted_messages },
             "raw_events": { "total": total_events, "omitted": omitted_events },
@@ -1201,6 +1239,7 @@ mod tests {
     use std::path::Path;
 
     use rusqlite::{Connection, params};
+    use serde_json::json;
     use tempfile::tempdir;
 
     use super::{matches_path, parse_detail, parse_source, source_stamp_for_root};
@@ -1338,6 +1377,11 @@ mod tests {
                 params!["20260917_101530_a1b2c3d4", rows[4].2, rows[4].0],
             )
             .unwrap();
+        connection.execute_batch("alter table sessions add column input_tokens integer;
+            alter table sessions add column output_tokens integer;
+            alter table sessions add column cache_read_tokens integer;
+            alter table sessions add column cache_write_tokens integer;
+            update sessions set input_tokens=22, output_tokens=11, cache_read_tokens=6, cache_write_tokens=3;").unwrap();
         drop(connection);
 
         let parsed = parse_source(&source(root), &IndexCache::disabled()).unwrap();
@@ -1354,6 +1398,15 @@ mod tests {
         assert_eq!(summary["cwd"], "/work/app");
         assert_eq!(summary["model_provider"], "anthropic");
         assert_eq!(summary["originator"], "hermes_agent");
+        assert_eq!(
+            summary["usage"]["undated"],
+            json!({"input":22,"output":11,"cache_read":6,"cache_write":3})
+        );
+        assert_eq!(summary["cached_input_tokens"], 9);
+        assert_eq!(
+            parse_detail(&source(root), &session.detail_locator).unwrap()["summary"]["usage"],
+            summary["usage"]
+        );
         assert_eq!(summary["timestamp"], "2025-10-09T08:53:20.000Z");
         assert_eq!(summary["last_timestamp"], "2025-10-09T08:53:24.000Z");
         assert_eq!(summary["source_read_only"], true);
@@ -1570,6 +1623,32 @@ mod tests {
         assert_eq!(parsed.sessions[0].summary["id"], "s-parent");
         assert_eq!(parsed.sessions[0].summary["resume_supported"], false);
         assert_eq!(parsed.sessions[0].summary["message_count"], 1);
+    }
+
+    #[test]
+    fn 回归_异常计数只影响本会话用量() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let db = create_state_db(&root.join("state.db"), true);
+        db.execute_batch("alter table sessions add column input_tokens integer;
+            alter table sessions add column output_tokens integer;
+            insert into sessions values ('good','cli',1760000000,30,4),
+            ('negative','cli',1760000001,-1,4), ('text','cli',1760000002,'invalid',4);
+            insert into messages(session_id,role,content,timestamp) select id,'user',id,started_at from sessions;").unwrap();
+        let parsed = parse_source(&source(root), &IndexCache::disabled()).unwrap();
+        assert_eq!(parsed.sessions.len(), 3);
+        assert_eq!(parsed.errors.len(), 2);
+        for session in parsed.sessions {
+            let detail = parse_detail(&source(root), &session.detail_locator).unwrap();
+            let id = &session.summary["id"];
+            assert_eq!(&detail["conversation_messages"][0]["text"], id);
+            if id == "good" {
+                assert_eq!(session.summary["input_tokens"], 30);
+            } else {
+                assert_eq!(session.summary["usage"]["known"], false);
+                assert_eq!(detail["truncation"]["parse_errors"], 1);
+            }
+        }
     }
 
     #[test]

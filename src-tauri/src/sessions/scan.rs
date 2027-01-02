@@ -827,7 +827,7 @@ impl SessionStore {
                     })
             }
             SourceFormat::Grok => {
-                file_name == Some("summary.json")
+                matches!(file_name, Some("summary.json" | "usage.json"))
                     || path.is_dir()
                     || !path.exists() && path.extension().is_none()
             }

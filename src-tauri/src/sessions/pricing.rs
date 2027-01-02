@@ -121,6 +121,12 @@ const PRICES: &[(&str, ModelPrice)] = &[
     ),
     ("gemini-2.5-flash", ModelPrice::new(0.3, 2.5, 0.075, 0.0)),
     ("gemini-2.0-flash", ModelPrice::new(0.1, 0.4, 0.025, 0.0)),
+    // https://docs.x.ai/developers/pricing 短上下文标准价，测试版使用公开优惠价。
+    ("grok-5-beta", ModelPrice::new(1.0, 3.0, 0.1, 1.0)),
+    ("grok-4.7", ModelPrice::new(2.0, 6.0, 0.5, 2.0)),
+    ("grok-4.6", ModelPrice::new(2.0, 6.0, 0.5, 2.0)),
+    ("grok-4.5", ModelPrice::new(2.0, 6.0, 0.3, 2.0)),
+    ("grok-4.3", ModelPrice::new(1.25, 2.5, 0.2, 1.25)),
     // DeepSeek（DeepSeek Harness）
     ("deepseek-reasoner", ModelPrice::new(0.55, 2.19, 0.14, 0.0)),
     ("deepseek-chat", ModelPrice::new(0.27, 1.1, 0.07, 0.0)),
@@ -258,6 +264,8 @@ mod tests {
         for (name, prefix_hit) in [
             ("claude-sonnet-4-5-20250929", true),
             ("Claude-Sonnet-4-5", true),
+            ("xai/grok-4.7", true),
+            ("grok-5-beta", true),
             ("anthropic/claude-sonnet-4-5", true),
             ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", true),
             ("claude-sonnet-4-5-other", true),

@@ -254,8 +254,7 @@ test("应用内更新窗口接收日志和下载进度且托盘图标符合状�
     /progressPercent\(payload\.downloaded, payload\.total\)/
   );
   assert.match(rustSource, /fn transparent_tray_icon\(\)/);
-  assert.match(rustSource, /\.icon\(transparent_tray_icon\(\)\?\)/);
-  assert.match(rustSource, /\.icon_as_template\(true\)/);
+  assert.match(rustSource, /\.icon_templated\(transparent_tray_icon\(\)\?\)/);
   assert.doesNotMatch(rustSource, /app\.default_window_icon/);
 });
 

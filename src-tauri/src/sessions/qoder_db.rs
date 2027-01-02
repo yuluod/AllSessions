@@ -45,6 +45,138 @@ struct Entry {
     text: String,
     time: i64,
     record: bool,
+    attachments: Option<Value>,
+}
+
+// 仅识别消息正文中的内嵌图片，不读取外部地址、路径或工具参数。
+fn blocks(value: &Value) -> &Value {
+    if value.is_array() {
+        value
+    } else {
+        value
+            .get("parts")
+            .or_else(|| value.get("content"))
+            .unwrap_or(value)
+    }
+}
+
+// 识别图片与允许预览是两个条件。即使没有可预览的附件，也不能回显原始图片结构。
+fn images(value: &Value, id: &Value) -> Option<Value> {
+    let parts = blocks(value);
+    let mut attachments = super::image_attachments(parts, &[])?;
+    let fingerprint = super::json_fingerprint(parts);
+    attachments.as_array_mut()?.retain_mut(|item| {
+        let locator = &mut item["locator"];
+        let Ok(block) = super::attachment::value_at_path(parts, &locator["path"]) else {
+            return false;
+        };
+        if ![
+            &block["url"],
+            &block["image_url"],
+            &block["image_url"]["url"],
+            &block["imageUrl"]["url"],
+        ]
+        .iter()
+        .any(|url| {
+            url.as_str()
+                .is_some_and(super::attachment::is_image_data_url)
+        }) && !block["source"]["data"].is_string()
+            && !block["data"].is_string()
+            && !block["inlineData"]["data"].is_string()
+            && !block["inline_data"]["data"].is_string()
+        {
+            return false;
+        }
+        locator["row_id"] = id.clone();
+        locator["record_fingerprint"] = json!(fingerprint);
+        true
+    });
+    Some(attachments)
+}
+
+fn has_images(attachments: &Value) -> bool {
+    attachments
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+}
+
+fn ide_content(raw: String, id: &str) -> (String, Option<Value>) {
+    if (raw.starts_with('[') || raw.starts_with('{'))
+        && let Ok(value) = serde_json::from_str::<Value>(&raw)
+        && let Some(attachments) = images(&value, &json!(id))
+    {
+        let text = blocks(&value)
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|part| part["type"] == "text")
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (
+            if text.trim().is_empty() {
+                "[image]".into()
+            } else {
+                text
+            },
+            has_images(&attachments).then_some(attachments),
+        );
+    }
+    (raw, None)
+}
+
+#[cfg(test)]
+#[test]
+fn 回归_不可预览图片不将原始结构写入正文() {
+    for raw in [
+        r#"[{"type":"image_url","image_url":{"url":"https://example.invalid/private"}}]"#,
+        r#"{"type":"image","path":"private.png"}"#,
+        r#"{"parts":[{"type":"image","source":{"url":"private"}}]}"#,
+    ] {
+        let (text, attachments) = ide_content(raw.into(), "id");
+        assert_eq!(text, "[image]");
+        assert!(attachments.is_none());
+    }
+    let raw = r#"[{"type":"text","text":"说明"},{"type":"image","path":"private.png"}]"#;
+    assert_eq!(ide_content(raw.into(), "id").0, "说明");
+    let plain = r#"{"example":123}"#;
+    assert_eq!(ide_content(plain.into(), "id").0, plain);
+}
+
+pub(super) fn read_attachment(
+    source: &Source,
+    locator: &DetailLocator,
+    request: &Value,
+) -> Result<Value, String> {
+    use super::attachment;
+    let db = Connection::open_with_flags(&source.root, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(super::error_text)?;
+    let id = &request["row_id"];
+    let raw: String = if source.kind == "qoder_desktop" {
+        db.query_row(
+            "SELECT payload_json FROM chat_session_messages JOIN chat_sessions USING(session_id)
+            WHERE session_id=?1 AND sequence=?2 AND deleted_at IS NULL AND registration_json IS NULL
+            AND session_kind='standard' AND coalesce(payload_schema_version,1) IN (1,2)",
+            rusqlite::params![
+                locator.session_id,
+                id.as_i64().ok_or("缺少 Qoder 消息序号")?
+            ],
+            |row| row.get(0),
+        )
+    } else {
+        db.query_row(
+            "SELECT content FROM chat_message WHERE session_id=?1 AND id=?2",
+            rusqlite::params![
+                locator.session_id,
+                id.as_str().ok_or("缺少 Qoder 消息编号")?
+            ],
+            |row| row.get(0),
+        )
+    }
+    .map_err(super::error_text)?;
+    let value: Value = serde_json::from_str(&raw).map_err(super::error_text)?;
+    let block = attachment::located_block(blocks(&value), request)?;
+    attachment::image_value_from_block(block, attachment::MAX_IMAGE_BYTES)
 }
 
 fn desktop_entry(row: &Row<'_>) -> rusqlite::Result<Option<Entry>> {
@@ -82,11 +214,21 @@ fn desktop_entry(row: &Row<'_>) -> rusqlite::Result<Option<Entry>> {
         },
         None => String::new(),
     };
-    if payload.is_some() && text.trim().is_empty() {
-        return Ok(None);
-    }
     let sequence = row.get_ref(7)?.as_i64().unwrap_or_default();
+    let attachments = payload
+        .as_ref()
+        .and_then(|value| images(value, &json!(sequence)))
+        .filter(has_images);
+    let text = if payload.is_some() && text.trim().is_empty() {
+        if attachments.is_none() {
+            return Ok(None);
+        }
+        "[image]".to_owned()
+    } else {
+        text
+    };
     Ok(Some(Entry {
+        attachments,
         request: row.get_ref(1)?.as_str().unwrap_or_default().to_owned(),
         id: row
             .get_ref(2)?
@@ -183,11 +325,15 @@ fn read_sessions(
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 if matches!(role.as_str(), "user" | "assistant" | "system" | "tool") {
+                    let id: String = item.get(2)?;
+                    let raw = readable(item, 4)?;
+                    let (text, attachments) = ide_content(raw, &id);
                     parts.push(Entry {
                         request: request.clone(),
-                        id: item.get(2)?,
+                        id,
                         role,
-                        text: readable(item, 4)?,
+                        text,
+                        attachments: if record { None } else { attachments },
                         time,
                         record,
                     });
@@ -196,8 +342,9 @@ fn read_sessions(
                     parts.push(Entry {
                         request,
                         id: "answer".into(),
+                        attachments: None,
                         role: "assistant".into(),
-                        text: readable(item, 6)?,
+                        text: ide_content(readable(item, 6)?, "answer").0,
                         time: item.get::<_, Option<i64>>(7)?.unwrap_or(time).max(time),
                         record,
                     });
@@ -271,6 +418,9 @@ fn aggregate(
         state.event_count += 1;
         let message = message_value(&part.role, text, &timestamp(part.time), kind, "", false);
         if let Some(mut message) = state.accept_message(message) {
+            if let Some(attachments) = part.attachments {
+                message["attachments"] = attachments;
+            }
             attach_message_key(
                 &mut message,
                 json!({"source_kind":source.kind,"session_id":state.id,"request_id":part.request,"message_id":part.id,"role":part.role}),

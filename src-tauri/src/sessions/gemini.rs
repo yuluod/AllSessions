@@ -896,6 +896,10 @@ fn chat_message_values(record: &Value) -> Vec<Value> {
             messages.push(value);
         }
     }
+    // 同一会话中的独立产物仍可删除，仅禁用聊天记录的单条永久删除。
+    for message in &mut messages {
+        message["message_permanent_delete_supported"] = Value::Bool(false);
+    }
     messages
 }
 
@@ -2992,6 +2996,11 @@ mod tests {
         let messages = detail["conversation_messages"].as_array().unwrap();
         assert_eq!(messages.len(), 5);
         assert_eq!(messages[0]["text"], "重来");
+        assert!(messages.iter().all(|message| {
+            message["message_permanent_delete_supported"] == false
+                && message.get("_message_key").is_some()
+                && message.get("_delete_ref").is_none()
+        }));
         assert_eq!(messages[1]["source_subtype"], "thinking");
         assert_eq!(messages[1]["synthetic_context"], true);
         assert_eq!(messages[2]["text"], "最终回答");

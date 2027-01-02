@@ -8,7 +8,7 @@ use super::helpers::local_date_key;
 const MAX_USAGE_DAYS: usize = 4096;
 const MAX_USAGE_EVENTS: usize = 300;
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct TokenUsage {
     pub input: u64,
     pub output: u64,

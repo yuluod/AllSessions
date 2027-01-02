@@ -400,10 +400,13 @@ fn build_state(
         {
             state.provider = provider.to_string();
         }
-        let usage = &record["message"]["usage"];
-        if record["type"].as_str() == Some("message")
-            && record["message"]["role"].as_str() == Some("assistant")
-            && usage.is_object()
+        let usage_source = match record["type"].as_str() {
+            Some("message") if record["message"]["role"] == "assistant" => Some(&record["message"]),
+            Some("usage" | "compaction" | "branch_summary") => Some(&record),
+            _ => None,
+        };
+        if let Some(entry) = usage_source
+            && let Some(usage) = entry.get("usage").filter(|value| value.is_object())
         {
             state.record_usage(
                 record["timestamp"].as_str().unwrap_or_default(),
@@ -413,7 +416,7 @@ fn build_state(
                     cache_read: usage["cacheRead"].as_u64().unwrap_or_default(),
                     cache_write: usage["cacheWrite"].as_u64().unwrap_or_default(),
                 },
-                record["message"]["model"].as_str().unwrap_or_default(),
+                entry["model"].as_str().unwrap_or_default(),
             );
         }
         for message in record_messages(&record) {
@@ -423,14 +426,50 @@ fn build_state(
     Ok((state, title))
 }
 
-pub(super) fn parse_summary(path: &Path, source: &Source) -> Result<(Value, String), String> {
-    let metadata = metadata(path)?;
-    let (state, title) = build_state(path, &metadata)?;
+// 只识别扫描器支持的 profiles/<名称>/[agent/]sessions 布局。
+fn omp_profile(root: &Path) -> Option<&str> {
+    if !root.ends_with("sessions") {
+        return None;
+    }
+    let parent = root.parent()?;
+    let profile = if parent.ends_with("agent") && parent.parent()?.parent()?.ends_with("profiles") {
+        parent.parent()?
+    } else {
+        parent
+    };
+    if profile.parent()?.ends_with("profiles") {
+        profile.file_name()?.to_str()
+    } else {
+        None
+    }
+}
+
+fn session_summary(
+    state: &ParseState,
+    path: &Path,
+    source: &Source,
+    title: Option<String>,
+) -> Value {
     let mut summary = state.summary(path, source);
     if let Some(title) = title.filter(|value| !value.trim().is_empty()) {
         summary["title"] = Value::String(compact(&title, 90));
     }
     summary["source_read_only"] = Value::Bool(true);
+    if matches!(source.format, super::SourceFormat::Omp)
+        && let Some(profile) = omp_profile(&source.root)
+    {
+        summary["omp_profile"] = json!(profile);
+        // 保留原始 ID 供 CLI 恢复，命名配置的索引和工作区键相互独立。
+        summary["_key"] = json!(format!("omp:{profile}:{}", state.id));
+    }
+    crate::resume::attach_resume_command(&mut summary);
+    summary
+}
+
+pub(super) fn parse_summary(path: &Path, source: &Source) -> Result<(Value, String), String> {
+    let metadata = metadata(path)?;
+    let (state, title) = build_state(path, &metadata)?;
+    let summary = session_summary(&state, path, source, title);
     let mut search = summary_search_text(&summary);
     append_limited(&mut search, &[&state.search_text], SEARCH_TEXT_LIMIT);
     Ok((summary, search))
@@ -532,11 +571,7 @@ pub(super) fn visit_detail(
     {
         marker["payload"]["omitted_events"] = json!(omitted_events);
     }
-    let mut summary = state.summary(path, source);
-    if let Some(title) = title.filter(|value| !value.trim().is_empty()) {
-        summary["title"] = Value::String(compact(&title, 90));
-    }
-    summary["source_read_only"] = Value::Bool(true);
+    let mut summary = session_summary(&state, path, source, title);
     if omitted_messages + omitted_events > 0 {
         summary["detail_truncated"] = Value::Bool(true);
     }
@@ -599,6 +634,8 @@ mod tests {
         let source = source(directory.path());
         let (summary, search) = parse_summary(&path, &source).unwrap();
         assert_eq!(summary["title"], "一点零会话");
+        assert_eq!(summary["cached_input_tokens"], 100);
+        assert_eq!(summary["input_tokens"], 0);
         assert!(search.contains("生成图片"));
         let detail = parse_detail(&path, &source).unwrap();
         let messages = detail["conversation_messages"].as_array().unwrap();
@@ -624,6 +661,41 @@ mod tests {
             records.len()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    }
+
+    #[test]
+    fn 独立用量与两种摘要按活动分支计入账本() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("usage.jsonl");
+        let records = [
+            json!({"type":"message","id":"a","message":{"role":"assistant","content":"回答","usage":{"input":10,"output":5}}}),
+            json!({"type":"usage","id":"old","parentId":"a","usage":{"input":999}}),
+            json!({"type":"usage","id":"b","parentId":"a","kind":"other","model":"demo","usage":{"cacheRead":100},"timestamp":"2026-10-01T00:00:00Z"}),
+            json!({"type":"compaction","id":"c","parentId":"b","usage":{"input":3,"cacheWrite":9}}),
+            json!({"type":"branch_summary","id":"d","parentId":"c","usage":{"output":7}}),
+        ];
+        std::fs::write(
+            &path,
+            records
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let source = source(directory.path());
+        let (summary, _) = parse_summary(&path, &source).unwrap();
+        assert_eq!(
+            summary["usage"]["totals"],
+            json!({"input":13,"output":12,"cache_read":100,"cache_write":9})
+        );
+        assert_eq!(
+            summary["usage"]["by_model"]["demo"]["totals"]["cache_read"],
+            100
+        );
+        let detail = parse_detail(&path, &source).unwrap();
+        assert_eq!(detail["summary"]["usage"], summary["usage"]);
+        assert_eq!(detail["usage_events"][0]["usage"]["cache_read"], 100);
     }
 
     #[test]
@@ -712,6 +784,45 @@ mod tests {
         let messages = detail["conversation_messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2);
         assert_ne!(messages[0]["_message_key"], messages[1]["_message_key"]);
+    }
+
+    #[test]
+    fn omp恢复命令匹配命名目录并拒绝无法确认的配置() {
+        let directory = tempdir().unwrap();
+        for (root, supported) in [
+            (".omp/profiles/work/agent/sessions", true),
+            ("xdg/omp/profiles/work/sessions", true),
+            ("custom/sessions", false),
+            (".omp/profiles/-bad/agent/sessions", false),
+        ] {
+            let source = Source {
+                kind: "omp",
+                display_name: "Oh My Pi",
+                root: directory.path().join(root),
+                format: SourceFormat::Omp,
+                archived: false,
+            };
+            let path = source.root.join("my project/s1.jsonl");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, r#"{"type":"session","id":"s1"}"#).unwrap();
+            let (summary, _) = parse_summary(&path, &source).unwrap();
+            let detail = parse_detail(&path, &source).unwrap();
+            assert_eq!(summary["resume_supported"], supported);
+            assert_eq!(crate::resume::session_resume_supported(&summary), supported);
+            assert_eq!(
+                summary["resume_command"],
+                detail["summary"]["resume_command"]
+            );
+            if supported {
+                assert_eq!(summary["omp_profile"], "work");
+                let command = crate::resume::resume_command(&summary).unwrap();
+                assert_eq!(summary["resume_command"], command);
+                assert!(command.starts_with("omp --profile work --session-dir "));
+                assert!(command.ends_with(" --resume s1"));
+            } else {
+                assert!(summary.get("resume_command").is_none());
+            }
+        }
     }
 
     #[test]

@@ -1087,7 +1087,7 @@ pub(super) fn codex_rollout_name(path: &Path) -> Option<(&str, uuid::Uuid, Optio
 
 pub(super) fn codex_rollout_files(
     root: &Path,
-) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> {
+) -> impl Iterator<Item = Result<walkdir::DirEntry, walkdir::Error>> {
     WalkDir::new(root)
         .max_depth(16)
         .follow_links(false)

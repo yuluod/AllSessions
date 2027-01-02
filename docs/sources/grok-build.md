@@ -10,7 +10,9 @@
 
 恢复命令为 `grok --resume <id>`，在会话工作目录打开系统终端。自定义数据根需同时配置给 Grok；未执行真实终端恢复。
 
-不提供永久删除来源数据、云端会话下载、远程图片与外置终端日志加载或 Token/费用汇总。Grok 支持自定义模型和本地推理，因此仅有模型名称时 Provider 保持 `unknown`。
+从同目录的 [usage.json](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-shell/src/session/usage_file.rs) 读取用量。逐轮明细与合计不一致时只保留会话合计，不分摊到具体日期。费用按模型单价估算，内置价格使用[短上下文价格](https://docs.x.ai/developers/pricing)，测试版采用优惠价，缓存写入按普通输入估算。长上下文、工具费用和账户折扣可能导致估算与账单不同。
+
+不提供永久删除来源数据、云端会话下载、远程图片与外置终端日志加载。Grok 支持自定义模型和本地推理，因此仅有模型名称时 Provider 保持 `unknown`。
 
 验证使用人工构造的官方格式样本，覆盖回放、工具失败、回退、搜索、元数据刷新、旧封装、子代理、只读限制与长会话截断。
 

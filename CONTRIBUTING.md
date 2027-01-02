@@ -11,6 +11,7 @@ This document covers the AllSessions development setup, hands-on verification, a
 
 - Node and pnpm: versions follow `.nvmrc` and `package.json`; install dependencies with `pnpm install --frozen-lockfile`.
 - Rust: version follows `rust-toolchain.toml`.
+- For optional cleanup, run `cargo install cargo-sweep --locked`. Preview build artifacts older than 14 days with `pnpm desktop:clean --dry-run` before running `pnpm desktop:clean`.
 - Linux additionally needs WebKitGTK and related system libraries; see the [Tauri 2 prerequisites](https://tauri.app/start/prerequisites/).
 
 ```bash
@@ -34,4 +35,6 @@ See the [CI workflow](.github/workflows/ci.yml) for automated checks. For visual
 2. Fill in the pull request template with the checks you ran and any remaining verification gaps.
 3. Update to the latest `main` before merging, pass CI on Windows, macOS, and Linux, and obtain at least one maintainer approval. New commits dismiss previous approvals, and all review conversations must be resolved. Repository administrators retain an exception for solo maintenance.
 
-CI checks Prettier formatting for changed files and Rust formatting. Changes to Rust sources, packaging configuration, build scripts, dependencies, or workflows also build installers on all three platforms. These checks use no release secrets, generate no updater signatures, and publish no installers. macOS Intel packaging remains covered by the release workflow; installation and first launch require separate manual verification.
+CI checks Prettier formatting for changed files and Rust formatting. Changes to Rust sources, packaging configuration, build scripts, dependencies, or workflows also build installers on all three platforms. These checks use no release secrets, generate no updater signatures, and publish no installers. Installation and first launch require separate manual verification.
+
+Pull requests use a GitHub-hosted Intel Mac. Pushes to `main` use the ARM64 runner labeled `macmini`. Select `local_arm64` when manually releasing an existing tag from `main` to use the same Mac. The runner needs pnpm, stable Rust, Clippy, and rustfmt.

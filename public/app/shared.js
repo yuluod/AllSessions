@@ -423,10 +423,6 @@ export function resumeCommandForSession(summary) {
     return null;
   }
   switch (kind) {
-    case "claude_code":
-      return typeof summary.resume_command === "string"
-        ? summary.resume_command
-        : `claude --resume ${sessionId}`;
     case "codex":
     case "codex_archived":
       return `codex resume ${sessionId}`;
@@ -434,18 +430,16 @@ export function resumeCommandForSession(summary) {
       return `gemini --resume ${sessionId}`;
     case "grok":
       return `grok --resume ${sessionId}`;
-    case "pi":
-      return `pi --session ${sessionId}`;
-    case "omp":
-      return typeof summary.resume_command === "string"
-        ? summary.resume_command
-        : `omp --resume ${sessionId}`;
     case "kimi":
       return `kimi --resume ${sessionId}`;
     case "minimax_code":
       return `mcode --session ${sessionId}`;
     case "opencode":
       return `opencode --session ${sessionId}`;
+    case "claude_code":
+    case "pi":
+    case "hermes":
+    case "omp":
     case "kilo":
       return summary.resume_supported === true &&
         typeof summary.resume_command === "string"
@@ -463,13 +457,6 @@ export function resumeCommandForSession(summary) {
         typeof summary.copilot_resume_command === "string"
         ? summary.copilot_resume_command
         : null;
-    case "hermes":
-      // 命名 profile 是独立数据目录，恢复需带官方 wrapper 的 -p 参数；
-      // 非默认环境的库由扫描端标记 resume_supported=false，按钮随之禁用。
-      if (summary.resume_supported !== true) return null;
-      return summary.profile
-        ? `hermes -p ${summary.profile} --resume ${sessionId}`
-        : `hermes -p default --resume ${sessionId}`;
     case "deepseek":
       return summary.resume_supported === true &&
         typeof summary.resume_command === "string"

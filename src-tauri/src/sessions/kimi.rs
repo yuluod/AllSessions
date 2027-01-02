@@ -615,6 +615,8 @@ pub(super) fn visit_detail(
     }
     Ok(json!({
         "summary": summary,
+        "usage_events": state.usage.events,
+        "usage_event_count": state.usage.event_count,
         "conversation_messages": message_values,
         "raw_events": event_values,
         "truncation": {
@@ -736,6 +738,7 @@ mod tests {
             &path,
             concat!(
                 "{\"type\":\"metadata\",\"protocol_version\":\"1.5\"}\n",
+                "{\"type\":\"usage.record\",\"time\":1787184000000,\"model\":\"kimi-k3\",\"usageScope\":\"turn\",\"usage\":{\"inputOther\":8,\"output\":3,\"inputCacheRead\":9,\"inputCacheCreation\":4}}\n",
                 "{\"type\":\"context.append_message\",\"time\":1787184000000,\"message\":{\"role\":\"assistant\",\"id\":\"a1\",\"origin\":{\"kind\":\"model\"},\"content\":[{\"type\":\"text\",\"text\":\"看图\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,QUJD\"}}]}}\n"
             ),
         )
@@ -749,7 +752,12 @@ mod tests {
             .unwrap();
         let locator = &image["attachments"][0]["locator"];
         assert_eq!(locator["path"], json!(["message", "content", 1]));
-        assert_eq!(locator["line_number"], 2);
+        assert_eq!(locator["line_number"], 3);
+        assert_eq!(detail["usage_event_count"], 1);
+        assert_eq!(
+            detail["summary"]["usage"]["by_model"]["kimi-k3"]["totals"],
+            json!({"input":8,"output":3,"cache_read":9,"cache_write":4})
+        );
         assert!(locator["record_fingerprint"].is_string());
 
         let record = StoredSession {

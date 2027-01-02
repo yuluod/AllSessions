@@ -976,10 +976,28 @@ fn hermes默认环境下profile会话可恢复() {
         store.refresh().unwrap();
         let detail = store.detail("hermes:coder:s-coder").unwrap();
         assert_eq!(detail["summary"]["profile"], "coder");
-        assert_eq!(detail["summary"]["resume_supported"], true);
         let main_detail = store.detail("hermes:s-main").unwrap();
         assert!(main_detail["summary"]["profile"].is_null());
-        assert_eq!(main_detail["summary"]["resume_supported"], true);
+        // 测试用 HERMES_HOME 指向临时目录，Windows 只支持平台默认根。
+        for summary in [&detail["summary"], &main_detail["summary"]] {
+            assert_eq!(summary["resume_supported"], cfg!(unix));
+            assert_eq!(crate::resume::session_resume_supported(summary), cfg!(unix));
+            #[cfg(unix)]
+            assert_eq!(
+                summary["resume_command"],
+                crate::resume::resume_command(summary).unwrap()
+            );
+            #[cfg(windows)]
+            {
+                assert!(summary.get("resume_command").is_none());
+                assert!(
+                    summary["resume_unsupported_reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Windows")
+                );
+            }
+        }
         return;
     }
     let directory = tempdir().unwrap();

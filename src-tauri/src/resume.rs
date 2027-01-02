@@ -1284,6 +1284,19 @@ mod tests {
             // Windows 自定义根保守禁用。
             assert!(hermes_resume_command_in_root(&profile_a, "abc", &root_a).is_err());
             assert!(hermes_resume_command_in_root(&profile_b, "abc", &root_b).is_err());
+            // 只构造路径验证命令，不读取平台默认目录中的数据。
+            let root = dirs::data_local_dir().unwrap().join("hermes");
+            let mut summary = profile_a.clone();
+            summary["file_path"] = json!(root.join("profiles/coder/state.db"));
+            assert_eq!(
+                hermes_resume_command_in_root(&summary, "abc", &root).unwrap(),
+                "hermes -p coder --resume abc"
+            );
+            let main = json!({"file_path":root.join("state.db")});
+            assert_eq!(
+                hermes_resume_command_in_root(&main, "abc", &root).unwrap(),
+                "hermes -p default --resume abc"
+            );
         }
         for profile_name in ["-p", "a;b", "a/b", "中文", "Coder", "default", "coder.work"] {
             assert!(

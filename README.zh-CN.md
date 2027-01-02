@@ -33,7 +33,7 @@ AllSessions 将 **Codex、Claude Code、Claude Cowork、Gemini CLI、Antigravity
 
 无需在不同工具和目录之间来回查找历史记录，你可以在一个界面中浏览会话、全文搜索、查看工具调用、整理收藏与标签、统计使用情况，并按需导出会话。
 
-AllSessions 基于 Tauri 2 构建。会话发现、解析、搜索、缓存、文件监听和维护操作均由 Rust 实现；前端 WebView 负责界面展示。应用不启动本地 HTTP 服务，也不需要捆绑 Node.js 运行时。
+AllSessions 基于 Tauri 2 构建。会话发现、解析、搜索、缓存、文件监听和维护操作均由 Rust 实现；前端 WebView 负责界面展示。应用默认不启动本地 HTTP 服务，也不需要捆绑 Node.js 运行时。
 
 > [!NOTE]
 > AllSessions 是独立的社区项目，与所支持 Agent 的维护者或厂商不存在隶属、赞助或官方认可关系。文中产品及公司名称仅用于说明兼容的本地会话来源。
@@ -78,7 +78,7 @@ AllSessions 基于 Tauri 2 构建。会话发现、解析、搜索、缓存、�
 - 保存常用筛选
 - 管理本地归档 / 移除状态
 - 按 Agent 对比会话、消息、工具、活跃度、Provider 和工作目录统计
-- 统计 Token 用量（输入 / 输出 / 缓存）；仅覆盖会记录用量的来源（Codex、Claude Code、ZCode、Pi、Oh My Pi、OpenCode、Kilo、DeepSeek Harness、JetBrains Air、WorkBuddy、Antigravity 新版转录、Gemini CLI 的 chats 会话）
+- 按来源记录统计输入、输出与缓存 Token，详见[各来源覆盖表](./docs/source-compatibility-matrix.md)。
 - 按自定义和内置价格估算美元成本。统计页展示估算成本与成本热力图，相关会话支持按成本排序。没有匹配价格的模型用量计为未计价。
 - 统计页可将当前范围和筛选下的统计导出为每日数据 CSV、分布数据 CSV 或汇总 JSON；不含会话正文，默认脱敏本地路径，未计价成本留空
 - 批量选择当前已加载的会话并导出为 JSON 或 Markdown
@@ -89,7 +89,7 @@ AllSessions 基于 Tauri 2 构建。会话发现、解析、搜索、缓存、�
 
 - 在系统文件管理器中定位会话来源文件或项目目录
 - 从会话工作目录打开系统终端
-- 在支持的 Agent 中恢复会话；Claude Cowork、Kilo、Cursor、VS Code Copilot Chat、DeepSeek Harness、JetBrains Air 和 WorkBuddy 不支持恢复
+- 支持在终端恢复会话。Kilo 和 DeepSeek Harness 需要兼容的 CLI 和数据目录。Claude Cowork、Cursor、VS Code Copilot Chat、JetBrains Air、WorkBuddy、Qoder IDE 和 Qoder Desktop 暂无终端恢复入口。
 - 托盘菜单提供收藏与最近会话，每条会话可展开「打开详情 / 恢复会话」子菜单
 - 可选择终端应用或配置自定义可执行文件
 - 可启用登录后自动启动并驻留托盘（默认关闭）
@@ -119,23 +119,23 @@ AllSessions 基于 Tauri 2 构建。会话发现、解析、搜索、缓存、�
 | **Claude Code**          | `~/.claude/{projects,sessions}`                                                 | `projects/**/*.jsonl` 与旧版 `sessions/*.json`；对话、Thinking、工具调用/结果、搜索、实时刷新，并在可用时从 `history.jsonl` 补充旧版详情                                                                                                                                                                                     |
 | **Claude Cowork**        | `~/Library/Application Support/Claude{,-3p}/local-agent-mode-sessions`（macOS） | 本地任务转录、Thinking、工具、任务标题与主机目录、搜索及刷新；来源只读；[边界说明](./docs/sources/claude-cowork.md)                                                                                                                                                                                                          |
 | **Gemini CLI**           | `~/.gemini/tmp/*`                                                               | `logs.json` 与 v0.61+ `chats/session-*.json[l]` 完整会话（JSONL 回放、`$set`/`$rewindTo`/消息更新，chats 优先去重）；消息、Thinking、工具、Token 用量（chats）、原始事件、搜索、实时刷新；[边界说明](./docs/sources/gemini-cli.md)                                                                                           |
-| **Grok Build**           | `~/.grok/sessions`                                                              | `updates.jsonl` 与 `summary.json`；流式正文、Thinking、工具、回退过滤、原始事件、搜索、刷新、恢复；来源只读；[边界说明](./docs/sources/grok-build.md)                                                                                                                                                                        |
+| **Grok Build**           | `~/.grok/sessions`                                                              | `updates.jsonl`、`summary.json` 和可选的 `usage.json`；流式正文、Thinking、工具、回退过滤、原始事件、搜索、刷新、恢复；来源只读；[边界说明](./docs/sources/grok-build.md)                                                                                                                                                    |
 | **Pi**                   | `~/.pi/agent/sessions`                                                          | 从 v1-v3 JSONL 树重建当前分支；消息、Thinking、工具、摘要、原始事件、搜索、实时刷新、恢复                                                                                                                                                                                                                                    |
 | **Oh My Pi**             | `~/.omp/agent/sessions`                                                         | Oh My Pi（Pi fork）的 JSONL 会话，复用 Pi 解析；消息、Thinking、工具、原始事件、搜索、实时刷新、恢复；来源只读；[边界说明](./docs/sources/oh-my-pi.md)                                                                                                                                                                       |
-| **Kimi Code CLI**        | `~/.kimi-code/sessions`、`~/.kimi/sessions`                                     | `wire.jsonl`、工作目录、自定义标题、流式内容、子 Agent、工具、原始事件、搜索、实时刷新、恢复                                                                                                                                                                                                                                 |
+| **Kimi Code CLI**        | `~/.kimi-code/sessions`、`~/.kimi/sessions`                                     | `wire.jsonl`、`usage.record` 用量、工作目录、自定义标题、流式内容、子 Agent、工具、原始事件、搜索、实时刷新、恢复                                                                                                                                                                                                            |
 | **OpenCode**             | `~/.local/share/opencode/opencode.db`                                           | SQLite v1/v2；消息、Thinking、工具、子 Agent、原始事件、搜索、WAL 实时刷新、恢复；来源只读                                                                                                                                                                                                                                   |
 | **Kilo**                 | `~/.local/share/kilo/kilo.db`                                                   | SQLite；消息、Thinking、工具、子 Agent、原始事件、搜索、WAL 实时刷新；来源只读                                                                                                                                                                                                                                               |
 | **ZCode**                | `~/.zcode/cli/db/db.sqlite`                                                     | SQLite；消息、Thinking、工具、压缩标记、原始事件、搜索、WAL 实时刷新、恢复；排除子 Agent 会话；来源只读                                                                                                                                                                                                                      |
 | **Cursor**               | 系统配置目录下的 `Cursor/User`                                                  | IDE conversation 与 agent-transcripts；浏览、搜索、统计、导出、本地移除；来源只读                                                                                                                                                                                                                                            |
 | **Devin**                | 系统配置目录下的 `Devin/User` 与 `~/.local/share/devin/cli`                     | 桌面版 `acp-messages`/`state.vscdb` 与 CLI `sessions.db`；浏览、搜索、统计、导出、本地移除、CLI 会话恢复；来源只读；[边界说明](./docs/sources/devin.md)                                                                                                                                                                      |
 | **GitHub Copilot**       | `~/.copilot/session-state`                                                      | 每会话 `events.jsonl` 与相邻 `workspace.yaml` 元数据；消息、Thinking、工具、原始事件、搜索、实时刷新、恢复；来源只读                                                                                                                                                                                                         |
-| **Hermes Agent**         | macOS/Linux `~/.hermes`、Windows `%LOCALAPPDATA%\hermes`                        | SQLite `state.db`（含 `profiles/<name>` 命名库）；消息、Thinking、工具、压缩历史、撤回过滤、子代理排除、原始事件、搜索、WAL 实时刷新、恢复；来源只读                                                                                                                                                                         |
+| **Hermes Agent**         | macOS/Linux `~/.hermes`、Windows `%LOCALAPPDATA%\hermes`                        | SQLite `state.db`（含 `profiles/<name>` 命名库和可选的 Token 合计）；消息、Thinking、工具、压缩历史、撤回过滤、子代理排除、原始事件、搜索、WAL 实时刷新、恢复；来源只读                                                                                                                                                      |
 | **MiniMax Code**         | `~/.minimax/v2/sqlite/runtime-state.sqlite`                                     | 原生 `mcode` V2 会话、正文、思考、工具调用和结果、搜索、导出、WAL 刷新和终端恢复。来源只读。[兼容边界](./docs/sources/minimax-code.md)                                                                                                                                                                                       |
 | **VS Code Copilot Chat** | 系统配置目录下的 `Code/User` 与 `Code - Insiders/User`                          | 面板会话（`workspaceStorage`/`globalStorage` 下平铺 `.json` 与 1.109 起 `.jsonl` 追加日志）；消息、Thinking、工具、文件编辑、自定义标题、搜索、实时刷新、迁移副本去重；排除空占位会话；来源只读                                                                                                                              |
 | **DeepSeek Harness**     | `~/.dsh/sessions`                                                               | 每会话 `session[.vN].jsonl[.zstd]` 多帧事件日志，每个目录只读最新一代；消息、Thinking、工具、标题、Token 用量、原始事件、搜索、实时刷新；排除空占位会话；来源只读；[边界说明](./docs/sources/deepseek-harness.md)                                                                                                            |
 | **JetBrains Air**        | 系统本地数据目录与缓存目录下的 `JetBrains/<产品版本>/acp`                       | 每线程 `events.jsonl` 与 `summary.json`/`attachments/`；ACP 事件回放：消息、Thinking、工具、标题、逐轮 Token 用量、原始事件、图片附件、搜索、实时刷新；排除空线程；来源只读；[边界说明](./docs/sources/jetbrains-air.md)                                                                                                     |
 | **CodeBuddy Code**       | `~/.codebuddy`                                                                  | 只读项目日志，支持终端恢复。[兼容范围](./docs/sources/codebuddy-qoder.md)                                                                                                                                                                                                                                                    |
-| **Qoder IDE / Desktop**  | 应用数据目录下的 `local.db`、`main.sqlite`                                      | 只读本地会话库，与 CLI 共用侧栏。[兼容范围](./docs/sources/codebuddy-qoder.md)                                                                                                                                                                                                                                               |
+| **Qoder IDE / Desktop**  | 应用数据目录下的 `local.db`、`main.sqlite`                                      | 只读本地会话库，支持部分内嵌图片，与 CLI 共用侧栏。[兼容范围](./docs/sources/codebuddy-qoder.md)                                                                                                                                                                                                                             |
 | **Qoder CLI**            | `~/.qoder`、`~/.qoder-cn`                                                       | 国际版和国内版分开读取，侧栏合并，支持终端恢复。[兼容范围](./docs/sources/codebuddy-qoder.md)                                                                                                                                                                                                                                |
 | **WorkBuddy**            | `~/.workbuddy`、`~/.workbuddy-ai`                                               | `projects/<工作区>/<会话>.jsonl` 事件回放：消息、Thinking、工具、AI 标题、逐次 Token 用量、图片附件（`blobs/` 内容寻址副本）、搜索、实时刷新；排除空占位会话；来源只读；[边界说明](./docs/sources/workbuddy.md)                                                                                                              |
 | **Antigravity**          | `~/.gemini/antigravity`、`~/.gemini/antigravity-cli`                            | 优先流式解析 `brain/<id>/.system_generated/logs/transcript_full.jsonl`（回退 `transcript.jsonl`）提取消息、Thinking、工具与 Token 用量，结合 `conversation_summaries.db` 补充标题、工作区与父子关系；历史无转录会话回退 `conversations_fts`/`preview`；不读取加密 `.pb`；来源只读；[边界说明](./docs/sources/antigravity.md) |
@@ -342,7 +342,7 @@ Claude Cowork、Grok Build、Pi、Oh My Pi、Kimi Code CLI、MiniMax Code、Open
 > - 删除备份包含原始记录。未开启口令加密时，备份以明文保存。
 > - 不要公开真实会话、数据库、缓存、备份、凭据或未经脱敏的本地路径。
 
-AllSessions 不监听本地 HTTP 端口，前后端仅通过 Tauri IPC 和事件通信。
+桌面界面通过 Tauri IPC 和事件与后端通信。手动启动 MCP 服务后，应用会在 `127.0.0.1` 监听 HTTP 请求，供本机 MCP 客户端访问。停止服务后会释放端口。
 
 漏洞报告方式见 [SECURITY.md](./SECURITY.md)。
 

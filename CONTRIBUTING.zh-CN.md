@@ -11,6 +11,7 @@
 
 - Node 与 pnpm：版本以 `.nvmrc` 和 `package.json` 为准；安装依赖用 `pnpm install --frozen-lockfile`。
 - Rust：版本以 `rust-toolchain.toml` 为准。
+- 可选的 `pnpm desktop:clean` 依赖 `cargo install cargo-sweep --locked`。先运行 `pnpm desktop:clean --dry-run` 预览超过 14 天的构建产物。
 - Linux 另需 WebKitGTK 等系统依赖，参见 [Tauri 2 先决条件](https://tauri.app/start/prerequisites/)。
 
 ```bash
@@ -34,4 +35,6 @@ pnpm web:dev                   # 仅前端界面，数据走测试桩
 2. 在 PR 模板中记录实际做过的验证和未验证部分。
 3. 合并前更新到最新 `main`，通过 Windows、macOS、Linux 三平台 CI，并获得维护者至少一次批准；新增提交后需重新批准，审查讨论需全部解决。仓库管理员保留单人维护例外。
 
-CI 会检查变更文件的 Prettier 格式和 Rust 格式。涉及 Rust 源码、打包配置、构建脚本、依赖或工作流的改动，还会实际构建三平台安装包；此检查不使用发布密钥、不生成更新签名产物、不发布安装包。macOS Intel 打包仍在发布流程验证，安装及首次启动需另行实测。
+CI 会检查变更文件的 Prettier 格式和 Rust 格式。涉及 Rust 源码、打包配置、构建脚本、依赖或工作流的改动，还会实际构建三平台安装包。此检查不使用发布密钥、不生成更新签名产物、不发布安装包。安装及首次启动需另行实测。
+
+macOS 检查在 PR 中使用 GitHub 托管的 Intel 机器，在 `main` 推送时使用标签为 `macmini` 的 ARM64 运行器。从 `main` 手动发布已有标签时，勾选 `local_arm64` 可使用同一台 Mac。运行器需预装 pnpm、Rust stable、Clippy 和 rustfmt。

@@ -43,7 +43,7 @@ pub(super) fn write(
         }
         for entry in WalkDir::new(source).follow_links(false) {
             let entry = entry.map_err(error_text)?;
-            let metadata = entry.metadata().map_err(error_text)?;
+            let metadata = fs::symlink_metadata(entry.path()).map_err(error_text)?;
             if is_link(&metadata) {
                 return Err("加密备份不支持符号链接或重解析点，永久删除已取消".into());
             }

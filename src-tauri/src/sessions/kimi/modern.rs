@@ -386,6 +386,20 @@ pub(super) fn parse_wire(
         {
             collector.state.provider = provider.into();
         }
+        // 各作用域均为单次调用增量，消息回放与撤销不改变已发生的用量。
+        if record["type"] == "usage.record" && record["usage"].is_object() {
+            let usage = &record["usage"];
+            collector.state.record_usage(
+                &time,
+                super::super::usage::TokenUsage {
+                    input: usage["inputOther"].as_u64().unwrap_or_default(),
+                    output: usage["output"].as_u64().unwrap_or_default(),
+                    cache_read: usage["inputCacheRead"].as_u64().unwrap_or_default(),
+                    cache_write: usage["inputCacheCreation"].as_u64().unwrap_or_default(),
+                },
+                record["model"].as_str().unwrap_or_default(),
+            );
+        }
         transcript.add(&record, reference);
         if let Some(events) = events.as_mut() {
             let payload = if line.chars().count() > 10_000 {

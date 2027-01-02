@@ -274,8 +274,10 @@ impl StoredSession {
     pub(crate) fn read_attachment(&self, request: &Value) -> Result<Value, crate::error::ApiError> {
         use crate::error::ApiError;
         let result = match &self.detail_locator {
-            Some(DetailLocator::SessionDb(_)) if self.source.format == SourceFormat::QoderDb => {
-                Err("Qoder 暂不支持读取附件".into())
+            Some(DetailLocator::SessionDb(locator))
+                if self.source.format == SourceFormat::QoderDb =>
+            {
+                super::qoder_db::read_attachment(&self.source, locator, request)
             }
             Some(DetailLocator::SessionDb(locator)) => zcode::read_attachment(locator, request),
             Some(DetailLocator::Devin(locator)) => devin::read_attachment(locator, request),

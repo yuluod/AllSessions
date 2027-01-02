@@ -1,6 +1,6 @@
 {
   "name": "allsessions",
-  "version": "0.5.4",
+  "version": "0.6.0",
   "description": "A local-first Tauri desktop app for browsing Codex, Claude Code, Gemini CLI, Pi, Kimi Code CLI, OpenCode, Kilo, ZCode, Cursor, and Devin session history.",
   "type": "module",
   "license": "Apache-2.0",
@@ -46,11 +46,11 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@tauri-apps/cli": "^2.12.4",
-    "eslint": "^10.14.0",
-    "globals": "^17.14.0",
-    "prettier": "^3.10.1",
-    "vite": "^8.3.8"
+    "@tauri-apps/cli": "^2.13.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1",
+    "prettier": "^3.10.3",
+    "vite": "^8.4.6"
   },
   "engines": {
     "node": "^26",
@@ -64,7 +64,7 @@
     }
   },
   "dependencies": {
-    "@tauri-apps/plugin-dialog": "^2.8.4",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-opener": "^2.7.3"
   }
 }

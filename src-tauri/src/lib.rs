@@ -372,8 +372,7 @@ fn create_tray(app: &tauri::App) -> tauri::Result<()> {
     let menu = build_tray_menu(app.handle(), TrayLanguage::Chinese, &[], &[])?;
 
     TrayIconBuilder::with_id(app_icon::TRAY_ID)
-        .icon(transparent_tray_icon()?)
-        .icon_as_template(true)
+        .icon_templated(transparent_tray_icon()?)
         .tooltip("AllSessions")
         .menu(&menu)
         .show_menu_on_left_click(false)

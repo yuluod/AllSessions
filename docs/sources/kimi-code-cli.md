@@ -20,7 +20,9 @@
 - 按官方转录语义处理 `context.undo`：撤回指定数量的用户轮次，移除对应回复与附带注入内容；压缩、清空上下文保留此前历史，构成撤回边界。原始事件仍保留撤回记录。
 - 官方迁移记录的 `custom.imported_from_kimi_cli` 与 `custom.kimi_cli_session_id` 用于沿用旧 AllSessions 工作区键，保留收藏与备注。默认新版根排在前面，因此新旧副本只展示新版；自定义多根仍遵循首个根优先。恢复命令使用新版真实会话 ID。
 
-当前没有安装新版 Kimi 进行真实终端恢复；`kimi --resume <id>` 保留官方兼容参数。自定义数据根需同时配置给 Kimi。只展示 Wire 内可读取内容，不加载外置媒体，不汇总新版用量，不支持其他存储引擎的 `trees/` 布局；未知 Wire 协议版本报告读取错误。
+新版 Wire 按 `usage.record` 汇总普通输入、输出、缓存读取和创建。按模型和调用时间归属，不重复计入状态快照。未知价格可在设置中补充。
+
+当前没有安装新版 Kimi 进行真实终端恢复；`kimi --resume <id>` 保留官方兼容参数。自定义数据根需同时配置给 Kimi。只展示 Wire 内可读取内容，不加载外置媒体，不支持其他存储引擎的 `trees/` 布局；未知 Wire 协议版本报告读取错误。
 
 核对依据：[迁移说明](https://moonshotai.github.io/kimi-code/en/guides/migration.html)、[会话布局](https://moonshotai.github.io/kimi-code/en/guides/sessions.html)、[新版 Wire 契约](https://github.com/MoonshotAI/kimi-code/blob/main/packages/agent-core-v2/docs/wire-manifest.d.ts)。
 

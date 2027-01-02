@@ -127,6 +127,11 @@ fn qoder桌面版按序读取两种消息且不覆盖同名命令行会话() {
  ('deleted','已删除','',0,0,0,1,null,'standard'),('side','旁支','',0,0,0,null,null,'sideChat');
  insert into chat_session_messages values ('same','t','b','assistant','{"parts":[{"type":"text","text":"第一段"},{"type":"tool","text":"跳过"},{"type":"text","text":"第二段"}]}',1760514473000,2,2),
  ('same','t','a',null,'{"role":"user","text":"旧版提问"}',1760514473000,1,1);"#).unwrap();
+    db.execute(
+        "insert into chat_session_messages values ('same','t','img','user',?1,1760514474000,2,3)",
+        [json!({"parts":[{"type":"image_url","image_url":{"url":TEST_IMAGE}}]}).to_string()],
+    )
+    .unwrap();
     let project = dir.path().join("projects/demo");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("same.jsonl"),r#"{"type":"user","sessionId":"same","message":{"role":"user","content":"终端提问"},"timestamp":"2026-11-01T00:00:00Z"}"#).unwrap();
@@ -154,6 +159,15 @@ fn qoder桌面版按序读取两种消息且不覆盖同名命令行会话() {
     let detail = store.detail(key).unwrap();
     assert_eq!(detail["conversation_messages"][0]["text"], "旧版提问");
     assert_eq!(detail["conversation_messages"][1]["text"], "第一段\n第二段");
+    let image = &detail["conversation_messages"][2];
+    assert_eq!(image["text"], "[image]");
+    assert!(!detail.to_string().contains(TEST_IMAGE));
+    assert_eq!(
+        store
+            .read_attachment(key, &image["attachments"][0]["locator"])
+            .unwrap()["data_url"],
+        TEST_IMAGE
+    );
     let query = HashMap::from([
         ("source_kind".into(), "qoder".into()),
         ("q".into(), "提问".into()),
@@ -206,6 +220,50 @@ fn qoder桌面版按序读取两种消息且不覆盖同名命令行会话() {
         .find(|s| s.kind == "qoder_desktop")
         .unwrap();
     assert!(super::qoder_db::parse_source(source).is_err());
+}
+
+#[test]
+fn 回归_omp同名会话按配置隔离并可从缓存恢复() {
+    let dir = tempdir().unwrap();
+    let mut roots = codex_roots_config(&[]);
+    let mut paths = Vec::new();
+    for (profile, root) in [
+        ("main", "agent/sessions"),
+        ("work", "profiles/work/agent/sessions"),
+        ("lab", "profiles/lab/sessions"),
+    ] {
+        let root = dir.path().join(root);
+        std::fs::create_dir_all(root.join("demo")).unwrap();
+        let message = json!({"type":"message","message":{"role":"user","content":profile}});
+        std::fs::write(
+            root.join("demo/shared.jsonl"),
+            format!("{{\"type\":\"session\",\"id\":\"shared\"}}\n{message}\n"),
+        )
+        .unwrap();
+        paths.push(root.display().to_string());
+    }
+    roots.omp = Some(paths);
+    let config = crate::config::AppConfig {
+        sources: roots,
+        ..Default::default()
+    };
+    let db = dir.path().join("index.db");
+    for _ in 0..2 {
+        let mut store = SessionStore::with_index(&config, crate::cache::IndexCache::open_at(&db));
+        store.refresh().unwrap();
+        assert_eq!(store.records.len(), 3);
+        assert!(store.resolve_record_key("shared").is_none());
+        for (profile, key) in [
+            ("main", "omp:shared"),
+            ("work", "omp:work:shared"),
+            ("lab", "omp:lab:shared"),
+        ] {
+            let detail = store.detail(key).unwrap();
+            assert_eq!(detail["summary"]["_key"], key);
+            assert_eq!(detail["summary"]["id"], "shared");
+            assert_eq!(detail["conversation_messages"][0]["text"], profile);
+        }
+    }
 }
 
 #[test]
@@ -273,6 +331,53 @@ fn qoder_ide只读合并问答并跟踪写前日志() {
     assert_eq!(
         store.detail(key).unwrap()["conversation_messages"][1]["text"],
         "更新回答"
+    );
+    db.execute(
+        "update chat_message set content=?1 where id='1'",
+        [json!([
+            {"type":"text","text":"原始提问"},
+            {"type":"image","url":TEST_IMAGE},
+            {"type":"image","url":"https://example.invalid/a.png"}
+        ])
+        .to_string()],
+    )
+    .unwrap();
+    store.refresh().unwrap();
+    let updated = store.detail(key).unwrap();
+    let message = &updated["conversation_messages"][0];
+    assert_eq!(message["text"], "原始提问");
+    assert!(!updated.to_string().contains(TEST_IMAGE));
+    assert_eq!(message["attachments"].as_array().unwrap().len(), 1);
+    let locator = &message["attachments"][0]["locator"];
+    assert_eq!(
+        store.read_attachment(key, locator).unwrap()["data_url"],
+        TEST_IMAGE
+    );
+    db.execute("update chat_message set content='[]' where id='1'", [])
+        .unwrap();
+    assert!(store.read_attachment(key, locator).is_err());
+    let remote =
+        json!([{"type":"image_url","image_url":{"url":"https://example.invalid/hiddenimage"}}])
+            .to_string();
+    db.execute("update chat_message set content=?1 where id='1'", [&remote])
+        .unwrap();
+    db.execute("update chat_record set answer=?1", [&remote])
+        .unwrap();
+    store.refresh().unwrap();
+    let detail = store.detail(key).unwrap();
+    assert_eq!(detail["conversation_messages"][0]["text"], "[image]");
+    assert_eq!(detail["conversation_messages"][1]["text"], "[image]");
+    assert!(!detail.to_string().contains("hiddenimage"));
+    let query = HashMap::from([("q".into(), "hiddenimage".into())]);
+    assert_eq!(store.search(&query, &workspace).unwrap()["total"], 0);
+    assert!(
+        !store
+            .prepare_export(key)
+            .unwrap()
+            .read(&workspace)
+            .unwrap()
+            .to_string()
+            .contains("hiddenimage")
     );
     db.execute("drop table chat_message", []).unwrap();
     let source = store
@@ -871,10 +976,28 @@ fn hermes默认环境下profile会话可恢复() {
         store.refresh().unwrap();
         let detail = store.detail("hermes:coder:s-coder").unwrap();
         assert_eq!(detail["summary"]["profile"], "coder");
-        assert_eq!(detail["summary"]["resume_supported"], true);
         let main_detail = store.detail("hermes:s-main").unwrap();
         assert!(main_detail["summary"]["profile"].is_null());
-        assert_eq!(main_detail["summary"]["resume_supported"], true);
+        // 测试用 HERMES_HOME 指向临时目录，Windows 只支持平台默认根。
+        for summary in [&detail["summary"], &main_detail["summary"]] {
+            assert_eq!(summary["resume_supported"], cfg!(unix));
+            assert_eq!(crate::resume::session_resume_supported(summary), cfg!(unix));
+            #[cfg(unix)]
+            assert_eq!(
+                summary["resume_command"],
+                crate::resume::resume_command(summary).unwrap()
+            );
+            #[cfg(windows)]
+            {
+                assert!(summary.get("resume_command").is_none());
+                assert!(
+                    summary["resume_unsupported_reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Windows")
+                );
+            }
+        }
         return;
     }
     let directory = tempdir().unwrap();
@@ -5270,6 +5393,48 @@ fn grok展示回放接入搜索刷新并保持只读() {
         .unwrap();
     assert!(removed["sessions"].as_array().unwrap().is_empty());
     assert!(store.delete_session("grok:grok-main", None).is_err());
+    let usage_path = session.join("usage.json");
+    let totals = json!({"inputTokens":120,"cachedReadTokens":80,"cacheCreationTokens":10,"outputTokens":30,"reasoningTokens":21});
+    let mut turn = totals.clone();
+    turn["endedAt"] = json!("2026-10-01T00:01:00Z");
+    turn["modelUsage"] = json!({"grok-4.7":totals});
+    std::fs::write(
+        &usage_path,
+        json!({"sessionId":"grok-main","session":totals,"turns":[turn]}).to_string(),
+    )
+    .unwrap();
+    store
+        .refresh_paths(&BTreeSet::from([usage_path.clone()]))
+        .unwrap();
+    let usage_detail = store.detail("grok:grok-main").unwrap();
+    assert_eq!(usage_detail["usage_event_count"], 1);
+    let usage = &store.records["grok:grok-main"].summary["usage"];
+    assert_eq!(usage_detail["summary"]["usage"], *usage);
+    assert_eq!(
+        usage["by_model"]["grok-4.7"]["totals"],
+        json!({"input":30,"output":30,"cache_read":80,"cache_write":10})
+    );
+    let incomplete = json!({"sessionId":"grok-main","session":totals,"turns":[{"inputTokens":1}]});
+    std::fs::write(&usage_path, incomplete.to_string()).unwrap();
+    store
+        .refresh_paths(&BTreeSet::from([usage_path.clone()]))
+        .unwrap();
+    let incomplete_detail = store.detail("grok:grok-main").unwrap();
+    assert_eq!(
+        incomplete_detail["summary"]["usage"]["undated"]["input"],
+        30
+    );
+    assert_eq!(incomplete_detail["usage_event_count"], 0);
+    std::fs::write(
+        &usage_path,
+        json!({"sessionId":"other","session":totals}).to_string(),
+    )
+    .unwrap();
+    store.refresh_paths(&BTreeSet::from([usage_path])).unwrap();
+    assert_eq!(
+        store.detail("grok:grok-main").unwrap()["summary"]["usage"]["known"],
+        false
+    );
     metadata["generated_title"] = json!("改名后的 Grok");
     metadata["info"]["cwd"] = json!("/work/moved");
     std::fs::write(&meta_path, metadata.to_string()).unwrap();

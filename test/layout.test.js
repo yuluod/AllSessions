@@ -1741,7 +1741,29 @@ test("新增来源路径同时支持手动输入和系统选择器", async () =>
   assert.match(capability, /"dialog:allow-open"/);
 });
 
-test("压缩会话的单条消息保留本地移除，整会话保留永久删除", async () => {
+test("自定义目录和命名配置仅使用后端确认的恢复命令", async () => {
+  const source = await readProjectFile("public/app/shared.js");
+  const definition = source
+    .match(/export function resumeCommandForSession\([^]*?\n\}/)[0]
+    .replace("export ", "");
+  const context = vm.createContext({ sourceKindValue: (s) => s.source_kind });
+  const resume = vm.runInContext(`(${definition})`, context);
+  for (const [kind, command] of [
+    ["omp", "omp --profile work --session-dir '/tmp/demo' --resume s1"],
+    ["pi", "pi --session '/tmp/a b/s1.jsonl'"],
+    ["claude_code", "claude --resume '/tmp/a b/s1.jsonl'"],
+    ["hermes", "HERMES_HOME='/tmp/demo' hermes -p work --resume s1"],
+  ]) {
+    const summary = { source_kind: kind, id: "s1", resume_supported: true };
+    assert.equal(resume(summary), null);
+    summary.resume_command = command;
+    assert.equal(resume(summary), command);
+    summary.resume_supported = false;
+    assert.equal(resume(summary), null);
+  }
+});
+
+test("压缩会话与 Gemini 聊天消息保留本地移除，整会话保留永久删除", async () => {
   const source = await readProjectFile("public/app/dialogs.js");
   const definition = source
     .match(/export function openDeleteDialog\([^]*?\n\}/)[0]
@@ -1792,6 +1814,14 @@ test("压缩会话的单条消息保留本地移除，整会话保留永久删�
   vm.runInContext('openDeleteDialog({ kind: "session" })', context);
   assert.equal(elements.deletePermanentBtn.classList.hidden, false);
   delete summary.message_permanent_delete_supported;
+  vm.runInContext(
+    'openDeleteDialog({ kind: "message", message: { _message_key: "chat", message_permanent_delete_supported: false } })',
+    context
+  );
+  assert.equal(elements.deletePermanentBtn.classList.hidden, true);
+  assert.equal(elements.deleteSoftBtn.classList.hidden, false);
+  vm.runInContext('openDeleteDialog({ kind: "session" })', context);
+  assert.equal(elements.deletePermanentBtn.classList.hidden, false);
   vm.runInContext('openDeleteDialog({ kind: "message" })', context);
   assert.equal(elements.deletePermanentBtn.classList.hidden, false);
 });

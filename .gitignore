@@ -49,7 +49,7 @@ bower_components
 build/Release
 
 # Dependency directories
-node_modules/
+node_modules
 .pnpm-store/
 jspm_packages/
 
@@ -134,7 +134,8 @@ out
 .nuxt
 dist
 release/
-/src-tauri/target/
+/src-tauri/target
+/.cargo/config.toml
 /src-tauri/binaries/
 /src-tauri/gen/schemas/
 

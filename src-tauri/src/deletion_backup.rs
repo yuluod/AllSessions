@@ -293,7 +293,7 @@ fn backup_entry(path: &Path, name: &str) -> Result<Option<BackupEntry>, String> 
     let mut bytes = 0_u64;
     for entry in WalkDir::new(path).follow_links(false) {
         let entry = entry.map_err(error_text)?;
-        let metadata = entry.metadata().map_err(error_text)?;
+        let metadata = fs::symlink_metadata(entry.path()).map_err(error_text)?;
         if is_link(&metadata) || (!metadata.is_file() && !metadata.is_dir()) {
             return Ok(None);
         }
